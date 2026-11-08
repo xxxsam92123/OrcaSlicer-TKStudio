@@ -57,7 +57,7 @@ using LayerIndex = int;
  * top contact of an overhang is *placed* on one of these layers, measured from that layer's bottom - the
  * Z its printed material starts at, not a mesh face inside its slab. When the requested gap ends between
  * two of them, the top contact area is finished by one additional thin support layer at the exact Z (see
- * OrganicSupportOutputLayer in TreeSupport3D.cpp); that layer's height is the remainder it really prints, so its
+ * OrganicSupportOutputLayer.hpp); that layer's height is the remainder it really prints, so its
  * Flow matches its material. No object layer and no grid entry moves, and `support_top_z_distance` is
  * honoured exactly unless the remainder cannot be a support layer of its own on this profile - it is below
  * the minimum layer height, or the support layer grouping would lift it onto the next object layer. Then the
@@ -274,7 +274,7 @@ struct TreeSupportLayerGrid
     // layer whose top is at or below* `layer_bottom_z - top_z_distance`, the same rule the layer
     // synchronised generators use (SupportMaterial.cpp, sync_gap_with_object_layer()). The caller finishes
     // the remainder between that top and the requested Z with a support layer of exactly that height (see
-    // OrganicSupportOutputLayer in TreeSupport3D.cpp), which makes the air gap exact without moving an object
+    // OrganicSupportOutputLayer.hpp), which makes the air gap exact without moving an object
     // layer or rewriting a support layer's Z. When the remainder is below the profile's minimum layer
     // height it cannot be printed, the caller adds no layer, and the gap comes out at least the requested
     // distance and less than one layer wider - never narrower, so the support cannot fuse to the object. The
@@ -1122,7 +1122,7 @@ inline void tree_supports_show_error(std::string_view message, bool critical)
 // varying layer height resolves to the object's own Zs. The top contact area is placed on one of those
 // whole layers - the highest one that keeps the requested air gap - and never moved onto the gap Z here;
 // when the gap needs a fraction of a layer, the caller installs one separate thin contact layer at that Z
-// (OrganicSupportOutputLayer in TreeSupport3D.cpp), which is not a grid layer and never goes through this.
+// (OrganicSupportOutputLayer.hpp), which is not a grid layer and never goes through this.
 inline double layer_z(const TreeSupportSettings &config, const size_t layer_idx)
 {
     return config.layer_grid.z(LayerIndex(layer_idx));

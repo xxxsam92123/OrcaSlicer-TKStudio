@@ -3266,6 +3266,14 @@ TEST_CASE("An organic top gap prints its own support layer only with independent
         for (size_t i = 0; i < po.support_layers().size(); ++ i)
             CHECK_THAT(repeated.support_layers()[i]->print_z, Catch::Matchers::WithinAbs(po.support_layers()[i]->print_z, 1e-12));
     } else {
+        // I1 compatibility semantics: this branch is what an existing project with the key stored
+        // explicitly off takes, and it is also the state DynamicPrintConfig::normalize_fdm_2() produces
+        // for the key whenever a prime tower is printed (the two are mutually exclusive in that
+        // normalisation; that half is covered by test_print.cpp "A released print reproduces the config
+        // normalization it sliced with"). No migration key is added, so those projects silently lose the
+        // top-local layer - the assertions below state what that means: the gap widens by up to one layer
+        // height and never narrows.
+        CHECK_FALSE(print.config().independent_support_layer_height);
         // No output layer of its own: every printed support layer sits on an object layer and prints that
         // layer's height, the top contact included. The gap is therefore one whole layer wide.
         for (const SupportLayer *layer : printed_layers) {
@@ -3320,7 +3328,8 @@ TEST_CASE("An organic output layer maps back to its source slab and refuses an u
         CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(0.05, 1e-12));
         CHECK(! layer.polygons.empty());
         CHECK(area(layer.polygons) > 0.);
-        // G and O map back to the slab the layer stands on and the layer that owns the gap above it.
+        // G and O map back to the slab the layer stands on and to the next grid entry above that slab.
+        // The upper entry is the slab's bound, not necessarily the layer that owns the overhang.
         CHECK(layer.mapping.source_layer_below == 7);
         CHECK(layer.mapping.source_layer_above == 8);
         CHECK(layer.mapping.object_layer_below == 7);
@@ -3353,9 +3362,16 @@ TEST_CASE("An organic output layer maps back to its source slab and refuses an u
     // A gap that already ends on the contact layer's top needs no output layer at all.
     REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.6, 0.04, area_a) == TopLocalOutputLayerResult::None);
     CHECK(layers.size() == 2);
-    // Empty geometry and an out-of-range G are no-ops, not empty layers.
+    // Empty geometry and a G outside the grid are no-ops, not empty layers. A negative G is out of range
+    // in the same way; a grid is never indexed backwards.
     REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.04, Polygons{}) == TopLocalOutputLayerResult::None);
     REQUIRE(add_top_local_output_layer(layers, grid, LayerIndex(grid.size()), 1.65, 0.04, area_a) ==
+            TopLocalOutputLayerResult::None);
+    REQUIRE(add_top_local_output_layer(layers, grid, -1, 1.65, 0.04, area_a) == TopLocalOutputLayerResult::None);
+    // The topmost entry has no next entry: a gap that would end inside the slab above it has no entity to
+    // name as source_layer_above, and reading entries[contact_layer + 1] there would run off the vector.
+    // It is rejected outright rather than served by extrapolating grid.z() past the last entry.
+    REQUIRE(add_top_local_output_layer(layers, grid, LayerIndex(grid.size()) - 1, 2.05, 0.04, area_a) ==
             TopLocalOutputLayerResult::None);
     CHECK(layers.size() == 2);
 

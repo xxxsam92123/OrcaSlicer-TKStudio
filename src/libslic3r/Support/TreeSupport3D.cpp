@@ -558,7 +558,10 @@ TopLocalOutputLayerResult add_top_local_output_layer(std::map<double, OrganicSup
                                                     const double contact_top_z, const double min_height,
                                                     const Polygons &polygons)
 {
-    if (polygons.empty() || contact_layer < 0 || size_t(contact_layer) >= grid.size())
+    // The next grid entry is read below (object_layer_above), so the topmost entry is out of range too:
+    // there is no entry above it to name, and the caller has no object layer above to finish a gap under.
+    // `grid.z()` would extrapolate past the last entry, but `grid.entries[]` may not be indexed that far.
+    if (polygons.empty() || contact_layer < 0 || size_t(contact_layer) + 1 >= grid.size())
         return TopLocalOutputLayerResult::None;
     // The source slab the gap ends in: the contact layer's top is where the output layer stands, the next
     // grid top is where it must not reach. G is read, never renumbered or extended.
@@ -1561,6 +1564,15 @@ static void generate_initial_areas(
     const TreeSupportSettings       &config,
     // Whether this object may print support layers that are not object layers. It is the object's
     // independent_support_layer_height; off keeps every support layer on the object grid.
+    //
+    // Compatibility decision - the existing print-level key is reused, no migration key is added. The key
+    // is read as normalized, so two kinds of existing project take the `off` branch without ever choosing
+    // it for this feature: (1) a profile/project that stores it explicitly off, and (2) a plate whose prime
+    // tower makes DynamicPrintConfig::normalize_fdm_2() clear it (the tower and an independent support layer
+    // height are mutually exclusive in that normalisation). Both mean: no top-local output layer is planned,
+    // the contact stays on the whole object layer, and the printed air gap is widened by up to one layer
+    // height - never narrowed. That is a real output change for those projects, so it is recorded here
+    // rather than claimed as "old projects unchanged"; the GUI keeps hiding the key for organic (Task 7).
     const bool                       independent_output_layers,
     const std::vector<Polygons>     &overhangs,
     const std::vector<LayerIndex>   &overhang_top_layer,
