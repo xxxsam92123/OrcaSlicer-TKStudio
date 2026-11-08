@@ -10,6 +10,7 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "TreeSupportCommon.hpp"
+#include "OrganicSupportSlab.hpp"
 #include "BeltFloorContext.hpp"
 
 #include "../BuildVolume.hpp"
@@ -395,6 +396,41 @@ const Polygons& TreeModelVolumes::getCollision(const coord_t orig_radius, LayerI
 std::optional<std::pair<coord_t, std::reference_wrapper<const Polygons>>> TreeModelVolumes::get_collision_lower_bound_area(LayerIndex layer_id, coord_t max_radius) const
 {
     return m_collision_cache.get_lower_bound_area({ max_radius, layer_id });
+}
+
+std::optional<Polygons> TreeModelVolumes::collision_for_material_slab(const LayerIndex first_object_layer,
+    const LayerIndex last_object_layer, const bool min_xy_dist) const
+{
+    if (first_object_layer < 0 || last_object_layer < first_object_layer)
+        return std::nullopt;
+    // The material itself has to be clear, not a branch centre: adding a branch radius would shrink the
+    // answer by a distance the output layer does not occupy. ceilRadius(0, ...) still selects the full
+    // configured xy clearance, which is what the raw outlines have to be offset by.
+    const coord_t radius = this->ceilRadius(0, min_xy_dist);
+    Polygons      collisions;
+    bool          answered = false;
+    for (size_t outline_idx = 0; outline_idx < m_layer_outlines.size(); ++ outline_idx) {
+        const std::vector<Polygons> &outlines = m_layer_outlines[outline_idx].second;
+        // A group that prints nothing on the grid has nothing to avoid.
+        if (outlines.empty())
+            continue;
+        // Part of the band lies outside this group's grid. There is no way to tell whether the missing
+        // layers carry material, and an empty answer would be read as "clear", so refuse instead.
+        if (size_t(last_object_layer) >= outlines.size())
+            return std::nullopt;
+        const coord_t xy_distance = outline_idx == m_current_outline_idx ?
+            m_current_min_xy_dist : m_layer_outlines[outline_idx].first.support_xy_distance;
+        const std::optional<Polygons> group = TreeSupport3D::collision_for_material_slab(
+            OrganicSlabOutlines{ &outlines, &m_machine_border, &m_anti_overhang },
+            first_object_layer, last_object_layer, radius, xy_distance);
+        if (! group)
+            return std::nullopt;
+        append(collisions, *group);
+        answered = true;
+    }
+    if (! answered)
+        return std::nullopt;
+    return union_(collisions);
 }
 
 // Private. Only called internally by calculateAvoidance() and calculateAvoidanceToModel(), radius is already snapped to grid.

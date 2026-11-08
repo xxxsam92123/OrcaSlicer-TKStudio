@@ -10,6 +10,7 @@
 #define slic3r_OrganicSupportOutputLayer_hpp
 
 #include "TreeSupportCommon.hpp"
+#include "OrganicSupportSlab.hpp"
 
 #include "libslic3r/Polygon.hpp"
 
@@ -219,6 +220,35 @@ Polygons top_local_output_material(const Polygons &contact_area, const Polygons 
 [[nodiscard]] TopLocalOutputLayerResult add_top_local_output_layers(
     std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
     OrganicOutputLayerMaterial material);
+
+// What checking and installing one planned stack produced. `install` is what add_top_local_output_layers()
+// returned (or Refused when the check itself rejected the stack); `verdict` says why the check rejected it
+// and `removed_fraction` how much of the candidate material the conservative clearance removed on the way.
+struct OrganicSlabInstallResult
+{
+    TopLocalOutputLayerResult install { TopLocalOutputLayerResult::Refused };
+    OrganicSlabVerdict        verdict { OrganicSlabVerdict::Unprovable };
+    double                    removed_fraction { 0. };
+};
+
+// Gate one planned stack behind the conservative slab check, then install it:
+//
+//   1. the slab has to be complete (see resolve_material_slab()) - a nominal bottom below the physical
+//      bottom, a physical layer under the profile minimum or a band that leaves the grid refuses the stack;
+//   2. the material has to lie inside `source_material`, the final polygons of the contact layer it stands
+//      on;
+//   3. the material is clipped to the area the object's material in the band leaves free, and to the area
+//      the support material printed in the same Z band leaves free. `object_collision` must be the answer of
+//      collision_for_material_slab(); nullopt means the band could not be queried and refuses the stack.
+//
+// The installed material is only ever a subset of the candidate material: coverage of the source layer is
+// preserved, the Z plan is untouched, and the air gap can only widen. A stack that leaves nothing to print
+// is refused as a whole - never installed half, and never installed as an empty Z-only layer.
+[[nodiscard]] OrganicSlabInstallResult check_and_install_top_local_stack(
+    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
+    OrganicOutputLayerMaterial material, const Polygons &source_material,
+    const OrganicSupportMaterialSlab &slab, const std::optional<Polygons> &object_collision,
+    const Polygons &other_support);
 
 } // namespace TreeSupport3D
 } // namespace Slic3r

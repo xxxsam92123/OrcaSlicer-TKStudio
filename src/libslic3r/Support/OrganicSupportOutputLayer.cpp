@@ -223,5 +223,39 @@ TopLocalOutputLayerResult add_top_local_output_layers(
     return TopLocalOutputLayerResult::Added;
 }
 
+OrganicSlabInstallResult check_and_install_top_local_stack(
+    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
+    OrganicOutputLayerMaterial material, const Polygons &source_material,
+    const OrganicSupportMaterialSlab &slab, const std::optional<Polygons> &object_collision,
+    const Polygons &other_support)
+{
+    OrganicSlabInstallResult result;
+    result.install = plan.result;
+    if (plan.result != TopLocalOutputLayerResult::Added) {
+        result.verdict = OrganicSlabVerdict::NotPlanned;
+        return result;
+    }
+    result.verdict = OrganicSlabVerdict::Unprovable;
+    result.install = TopLocalOutputLayerResult::Refused;
+    // Neither the slab nor the material may name another source layer than the plan: a check of one slab
+    // says nothing about a stack planned for another.
+    if (plan.layers.empty() || material.source_layer_below != plan.layers.front().mapping.source_layer_below ||
+        slab.source_layer_below != plan.layers.front().mapping.source_layer_below)
+        return result;
+    if (! slab.complete())
+        return result;
+
+    OrganicSlabFilterResult filtered = filter_output_material(
+        material.polygons, source_material, object_collision, other_support);
+    result.verdict          = filtered.verdict;
+    result.removed_fraction = filtered.removed_fraction;
+    if (filtered.verdict != OrganicSlabVerdict::Safe)
+        return result;
+
+    result.install = add_top_local_output_layers(layers, plan,
+        OrganicOutputLayerMaterial{ std::move(filtered.material), material.source_layer_below });
+    return result;
+}
+
 } // namespace TreeSupport3D
 } // namespace Slic3r

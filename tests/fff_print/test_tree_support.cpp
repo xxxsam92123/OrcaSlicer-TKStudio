@@ -4386,3 +4386,341 @@ TEST_CASE("An exact contact layer inside another support layer's slab does not t
     // ... and it is a Z-only overlap here: no material may be thinned where nothing shares the slab in XY.
     CHECK(reduced_total == 0);
 }
+
+// -----------------------------------------------------------------------------------------------------
+// The support layers that finish an air gap print between two object layers, so their material shares a Z
+// band with object material that no G layer owns. These cases drive the conservative checks that decide
+// whether such a layer may be printed at all: the physical slab (never the nominal bottom), the raw
+// outlines of every object layer in the band with the full xy clearance, the coverage by the layer the
+// stack stands on, and the support material already printed in the same band.
+// -----------------------------------------------------------------------------------------------------
+namespace {
+
+Slic3r::TreeSupport3D::TreeSupportLayerGrid slab_test_grid(const std::vector<double> &heights,
+                                                          const size_t raft = 0)
+{
+    Slic3r::TreeSupport3D::TreeSupportLayerGrid grid;
+    double z = 0.;
+    for (size_t i = 0; i < heights.size(); ++ i) {
+        Slic3r::TreeSupport3D::TreeSupportLayerGrid::Entry entry;
+        entry.bottom_z      = z;
+        entry.print_z       = z + heights[i];
+        entry.obj_bottom_z  = z;
+        entry.height        = heights[i];
+        entry.obj_layer_idx = i < raft ? -1 : Slic3r::TreeSupport3D::LayerIndex(i - raft);
+        grid.entries.emplace_back(entry);
+        z = entry.print_z;
+    }
+    grid.raft_layers = raft;
+    return grid;
+}
+
+Polygons slab_rect(const double x0, const double y0, const double x1, const double y1)
+{
+    return Polygons{ Polygon{ { Point::new_scale(x0, y0), Point::new_scale(x1, y0),
+                               Point::new_scale(x1, y1), Point::new_scale(x0, y1) } } };
+}
+
+} // namespace
+
+TEST_CASE("A material slab is resolved from the grid's physical Z range, never from the nominal bottom",
+          "[TreeSupportOrganicSlab]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // Twelve 0.2 mm layers: entry 6 is [1.2, 1.4], the owning layer starts at 1.6.
+    const TreeSupportLayerGrid grid = slab_test_grid(std::vector<double>(12, 0.2));
+
+    // A 0.12 mm gap ends at 1.48, so the stack sits inside the slab of entry 7 ([1.4, 1.6]).
+    const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 6, 1.48, 0.08, 0.2);
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 1);
+    const OrganicSupportMaterialSlab slab = resolve_material_slab(grid,
+        OrganicSlabRequest{ 6, plan.layers.front().bottom_z, plan.layers.front().print_z,
+                            plan.layers.front().height, 0.12, 0.08 });
+    REQUIRE(slab.complete());
+    CHECK_THAT(slab.physical_bottom, Catch::Matchers::WithinAbs(1.4, 1e-9));
+    CHECK_THAT(slab.top, Catch::Matchers::WithinAbs(1.48, 1e-9));
+    CHECK_THAT(slab.owning_bottom, Catch::Matchers::WithinAbs(1.6, 1e-9));
+    CHECK(slab.first_object_layer == 7);
+    // Only the layer the stack physically sits inside, not the owning layer at 1.6.
+    CHECK(slab.last_object_layer == 7);
+    CHECK(slab.owning_layer == 8);
+
+    // A 0.5 mm gap leaves 0.1 mm at entry 4 and reaches 1.1, three entries below the owning layer. The band
+    // has to be all three: the old `[c+1, idx_floor(print_z)]` range would be empty here.
+    const OrganicTopLocalPlan wide = plan_top_local_layers(grid, 4, 1.1, 0.08, 0.2);
+    REQUIRE(wide.result == TopLocalOutputLayerResult::Added);
+    const OrganicSupportMaterialSlab wide_slab = resolve_material_slab(grid,
+        OrganicSlabRequest{ 4, wide.layers.front().bottom_z, wide.layers.front().print_z,
+                            wide.layers.front().height, 0.5, 0.08 });
+    REQUIRE(wide_slab.complete());
+    CHECK(wide_slab.first_object_layer == 5);
+    CHECK(wide_slab.last_object_layer == 7);
+    CHECK(wide_slab.owning_layer == 8);
+
+    // Lowering the nominal bottom does not move the physical bottom: [1.37, 1.48] is 0.08 nominally but
+    // only 0.08 of it is new material above the source layer's top... while [1.37, 1.45] is 0.08 nominally
+    // and 0.05 physically. Both are refused.
+    const OrganicSupportMaterialSlab below_top = resolve_material_slab(grid,
+        OrganicSlabRequest{ 6, 1.37, 1.48, 0.08, 0.12, 0.08 });
+    CHECK(! below_top.complete());
+    CHECK(below_top.refusal == OrganicSlabRefusal::BottomBelowSourceTop);
+
+    const OrganicSupportMaterialSlab below_slab = resolve_material_slab(grid,
+        OrganicSlabRequest{ 6, 1.19, 1.48, 0.08, 0.12, 0.08 });
+    CHECK(! below_slab.complete());
+    CHECK(below_slab.refusal == OrganicSlabRefusal::BottomBelowSourceSlab);
+
+    // A physical height under the profile minimum is refused even when the plan's nominal height is legal.
+    const OrganicSupportMaterialSlab thin = resolve_material_slab(grid,
+        OrganicSlabRequest{ 6, 1.4, 1.45, 0.05, 0.05, 0.08 });
+    CHECK(! thin.complete());
+    CHECK(thin.refusal == OrganicSlabRefusal::PhysicalBelowMin);
+
+    // Outside the grid, on a raft layer, with an empty grid or with a non-finite boundary: refused rather
+    // than resolved into a range nobody can query.
+    CHECK(resolve_material_slab(grid, OrganicSlabRequest{ 11, 2.2, 2.3, 0.1, 0.1, 0.08 }).refusal ==
+          OrganicSlabRefusal::OutsideGrid);
+    CHECK(resolve_material_slab(grid, OrganicSlabRequest{ 12, 2.4, 2.5, 0.1, 0.1, 0.08 }).refusal ==
+          OrganicSlabRefusal::OutsideGrid);
+    const TreeSupportLayerGrid raft_grid = slab_test_grid(std::vector<double>(12, 0.2), 2);
+    CHECK(resolve_material_slab(raft_grid, OrganicSlabRequest{ 1, 0.1, 0.2, 0.1, 0.1, 0.08 }).refusal ==
+          OrganicSlabRefusal::NotAnObjectLayer);
+    CHECK(resolve_material_slab(TreeSupportLayerGrid{}, OrganicSlabRequest{ 6, 1.4, 1.48, 0.08, 0.12, 0.08 })
+              .refusal == OrganicSlabRefusal::EmptyGrid);
+    CHECK(resolve_material_slab(grid, OrganicSlabRequest{ 6, 1.4, std::numeric_limits<double>::quiet_NaN(),
+                                                         0.08, 0.12, 0.08 })
+              .refusal == OrganicSlabRefusal::NonFinite);
+    // A top at or below the source layer's top has no material to print as a layer of its own.
+    CHECK(resolve_material_slab(grid, OrganicSlabRequest{ 6, 1.4, 1.4, 0.08, 0.12, 0.08 }).refusal ==
+          OrganicSlabRefusal::EmptySlab);
+}
+
+TEST_CASE("The slab collision uses the raw outlines of the whole band with the full xy clearance",
+          "[TreeSupportOrganicSlab]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const coord_t  xy       = scaled<coord_t>(1.);
+    const Polygons material = slab_rect(5.5, 0.5, 8.5, 4.5);
+
+    std::vector<Polygons> outlines(12);
+    outlines[7] = slab_rect(0., 0., 5., 5.);
+    const OrganicSlabOutlines raw{ &outlines, nullptr, nullptr };
+
+    // The material sits in the middle of the band with a 0.5 mm gap to the object: inside the full 1 mm
+    // clearance, which is what the query has to apply. The graded 0.5 x xy above-clearance of getCollision()
+    // would leave it untouched.
+    const std::optional<Polygons> collision = collision_for_material_slab(raw, 7, 7, 0, xy);
+    REQUIRE(collision.has_value());
+    CHECK(! intersection(*collision, material).empty());
+    // The offset really reaches x = 6 (the full 1 mm), and not further.
+    CHECK(! intersection(*collision, slab_rect(5.9, 0.5, 5.99, 4.5)).empty());
+    CHECK(intersection(*collision, slab_rect(6.01, 0.5, 8.5, 4.5)).empty());
+
+    // An empty band over empty outlines is an answer - proven clear - not a missing one.
+    const std::optional<Polygons> clear = collision_for_material_slab(raw, 8, 8, 0, xy);
+    REQUIRE(clear.has_value());
+    CHECK(clear->empty());
+    // Every layer of the band counts: the material of entry 7 is in the answer of the band [7, 9].
+    const std::optional<Polygons> band = collision_for_material_slab(raw, 6, 9, 0, xy);
+    REQUIRE(band.has_value());
+    CHECK(! intersection(*band, material).empty());
+
+    // A band that cannot be answered returns nullopt, never an empty polygon set: a caller reads an empty
+    // set as "clear", so the two must not be confused.
+    CHECK(! collision_for_material_slab(raw, 7, 12, 0, xy).has_value());
+    CHECK(! collision_for_material_slab(raw, 20, 24, 0, xy).has_value());
+    CHECK(! collision_for_material_slab(raw, 9, 7, 0, xy).has_value());
+    CHECK(! collision_for_material_slab(OrganicSlabOutlines{}, 7, 7, 0, xy).has_value());
+    std::vector<Polygons> empty_outlines;
+    CHECK(! collision_for_material_slab(OrganicSlabOutlines{ &empty_outlines, nullptr, nullptr }, 0, 0, 0, xy)
+               .has_value());
+
+    // The machine border is part of the forbidden area, like calculateCollision() treats it.
+    std::vector<Polygons> clear_layers(12);
+    const Polygons        border = slab_rect(0., 0., 4.8, 4.8);
+    const std::optional<Polygons> bordered = collision_for_material_slab(
+        OrganicSlabOutlines{ &clear_layers, &border, nullptr }, 8, 8, 0, xy);
+    REQUIRE(bordered.has_value());
+    CHECK(! intersection(*bordered, slab_rect(5.0, 0.5, 6.0, 4.5)).empty());
+    // Support blockers are forbidden as they are, offset by the radius only.
+    std::vector<Polygons> blockers(12);
+    blockers[8] = slab_rect(5.5, 0.5, 8.5, 4.5);
+    const std::optional<Polygons> blocked = collision_for_material_slab(
+        OrganicSlabOutlines{ &clear_layers, nullptr, &blockers }, 8, 8, 0, xy);
+    REQUIRE(blocked.has_value());
+    CHECK(! intersection(*blocked, material).empty());
+    // ... while the same band without the blocker is clear.
+    CHECK(collision_for_material_slab(OrganicSlabOutlines{ &clear_layers, nullptr, nullptr }, 8, 8, 0, xy)
+              ->empty());
+}
+
+TEST_CASE("A stack is only installed when its Z band is proven clear and its material is covered",
+          "[TreeSupportOrganicSlab]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const TreeSupportLayerGrid grid = slab_test_grid(std::vector<double>(12, 0.2));
+    const OrganicTopLocalPlan  plan = plan_top_local_layers(grid, 6, 1.48, 0.08, 0.2);
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    const OrganicSupportMaterialSlab slab = resolve_material_slab(grid,
+        OrganicSlabRequest{ 6, plan.layers.front().bottom_z, plan.layers.front().print_z,
+                            plan.layers.front().height, 0.12, 0.08 });
+    REQUIRE(slab.complete());
+
+    const Polygons source = slab_rect(0., 0., 5., 5.);
+
+    SECTION("A material that the whole band leaves free installs unchanged") {
+        std::map<double, OrganicSupportOutputLayer> layers;
+        const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+            { source, 6 }, source, slab, Polygons{}, Polygons{});
+        CHECK(result.install == TopLocalOutputLayerResult::Added);
+        CHECK(result.verdict == OrganicSlabVerdict::Safe);
+        CHECK(result.removed_fraction == 0.);
+        REQUIRE(layers.size() == 1);
+        CHECK(layers.begin()->second.polygons.size() == source.size());
+        CHECK(area(diff(layers.begin()->second.polygons, source)) == 0.);
+    }
+
+    SECTION("Material the band cannot be proven free of is clipped, and the coverage survives") {
+        std::map<double, OrganicSupportOutputLayer> layers;
+        const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+            { source, 6 }, source, slab, slab_rect(0., 0., 2.5, 5.), Polygons{});
+        CHECK(result.install == TopLocalOutputLayerResult::Added);
+        CHECK(result.verdict == OrganicSlabVerdict::Safe);
+        CHECK_THAT(result.removed_fraction, Catch::Matchers::WithinAbs(0.5, 1e-6));
+        REQUIRE(layers.size() == 1);
+        CHECK(diff(layers.begin()->second.polygons, source).empty());
+        CHECK_THAT(area(layers.begin()->second.polygons) / area(source),
+                   Catch::Matchers::WithinAbs(0.5, 1e-6));
+    }
+
+    SECTION("Every unprovable or blocked stack is refused as a whole") {
+        // The band could not be queried: no answer is not a clearance.
+        {
+            std::map<double, OrganicSupportOutputLayer> layers;
+            const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+                { source, 6 }, source, slab, std::nullopt, Polygons{});
+            CHECK(result.install == TopLocalOutputLayerResult::Refused);
+            CHECK(result.verdict == OrganicSlabVerdict::Unprovable);
+            CHECK(layers.empty());
+        }
+        // The whole material lies in the object's material.
+        {
+            std::map<double, OrganicSupportOutputLayer> layers;
+            const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+                { source, 6 }, source, slab, source, Polygons{});
+            CHECK(result.install == TopLocalOutputLayerResult::Refused);
+            CHECK(result.verdict == OrganicSlabVerdict::ObjectCollision);
+            CHECK(layers.empty());
+        }
+        // Other support material prints in the same band: the downstream thinning only covers top contacts.
+        {
+            std::map<double, OrganicSupportOutputLayer> layers;
+            const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+                { source, 6 }, source, slab, Polygons{}, source);
+            CHECK(result.install == TopLocalOutputLayerResult::Refused);
+            CHECK(result.verdict == OrganicSlabVerdict::SupportOverlap);
+            CHECK(layers.empty());
+        }
+        // A material that overhangs the layer it stands on prints into air.
+        {
+            std::map<double, OrganicSupportOutputLayer> layers;
+            const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+                { slab_rect(0., 0., 6., 5.), 6 }, source, slab, Polygons{}, Polygons{});
+            CHECK(result.install == TopLocalOutputLayerResult::Refused);
+            CHECK(result.verdict == OrganicSlabVerdict::NotCoveredBySource);
+            CHECK(layers.empty());
+        }
+        // A slab that belongs to another source layer says nothing about this stack.
+        {
+            std::map<double, OrganicSupportOutputLayer> layers;
+            OrganicSupportMaterialSlab other = slab;
+            other.source_layer_below = 5;
+            const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+                { source, 6 }, source, other, Polygons{}, Polygons{});
+            CHECK(result.install == TopLocalOutputLayerResult::Refused);
+            CHECK(result.verdict == OrganicSlabVerdict::Unprovable);
+            CHECK(layers.empty());
+        }
+        // An incomplete slab - the plan lowered its nominal bottom into the source layer's material -
+        // refuses even when the material and the collision area would be fine.
+        {
+            std::map<double, OrganicSupportOutputLayer> layers;
+            const OrganicSupportMaterialSlab below = resolve_material_slab(grid,
+                OrganicSlabRequest{ 6, 1.37, 1.48, 0.08, 0.12, 0.08 });
+            REQUIRE(! below.complete());
+            const OrganicSlabInstallResult result = check_and_install_top_local_stack(layers, plan,
+                { source, 6 }, source, below, Polygons{}, Polygons{});
+            CHECK(result.install == TopLocalOutputLayerResult::Refused);
+            CHECK(result.verdict == OrganicSlabVerdict::Unprovable);
+            CHECK(layers.empty());
+        }
+    }
+}
+
+TEST_CASE("Support layers that finish a thick layer's gap keep the full clearance from the object",
+          "[TreeSupportOrganicSlab]")
+{
+    // The same fixture as the two-layer exact gap test: 0.3 mm object layers, a 0.1 mm gap and a 0.15 mm
+    // support maximum, so two 0.1 mm output layers finish the gap.
+    constexpr double layer_height = 0.3;
+    constexpr double gap          = 0.1;
+
+    Slic3r::Print print;
+    slice_with_tree_support(two_tier_mesh(15.6f), print, "organic", 30, 0, 0, {
+        { "layer_height",                 layer_height },
+        { "initial_layer_print_height",   layer_height },
+        { "max_layer_height",             0.15 },
+        { "min_layer_height",             0.08 },
+        { "support_top_z_distance",       gap },
+        { "support_interface_top_layers", 2 },
+    });
+    const PrintObject &po = *print.objects().front();
+    const double layer_bottom = plate_underside_z(po);
+    REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(15.6, 1e-6));
+    const double grid_top = std::floor((layer_bottom - gap) / layer_height) * layer_height;
+
+    // The clearance the generator really uses for this mesh: the same value getCollision() offsets the raw
+    // outlines by, and therefore the value the output layer has to keep.
+    const TreeSupport3D::TreeSupportSettings settings{
+        TreeSupport3D::TreeSupportMeshGroupSettings(po), po.slicing_parameters() };
+    const coord_t clearance = settings.xy_min_distance;
+    REQUIRE(clearance > 0);
+
+    // The object layer the output stack sits inside: the one whose slab starts at the contact layer's top.
+    const Layer *band_layer = nullptr;
+    for (const Layer *layer : po.layers())
+        if (std::abs(layer->print_z - (grid_top + layer_height)) < 1e-6)
+            band_layer = layer;
+    REQUIRE(band_layer != nullptr);
+    const Polygons obstacle = offset(union_ex(to_polygons(band_layer->lslices)),
+        // A little slack for the simplification of the raw outlines the generator queried.
+        clearance - scaled<coord_t>(0.02), jtMiter, 1.2);
+
+    std::vector<const SupportLayer *> output_layers;
+    for (const SupportLayer *layer : po.support_layers()) {
+        if (! layer->has_extrusions() || layer->print_z <= grid_top + 1e-6)
+            continue;
+        // Only the layers that finish the gap: they have no object layer at their own Z.
+        if (object_layer_at(po, layer->print_z) != nullptr)
+            continue;
+        output_layers.emplace_back(layer);
+    }
+    std::sort(output_layers.begin(), output_layers.end(),
+              [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
+    REQUIRE(output_layers.size() == 2);
+    // The stack stands on the contact layer's top and is contiguous.
+    CHECK_THAT(output_layers.front()->bottom_z(), Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    CHECK_THAT(output_layers.back()->bottom_z(), Catch::Matchers::WithinAbs(output_layers.front()->print_z, 1e-6));
+    for (const SupportLayer *layer : output_layers) {
+        const Polygons printed = support_covered_area(*layer);
+        REQUIRE(! printed.empty());
+        INFO("output layer print_z " << layer->print_z << " height " << layer->height);
+        const double overlap = area(intersection(printed, obstacle));
+        INFO("area inside the full clearance " << overlap << " of " << area(printed));
+        CHECK(overlap <= 1e-4 * area(printed));
+    }
+}

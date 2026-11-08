@@ -502,6 +502,8 @@ set(lisbslic3r_sources
     Support/BeltFloorContext.hpp
     Support/OrganicSupportOutputLayer.cpp
     Support/OrganicSupportOutputLayer.hpp
+    Support/OrganicSupportSlab.cpp
+    Support/OrganicSupportSlab.hpp
     Support/SupportCommon.cpp
     Support/SupportCommon.hpp
     Support/SupportLayer.hpp

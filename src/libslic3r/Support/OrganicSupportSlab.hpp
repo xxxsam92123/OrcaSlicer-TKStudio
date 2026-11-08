@@ -1,0 +1,196 @@
+// Conservative collision and coverage checks for the support layers that finish an air gap.
+//
+// Such a layer ("P" in OrganicSupportOutputLayer.hpp) prints between two object layers, so its physical Z
+// range is not one of the grid's slabs. The grid-based collision volumes answer "what must a branch at this
+// G layer top avoid", which is the wrong question here: they fold a graded clearance of the layers above
+// into the answer, they have no query for a Z interval, and a query outside the precalculated range
+// silently produces an empty collision area. This unit answers the question the output layer really asks:
+//
+//     given the material slab [physical_bottom, top] and the owning object layer bottom, which object
+//     layers can have material printed while this slab prints, and what area must the slab avoid with the
+//     full configured xy clearance?
+//
+// Everything here is read only and takes its geometry as arguments: no TreeModelVolumes cache is read or
+// written, and no G index is invented. A query that cannot be answered exactly (band outside the outlines,
+// slab below its own source top, a physical height under the profile minimum, a material not covered by the
+// layer it stands on) is refused - never answered with "no collision".
+
+#ifndef slic3r_OrganicSupportSlab_hpp
+#define slic3r_OrganicSupportSlab_hpp
+
+#include "TreeSupportCommon.hpp"
+
+#include "libslic3r/Polygon.hpp"
+
+#include <optional>
+#include <vector>
+
+namespace Slic3r {
+namespace TreeSupport3D {
+
+// Why a material slab could not be resolved into a range that can be proven safe. Every value except None
+// makes the stack unprintable: the caller keeps the whole contact layer below, which widens the air gap
+// and never narrows it.
+enum class OrganicSlabRefusal
+{
+    None,
+    // The grid is empty: nothing to place a slab against.
+    EmptyGrid,
+    // The source layer, the owning layer or the top of the band lies outside the grid, or a boundary is
+    // not a finite number. The range cannot be closed, so it is not queried at all.
+    OutsideGrid,
+    // The slab stands on a raft layer, which is not an object layer and owns no object material.
+    NotAnObjectLayer,
+    // `top` is not above the source layer's top: there is no material to print as a layer of its own.
+    EmptySlab,
+    // The nominal bottom lies below the physical bottom (the source layer's top). The material in between
+    // is already printed by the source layer, so lowering the nominal bottom does not make the layer
+    // thicker - it only relabels it. Refused instead of printing a thin slab as if it were a thick one.
+    BottomBelowSourceTop,
+    // The nominal bottom even reaches below the source layer's own bottom: the slab would overlap the
+    // support material of the layer below, which the downstream overlap modulation does not thin out for
+    // base / interface material.
+    BottomBelowSourceSlab,
+    // At least one layer of the stack is physically thinner than the profile's minimum layer height. The
+    // nominal height is not what the machine prints, so it is not what is checked.
+    PhysicalBelowMin,
+    // A boundary is NaN or infinite.
+    NonFinite,
+};
+
+// The physical Z range of one output-layer stack, resolved against the object grid.
+//
+// `physical_bottom` is where the printed material of the stack starts, which for the lowest layer is the
+// top of the source layer `source_layer_below` - not the plan's nominal bottom, which a future
+// "bottom down" scheme may place lower without adding any material above that top.
+struct OrganicSupportMaterialSlab
+{
+    LayerIndex source_layer_below { -1 };
+    // The object layers whose material can be printed while this slab prints. Inclusive, first is always
+    // `source_layer_below + 1`; the owning overhang layer itself is never part of the band.
+    LayerIndex first_object_layer { -1 };
+    LayerIndex last_object_layer  { -1 };
+    double     physical_bottom { 0. };
+    double     top { 0. };
+    // Bottom of the object layer that owns the overhang: `top + gap`, which never exceeds that layer's
+    // bottom, so the owning layer stays out of the band.
+    double     owning_bottom { 0. };
+    // G of the object layer that owns the overhang, i.e. the layer the stack finishes the gap under. It is
+    // `last_object_layer + 1` when that entry's bottom really is `owning_bottom`, and -1 when the grid does
+    // not confirm it - the field is never guessed, because it is written into a downstream object-layer
+    // index.
+    LayerIndex owning_layer { -1 };
+    OrganicSlabRefusal refusal { OrganicSlabRefusal::EmptyGrid };
+
+    [[nodiscard]] bool complete() const { return refusal == OrganicSlabRefusal::None; }
+};
+
+// The numbers a slab resolution needs. Kept separate from the plan so that this unit does not depend on
+// the output-layer planner.
+struct OrganicSlabRequest
+{
+    LayerIndex source_layer_below { -1 };
+    // Nominal bottom of the stack's lowest layer, i.e. the Z the planner booked the material from.
+    double     nominal_bottom { 0. };
+    // print_z of the stack's highest layer.
+    double     top { 0. };
+    // The thinnest physical layer of the stack: min over its layers of (print_z - physical bottom), where
+    // the physical bottom of a layer is the print_z of the layer below it, and `grid.z(source_layer_below)`
+    // for the lowest one. The caller measures it because it, not this unit, owns the layer stack.
+    double     shortest_physical_height { 0. };
+    // support_top_z_distance in millimetres.
+    double     gap { 0. };
+    double     min_layer_height { 0. };
+};
+
+// Resolve the physical slab. Never returns a "complete" slab for anything it cannot prove:
+//
+//   - the source layer must be a non-raft grid entry with an entry above it;
+//   - `top` must be above the source layer's top;
+//   - the nominal bottom must not be below the physical bottom (BottomBelowSourceTop) nor below the source
+//     layer's own bottom (BottomBelowSourceSlab);
+//   - the shortest physical layer height must reach the profile minimum (PhysicalBelowMin);
+//   - the object-layer band must close inside the grid: every layer whose material starts below the
+//     owning layer's bottom is included, and an entry above the band has to prove that.
+[[nodiscard]] OrganicSupportMaterialSlab resolve_material_slab(
+    const TreeSupportLayerGrid &grid, const OrganicSlabRequest &request);
+
+// Raw object outlines of one grid, plus the two areas that are never printable. All in scaled coordinates.
+struct OrganicSlabOutlines
+{
+    // One entry per grid layer, raw (un-offset) object outlines. May be null.
+    const std::vector<Polygons> *outlines { nullptr };
+    // Printable area limit, added to every layer's collision like calculateCollision() does. May be null.
+    const Polygons              *machine_border { nullptr };
+    // Support blockers, same index space as `outlines`. May be null.
+    const std::vector<Polygons> *anti_overhang { nullptr };
+};
+
+// The area the material of [first_object_layer, last_object_layer] has to avoid, offset once by
+// `radius + xy_distance` after the raw outlines of the whole band are unioned.
+//
+// Returns nullopt - never an empty polygon set - when the band cannot be answered: no outlines, an empty
+// band, or a band reaching past the outlines. An empty result therefore always means "proven clear", which
+// is the only meaning a caller may trust.
+//
+// The clearance is the full xy distance and the raw outline of each layer, not the graded clearance
+// getCollision() folds in for the layers above a G layer top: support material inside the band is at the
+// same Z as the object, not diagonally below it.
+[[nodiscard]] std::optional<Polygons> collision_for_material_slab(
+    const OrganicSlabOutlines &outlines, LayerIndex first_object_layer, LayerIndex last_object_layer,
+    coord_t radius, coord_t xy_distance);
+
+// One already generated support layer that may share Z with an output stack.
+struct OrganicSupportLayerRange
+{
+    double          bottom_z { 0. };
+    double          print_z  { 0. };
+    const Polygons *polygons { nullptr };
+};
+
+// The material of the support layers whose Z range really overlaps [bottom_z, top_z]. Layers that only
+// touch the boundary are left out: they do not print in the same Z band, so they cannot be extruded twice.
+[[nodiscard]] Polygons overlapping_support_material(
+    const std::vector<OrganicSupportLayerRange> &layers, double bottom_z, double top_z);
+
+enum class OrganicSlabVerdict
+{
+    // The planner produced no stack, so there was nothing to check.
+    NotPlanned,
+    // The material is inside the source layer it stands on, and fully clear of the object band and of the
+    // other support material printed there.
+    Safe,
+    // The slab or the collision area could not be resolved. Nothing may be printed.
+    Unprovable,
+    // The material is not inside the source contact layer it claims to finish. Nothing may be printed.
+    NotCoveredBySource,
+    // The object material in the band leaves no material to print.
+    ObjectCollision,
+    // Other support material printed in the same Z band leaves no material to print.
+    SupportOverlap,
+};
+
+struct OrganicSlabFilterResult
+{
+    OrganicSlabVerdict verdict { OrganicSlabVerdict::Unprovable };
+    // Safe: the material clipped to the proven free area. Only ever smaller than the input.
+    Polygons           material;
+    // Fraction of the input material area that was removed, for the report. 0 when nothing was removed.
+    double             removed_fraction { 0. };
+};
+
+// Check the material against the source layer, the object collision area and the other support material.
+//
+// `object_collision` is what collision_for_material_slab() returned: nullopt means the area could not be
+// proven, which refuses the stack instead of printing it into a possibly occupied region.
+//
+// On Safe, `material` is the input minus both obstacles. The output is only ever a subset of the input, so
+// coverage of the source layer survives, the Z plan is untouched and the air gap can only widen.
+[[nodiscard]] OrganicSlabFilterResult filter_output_material(
+    const Polygons &material, const Polygons &source_layer,
+    const std::optional<Polygons> &object_collision, const Polygons &other_support);
+
+} // namespace TreeSupport3D
+} // namespace Slic3r
+
+#endif // slic3r_OrganicSupportSlab_hpp
