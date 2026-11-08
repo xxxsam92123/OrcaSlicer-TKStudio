@@ -118,10 +118,10 @@ enum class TopLocalRefusalReason
 // the G/O mapping and nothing else: the polygons are the caller's to assign, because where the material
 // comes from (a source slice, a branch polygon, a copy of the slab below) is a separate decision.
 //
-// The plan is the finest legal split of the material the gap leaves: the count is
-// `ceil(remainder / max_height)`, the one with the coarsest layers and therefore the one that fits
-// `min_height` whenever any split does. More, thinner layers would only be printable when the minimum
-// allowed it, and would add Z moves for nothing.
+// The plan is the coarsest legal split of the material the gap leaves: the count is
+// `ceil(remainder / max_height)`, the one with the fewest and thickest layers and therefore the one that
+// fits `min_height` whenever any split does. More, thinner layers would only be printable when the
+// minimum allowed it, and would add Z moves for nothing.
 //
 // The plan never lowers `min_layer_height`, never raises the support top above the requested Z, never
 // writes `grid` and never touches an object layer.
@@ -130,8 +130,9 @@ struct OrganicTopLocalPlan
     TopLocalOutputLayerResult result  { TopLocalOutputLayerResult::None };
     TopLocalRefusalReason     refusal { TopLocalRefusalReason::None };
     // P order: ascending print_z, contiguous, every height inside [min_height, max_height] (within
-    // EPSILON). `layers.front().bottom_z` is the source grid top, `layers.back().print_z` the requested Z
-    // floored to the micron. Empty unless `result == Added`.
+    // EPSILON), or only bounded below when `max_height` is not positive. `layers.front().bottom_z` is the
+    // source grid top, `layers.back().print_z` the requested Z floored to the micron. Empty unless
+    // `result == Added`.
     std::vector<OrganicSupportOutputLayer> layers;
 };
 
@@ -151,7 +152,13 @@ struct OrganicTopLocalPlan
 //     would move it up onto that top and narrow the gap.
 //   - a contact layer outside the grid or the topmost entry (no next entry above it) is a no-op, and a
 //     contact layer that is a raft layer is Refused; neither yields layers.
-//   - `max_height <= 0` means "no maximum is known" and yields the single layer of the whole remainder.
+//   - `max_height <= 0` or `+infinity` means "no maximum is known": the whole remainder becomes a single
+//     layer of the support, the same shape the single-layer entry has always produced. The minimum still
+//     applies, so a remainder thinner than `min_height` is Refused rather than printed as one thin layer.
+//   - a NaN bound is a caller bug, not an input: a NaN compares false against everything, so that bound is
+//     not enforced and the plan is produced as if it were absent. The planner does not validate it -
+//     production values come from SlicingParameters, which never produce NaN. Pass a non-positive maximum
+//     to say "no maximum", never NaN.
 //
 // The grid is read only: G and O are recorded in the mapping, no entry is added, moved or rewritten, and
 // no object layer is touched.

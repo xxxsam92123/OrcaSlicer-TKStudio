@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <limits>
 #include "libslic3r/Config.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Point.hpp"
@@ -3607,6 +3608,170 @@ TEST_CASE("A top-local layer plan splits its slab into layers of a printable hei
         REQUIRE(add_top_local_output_layers(refused, grid, 2, 0.98 - 0.001, 0.08, 0.15, contact_area) ==
                 TopLocalOutputLayerResult::Refused);
         CHECK(refused.empty());
+    }
+
+    SECTION("A thick first layer sets where the support stands") {
+        // 0.3 mm first layer, then 0.2 mm layers - a 0.4 mm nozzle at its first-layer maximum. The support
+        // stands on the second layer at 0.5, so the thick first layer shifts every Z. It is never the slab
+        // that gets split: material starts on an object layer top, and place_top_contact never returns layer
+        // 0 either, so the first layer has no layer below it to carry a top-local output layer.
+        const TreeSupportLayerGrid grid = make_grid({ 0.3, 0.2, 0.2, 0.2, 0.2, 0.2 });
+        REQUIRE_THAT(grid.h(0), Catch::Matchers::WithinAbs(0.3, 1e-12));
+        REQUIRE_THAT(grid.z(1), Catch::Matchers::WithinAbs(0.5, 1e-9));
+        // The slab above the contact is [0.5, 0.7]; a 0.1 gap under the overhang at 0.7 asks for a top at
+        // 0.6, i.e. 0.1 of support material on top of the second layer.
+        const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 1, 0.6, 0.08, 0.2);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 1);
+        CHECK_THAT(plan.layers.front().bottom_z, Catch::Matchers::WithinAbs(0.5, 1e-9));
+        CHECK_THAT(plan.layers.front().print_z, Catch::Matchers::WithinAbs(0.6, 1e-9));
+        CHECK_THAT(plan.layers.front().height, Catch::Matchers::WithinAbs(0.1, 1e-9));
+        CHECK(plan.layers.front().mapping.source_layer_below == 1);
+        CHECK(plan.layers.front().mapping.source_layer_above == 2);
+        CHECK(plan.layers.front().mapping.object_layer_below == 1);
+        CHECK(plan.layers.front().mapping.object_layer_above == 2);
+        // A 0.08 maximum would need the same 0.1 as two 0.05 layers, below the minimum: refused rather than
+        // printed thin, and the thick layer is left alone either way.
+        const OrganicTopLocalPlan too_thin = plan_top_local_layers(grid, 1, 0.6, 0.08, 0.08);
+        REQUIRE(too_thin.result == TopLocalOutputLayerResult::Refused);
+        CHECK(too_thin.refusal == TopLocalRefusalReason::InfeasibleSplit);
+        CHECK(too_thin.layers.empty());
+        REQUIRE_THAT(grid.h(0), Catch::Matchers::WithinAbs(0.3, 1e-12));
+    }
+
+    SECTION("A variable layer height grid plans against the slab it stands on") {
+        // 0.2 mm layers below, then 0.23 mm layers. The slab entry 2 stands on is 0.23 mm high - thicker
+        // than the 0.2 mm support maximum - so the remainder is split by the slab's own height, not by the
+        // object's nominal layer height.
+        const TreeSupportLayerGrid grid = make_grid({ 0.2, 0.2, 0.23, 0.23, 0.23, 0.23 });
+        REQUIRE_THAT(grid.h(2), Catch::Matchers::WithinAbs(0.23, 1e-12));
+        // Entry 2 stands at 0.63 and the next top is 0.86, so 0.23 is the slab the support reaches into; a
+        // 0.06 gap leaves 0.17 of material, which no single 0.15 layer may print.
+        const OrganicTopLocalPlan split = plan_top_local_layers(grid, 2, 0.8, 0.08, 0.15);
+        REQUIRE(split.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(split.layers.size() == 2);
+        // The boundaries are floored to the micron, so compare the heights with that resolution.
+        CHECK_THAT(split.layers[0].bottom_z, Catch::Matchers::WithinAbs(0.63, 1e-6));
+        CHECK_THAT(split.layers[0].height, Catch::Matchers::WithinAbs(0.085, 2e-6));
+        CHECK_THAT(split.layers[1].height, Catch::Matchers::WithinAbs(0.085, 2e-6));
+        CHECK_THAT(split.layers[1].print_z, Catch::Matchers::WithinAbs(0.8, 1e-6));
+        for (const OrganicSupportOutputLayer &layer : split.layers) {
+            INFO("layer " << layer.mapping.plan_index);
+            CHECK(layer.height >= 0.08 - 1e-9);
+            CHECK(layer.height <= 0.15 + 1e-9);
+            CHECK(layer.mapping.source_layer_below == 2);
+            CHECK(layer.mapping.source_layer_above == 3);
+            CHECK_THAT(layer.mapping.source_bottom_z, Catch::Matchers::WithinAbs(0.63, 1e-9));
+            CHECK_THAT(layer.mapping.source_next_top_z, Catch::Matchers::WithinAbs(0.86, 1e-9));
+        }
+        // A 0.15 gap under the top of that 0.23 mm slab leaves exactly the 0.08 minimum: one layer, no split.
+        const OrganicTopLocalPlan exact = plan_top_local_layers(grid, 2, 0.71, 0.08, 0.2);
+        REQUIRE(exact.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(exact.layers.size() == 1);
+        CHECK_THAT(exact.layers.front().height, Catch::Matchers::WithinAbs(0.08, 1e-9));
+        CHECK_THAT(exact.layers.front().bottom_z, Catch::Matchers::WithinAbs(0.63, 1e-6));
+    }
+
+    SECTION("A fixed 0.2 mm grid finishes a 0.12 mm gap with one minimum-height layer") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        // Entry 6 is [1.2, 1.4] and the overhang starts at 1.6, so a 0.12 gap asks for a top at 1.48: 0.08
+        // of material, exactly the minimum. One layer, no split and no refusal.
+        const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 6, 1.48, 0.08, 0.2);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 1);
+        CHECK(plan.refusal == TopLocalRefusalReason::None);
+        CHECK_THAT(plan.layers.front().bottom_z, Catch::Matchers::WithinAbs(1.4, 1e-9));
+        CHECK_THAT(plan.layers.front().print_z, Catch::Matchers::WithinAbs(1.48, 1e-9));
+        CHECK_THAT(plan.layers.front().height, Catch::Matchers::WithinAbs(0.08, 1e-9));
+        CHECK(plan.layers.front().mapping.plan_index == 0);
+        CHECK(plan.layers.front().mapping.plan_size == 1);
+    }
+
+    SECTION("The EPSILON slack at the slab top decides between a plan and a refusal") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        // 1.6 is the next grid top. A requested top within EPSILON of it would be grouped with the layer
+        // printed there and lifted, which narrows the gap: refused even though it is still below the top.
+        const OrganicTopLocalPlan touching = plan_top_local_layers(grid, 6, 1.6 - 0.5 * EPSILON, 0.08, 0.2);
+        REQUIRE(touching.result == TopLocalOutputLayerResult::Refused);
+        CHECK(touching.refusal == TopLocalRefusalReason::CrossesNextGridTop);
+        CHECK(touching.layers.empty());
+        // The same request 1.5 EPSILON below the top is planned normally.
+        const OrganicTopLocalPlan clear = plan_top_local_layers(grid, 6, 1.6 - 1.5 * EPSILON, 0.08, 0.2);
+        REQUIRE(clear.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(clear.layers.size() == 1);
+        CHECK_THAT(clear.layers.front().height, Catch::Matchers::WithinAbs(0.2 - 1.5 * EPSILON, 2e-6));
+        CHECK(clear.layers.front().print_z + EPSILON < 1.6);
+    }
+
+    SECTION("The height bounds are enforced with EPSILON slack, not exactly") {
+        // Entry 2 stands at 0.9 and the next grid top is 1.2, so the slab is 0.3 mm high.
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(6, 0.3));
+        // Half an EPSILON over the 0.2 maximum is inside the slack: one layer, accepted.
+        const OrganicTopLocalPlan above_max = plan_top_local_layers(grid, 2, 0.9 + 0.2 + 0.5 * EPSILON, 0.08, 0.2);
+        REQUIRE(above_max.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(above_max.layers.size() == 1);
+        CHECK(above_max.layers.front().height <= 0.2 + EPSILON);
+        // 1.5 EPSILON over it no longer fits one layer, so the plan splits instead of printing it.
+        const OrganicTopLocalPlan split = plan_top_local_layers(grid, 2, 0.9 + 0.2 + 1.5 * EPSILON, 0.08, 0.2);
+        REQUIRE(split.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(split.layers.size() == 2);
+        for (const OrganicSupportOutputLayer &layer : split.layers) {
+            INFO("layer " << layer.mapping.plan_index);
+            CHECK(layer.height <= 0.2 + EPSILON);
+        }
+        // Half an EPSILON under the 0.08 minimum is still one layer ...
+        const OrganicTopLocalPlan under_min = plan_top_local_layers(grid, 2, 0.9 + 0.08 - 0.5 * EPSILON, 0.08, 0.2);
+        REQUIRE(under_min.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(under_min.layers.size() == 1);
+        CHECK(under_min.layers.front().height >= 0.08 - EPSILON);
+        // ... 2 EPSILON under it is refused rather than printed thin.
+        const OrganicTopLocalPlan too_thin = plan_top_local_layers(grid, 2, 0.9 + 0.08 - 2. * EPSILON, 0.08, 0.2);
+        REQUIRE(too_thin.result == TopLocalOutputLayerResult::Refused);
+        CHECK(too_thin.refusal == TopLocalRefusalReason::BelowMinHeight);
+        CHECK(too_thin.layers.empty());
+    }
+
+    SECTION("A non-positive maximum means no maximum, and never bypasses the minimum") {
+        // Entry 2 stands at 0.9 on the 0.3 mm grid; a requested top at 1.15 leaves 0.25 of material, more
+        // than the profile's 0.2 maximum.
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(6, 0.3));
+        // A real maximum splits it ...
+        const OrganicTopLocalPlan limited = plan_top_local_layers(grid, 2, 1.15, 0.08, 0.2);
+        REQUIRE(limited.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(limited.layers.size() == 2);
+        for (const OrganicSupportOutputLayer &layer : limited.layers) {
+            INFO("layer " << layer.mapping.plan_index);
+            CHECK(layer.height <= 0.2 + EPSILON);
+        }
+        // ... while 0, a negative value and +infinity all mean "no maximum is known" and print it as one
+        // layer, the shape the single-layer entry has always had.
+        for (const double no_max : { 0., -1., std::numeric_limits<double>::infinity() }) {
+            INFO("maximum " << no_max);
+            const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 2, 1.15, 0.08, no_max);
+            REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+            REQUIRE(plan.layers.size() == 1);
+            CHECK(plan.refusal == TopLocalRefusalReason::None);
+            CHECK_THAT(plan.layers.front().bottom_z, Catch::Matchers::WithinAbs(0.9, 1e-9));
+            CHECK_THAT(plan.layers.front().print_z, Catch::Matchers::WithinAbs(1.15, 1e-9));
+            CHECK_THAT(plan.layers.front().height, Catch::Matchers::WithinAbs(0.25, 1e-9));
+        }
+        // No maximum does not switch the minimum off either: 0.05 of material stays refused.
+        for (const double no_max : { 0., -1., std::numeric_limits<double>::infinity() }) {
+            INFO("maximum " << no_max);
+            const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 2, 0.95, 0.08, no_max);
+            REQUIRE(plan.result == TopLocalOutputLayerResult::Refused);
+            CHECK(plan.refusal == TopLocalRefusalReason::BelowMinHeight);
+            CHECK(plan.layers.empty());
+        }
+        // The installer path follows the same contract and still carries the real contact area.
+        const Polygons contact_area { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(5., 0.),
+                                                Point::new_scale(5., 5.), Point::new_scale(0., 5.) } } };
+        std::map<double, OrganicSupportOutputLayer> layers;
+        REQUIRE(add_top_local_output_layers(layers, grid, 2, 1.15, 0.08, 0., contact_area) ==
+                TopLocalOutputLayerResult::Added);
+        REQUIRE(layers.size() == 1);
+        CHECK_THAT(layers.begin()->second.height, Catch::Matchers::WithinAbs(0.25, 1e-9));
+        CHECK(! layers.begin()->second.polygons.empty());
     }
 }
 

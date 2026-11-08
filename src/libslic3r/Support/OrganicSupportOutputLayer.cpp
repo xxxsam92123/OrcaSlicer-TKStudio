@@ -71,6 +71,10 @@ OrganicTopLocalPlan plan_top_local_layers(const TreeSupportLayerGrid &grid, cons
     //     n >= dist / max_height   (no layer is too thick)   and   n <= dist / min_height   (none too thin).
     // The smallest n in that range has the thickest layers, so if it breaks the minimum no n can keep it:
     // splitting the remainder further only makes the pieces thinner.
+    //
+    // A maximum that is not positive (and `+infinity`, which the single-layer entry passes) means "no
+    // maximum is known": one layer of the whole remainder. The minimum is still enforced below, so this
+    // never turns an unprintable remainder into a thin layer.
     const double dist  = print_z - bottom_z;
     const size_t n_min = max_height > EPSILON ?
         std::max<size_t>(1, size_t(std::ceil((dist - EPSILON) / max_height))) : 1;
@@ -103,7 +107,9 @@ OrganicTopLocalPlan plan_top_local_layers(const TreeSupportLayerGrid &grid, cons
             plan.refusal = TopLocalRefusalReason::BelowMinHeight;
             return plan;
         }
-        if (height > max_height + EPSILON) {
+        // Only a positive maximum bounds the height: `max_height <= 0` says no maximum is known, which
+        // is what the documented contract and the single-layer entry (`+infinity`) mean.
+        if (max_height > EPSILON && height > max_height + EPSILON) {
             plan.layers.clear();
             plan.result  = TopLocalOutputLayerResult::Refused;
             plan.refusal = TopLocalRefusalReason::InfeasibleSplit;
