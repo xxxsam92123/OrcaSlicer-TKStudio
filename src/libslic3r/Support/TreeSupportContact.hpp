@@ -103,7 +103,7 @@ struct OverhangContact
     // Z the support material of this overhang may reach: the object layer's bottom minus
     // `top_z_distance`, i.e. the exact air gap, and never below the top of `contact_layer`. When it lands
     // between two grid layers the caller finishes the contact with a thin layer of its own on top of
-    // `contact_layer` (see ExactContactLayer in TreeSupport3D.cpp); when it lands on a grid layer top it
+    // `contact_layer` (see OrganicSupportOutputLayer in OrganicSupportOutputLayer.hpp); when it lands on a grid layer top it
     // changes nothing. `contact_layer` itself and every object layer keep their Z and height either way.
     double                contact_top_z { 0. };
 };

@@ -28,6 +28,7 @@
 #include "BeltFloorContext.hpp"
 #include "libslic3r/Support/TreeSupportCommon.hpp"
 #include "libslic3r/Support/TreeSupportContact.hpp"
+#include "libslic3r/Support/OrganicSupportOutputLayer.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Support/TreeModelVolumes.hpp"
 #include "libslic3r/Support/SupportParameters.hpp"
@@ -550,6 +551,60 @@ OverhangContact place_overhang_contact(TreeSupportLayerGrid &grid, const LayerIn
         contact.contact_top_z = std::max(grid.z(contact_layer), reference_z - top_z_distance);
     }
     return contact;
+}
+
+TopLocalOutputLayerResult add_top_local_output_layer(std::map<double, OrganicSupportOutputLayer> &layers,
+                                                    const TreeSupportLayerGrid &grid, const LayerIndex contact_layer,
+                                                    const double contact_top_z, const double min_height,
+                                                    const Polygons &polygons)
+{
+    if (polygons.empty() || contact_layer < 0 || size_t(contact_layer) >= grid.size())
+        return TopLocalOutputLayerResult::None;
+    // The source slab the gap ends in: the contact layer's top is where the output layer stands, the next
+    // grid top is where it must not reach. G is read, never renumbered or extended.
+    const double bottom_z   = grid.z(contact_layer);
+    const double next_top_z = grid.z(contact_layer + 1);
+    if (contact_top_z <= bottom_z + EPSILON)
+        return TopLocalOutputLayerResult::None;
+    // Round down to the micron: the air gap may grow by less than a micron, but it can never shrink. Rounding
+    // up is not harmless - a remainder that lies a fraction of a micron below a grid layer top would be
+    // lifted onto that top, which collides with a real top contact there (generate_support_layers() keeps at
+    // most one top contact per print_z, and generate_support_toolpaths() would then print only the first of
+    // the two areas). The bounds are re-checked on the rounded value: flooring may bring it down to (or
+    // below) the contact layer's top, and it may drop the remainder below the printable minimum.
+    const double print_z = std::floor(contact_top_z * 1e6) / 1e6;
+    if (print_z <= bottom_z + EPSILON)
+        return TopLocalOutputLayerResult::None;
+    // generate_support_layers() groups support layers whose print_z are within EPSILON of the group's first
+    // one and prints the whole group at their average Z. An output layer within EPSILON below the next grid
+    // top would join the layer printed at that top and be lifted by up to EPSILON / 2, which makes the
+    // printed air gap narrower than requested. There is no exact layer to reach there: keep the contact on
+    // the whole layer below instead.
+    if (print_z + EPSILON >= next_top_z)
+        return TopLocalOutputLayerResult::Refused;
+    const double height = print_z - bottom_z;
+    if (height < min_height - EPSILON)
+        return TopLocalOutputLayerResult::Refused;
+
+    auto it = layers.find(print_z);
+    if (it == layers.end()) {
+        OrganicSupportOutputLayer layer;
+        layer.bottom_z = bottom_z;
+        layer.print_z  = print_z;
+        layer.height   = height;
+        layer.polygons = polygons;
+        // Areas that ask for the same Z are merged, so they share this slab: the first area's mapping is
+        // the right one for every area merged into it.
+        layer.mapping.source_layer_below   = contact_layer;
+        layer.mapping.source_layer_above   = contact_layer + 1;
+        layer.mapping.object_layer_below   = grid.entries[size_t(contact_layer)].obj_layer_idx;
+        layer.mapping.object_layer_above   = grid.entries[size_t(contact_layer) + 1].obj_layer_idx;
+        layer.mapping.source_bottom_z      = bottom_z;
+        layer.mapping.source_next_top_z    = next_top_z;
+        layers.emplace(print_z, std::move(layer));
+    } else
+        it->second.polygons = union_(it->second.polygons, polygons);
+    return TopLocalOutputLayerResult::Added;
 }
 
 /*!
@@ -1266,87 +1321,6 @@ private:
     std::vector<std::unordered_set<Point, PointHash>>   m_already_inserted;
 };
 
-namespace {
-
-// A support layer whose top is not an object layer top: it finishes the top contact of an overhang whose
-// support_top_z_distance does not end on a layer boundary. It stands on the contact layer, which the
-// object's own grid already carries, so the stack stays continuous: `bottom_z` is that layer's top and
-// `height` the remainder up to the requested gap. Its polygons are the same top contact area, so it is
-// supported by the contact layer below instead of overhanging it. `height` is the only layer height the
-// layer has - it goes to SupportLayer::height, to Flow::with_height() and to ExtrusionPath::height - so
-// the extruded material is exactly as thick as the layer, and no report has to be bent to match it.
-//
-// Only the roof type of top contact gets this layer: the contact of an overhang that has a roof
-// (`placement.roofs` with `dtt_roof == 0`). A profile with `support_interface_top_layers == 0`, a thin
-// overhang that produced no roof, and the raft contact layer keep their whole-layer contact - none of them
-// has a top contact area whose Z could be finished exactly, so none of them is made exact here.
-struct ExactContactLayer
-{
-    double   bottom_z { 0. };
-    double   print_z  { 0. };
-    double   height   { 0. };
-    Polygons polygons;
-};
-
-// Adds one top contact area to the exact contact layer at `print_z`. Areas that ask for the same Z are
-// merged (micron resolution, far below what the printer can move), so one overhang layer never turns into
-// several support layers a few microns apart. Sharing a `print_z` means sharing the contact layer as
-// well: the contact layer is `idx_floor(print_z)` and consecutive grid layers are at least a minimum layer
-// height apart, far more than that rounding, so the first entry's `bottom_z` and `height` are the right
-// ones for every area merged into it. A remainder that cannot stand as its own layer on this profile is
-// refused: one thinner than `min_height`, and one that ends within `EPSILON` below `next_top_z`, where
-// generate_support_layers() would group it with the layer printed at that top and average its Z upwards.
-// The contact then stays on the whole layer below, which leaves a gap wider than requested rather than
-// narrower. That is the only degradation of the exact gap this feature has; the caller reports it instead
-// of silently widening (or, for the grouping case, silently narrowing) the gap.
-enum class ExactContactResult
-{
-    None,    // the gap already ends on a layer top; no extra layer is needed
-    Added,   // a thin contact layer finishes the requested Z
-    Refused  // the remainder cannot be its own layer on this profile: below the minimum layer height, or
-             // within the layer grouping tolerance below the next grid top
-};
-
-ExactContactResult add_exact_contact_area(std::map<double, ExactContactLayer> &layers, const double bottom_z,
-                                          const double next_top_z, const double contact_top_z,
-                                          const double min_height, const Polygons &polygons)
-{
-    if (polygons.empty() || contact_top_z <= bottom_z + EPSILON)
-        return ExactContactResult::None;
-    // Round down to the micron: the air gap may grow by less than a micron, but it can never shrink. Rounding
-    // up is not harmless - a remainder that lies a fraction of a micron below a grid layer top would be
-    // lifted onto that top, which collides with a real top contact there (generate_support_layers() keeps at
-    // most one top contact per print_z, and generate_support_toolpaths() would then print only the first of
-    // the two areas). The bounds are re-checked on the rounded value: flooring may bring it down to (or
-    // below) the contact layer's top, and it may drop the remainder below the printable minimum.
-    const double print_z = std::floor(contact_top_z * 1e6) / 1e6;
-    if (print_z <= bottom_z + EPSILON)
-        return ExactContactResult::None;
-    // generate_support_layers() groups support layers whose print_z are within EPSILON of the group's first
-    // one and prints the whole group at their average Z. An exact contact within EPSILON below the next grid
-    // top would join the layer printed at that top and be lifted by up to EPSILON / 2, which makes the
-    // printed air gap narrower than requested. There is no exact layer to reach there: keep the contact on
-    // the whole layer below instead.
-    if (print_z + EPSILON >= next_top_z)
-        return ExactContactResult::Refused;
-    const double height = print_z - bottom_z;
-    if (height < min_height - EPSILON)
-        return ExactContactResult::Refused;
-    auto it = layers.find(print_z);
-    if (it == layers.end()) {
-        ExactContactLayer layer;
-        layer.bottom_z = bottom_z;
-        layer.print_z  = print_z;
-        layer.height   = height;
-        layer.polygons = polygons;
-        layers.emplace(print_z, std::move(layer));
-    } else
-        it->second.polygons = union_(it->second.polygons, polygons);
-    return ExactContactResult::Added;
-}
-
-} // namespace
-
 int generate_raft_contact(
     const PrintObject               &print_object,
     const TreeSupportSettings       &config,
@@ -1585,12 +1559,15 @@ static void generate_initial_areas(
     const PrintObject               &print_object,
     const TreeModelVolumes          &volumes,
     const TreeSupportSettings       &config,
+    // Whether this object may print support layers that are not object layers. It is the object's
+    // independent_support_layer_height; off keeps every support layer on the object grid.
+    const bool                       independent_output_layers,
     const std::vector<Polygons>     &overhangs,
     const std::vector<LayerIndex>   &overhang_top_layer,
     const std::vector<double>       &overhang_contact_top_z,
     std::vector<SupportElements>    &move_bounds,
     InterfacePlacer                 &interface_placer,
-    std::map<double, ExactContactLayer> &exact_contacts,
+    std::map<double, OrganicSupportOutputLayer> &output_layers,
     // Number of this mesh's top contact areas whose exact gap was refused, and the first such Z. The caller
     // aggregates them over the whole mesh group and logs one warning.
     size_t                          &refused_exact_contacts,
@@ -1799,7 +1776,7 @@ static void generate_initial_areas(
 
             // The top contact (dtt_roof == 0) of this overhang is the area that finishes the air gap. When
             // its exact Z does not land on the contact layer's top, commit() also copies it into a thin
-            // layer at that Z (ExactContactLayer). Everything below stays on the object's grid.
+            // layer at that Z (OrganicSupportOutputLayer). Everything below stays on the object's grid.
             if (exact_top_z > 0.)
                 for (RichInterfacePlacer::PendingRoof &roof : placement.roofs)
                     if (roof.dtt_roof == 0)
@@ -1809,12 +1786,13 @@ static void generate_initial_areas(
 
     for (RichInterfacePlacer::Placement &placement : placements) {
         for (const RichInterfacePlacer::PendingRoof &roof : placement.roofs)
-            if (roof.dtt_roof == 0 && roof.contact_top_z > 0.)
-                if (add_exact_contact_area(exact_contacts,
-                        config.layer_grid.z(LayerIndex(roof.layer_idx)),
-                        config.layer_grid.z(LayerIndex(roof.layer_idx) + 1),
-                        roof.contact_top_z,
-                        print_object.slicing_parameters().min_layer_height, roof.polygons) == ExactContactResult::Refused) {
+            // With independent_support_layer_height off, organic may not print a support layer of its
+            // own: the contact stays on the whole object layer, so the air gap is wider than requested,
+            // never narrower. Nothing is planned and nothing is reported in that case.
+            if (independent_output_layers && roof.dtt_roof == 0 && roof.contact_top_z > 0.)
+                if (add_top_local_output_layer(output_layers, config.layer_grid, LayerIndex(roof.layer_idx),
+                        roof.contact_top_z, print_object.slicing_parameters().min_layer_height, roof.polygons) ==
+                    TopLocalOutputLayerResult::Refused) {
                     // The gap cannot be printed on this profile. Count it and remember the first Z so the
                     // caller can report the whole mesh group once instead of once per mesh.
                     if (refused_exact_contacts ++ == 0)
@@ -3898,7 +3876,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
         // whose top stays at least support_top_z_distance below the overhang - so every object layer and
         // every support layer keep the object's Z and height; when the requested gap ends between two of
         // those layers, the top contact area is finished by one thin layer at the exact Z (see
-        // ExactContactLayer). `config` refers to the copy owned by grouped_meshes.
+        // OrganicSupportOutputLayer). `config` refers to the copy owned by grouped_meshes.
         std::vector<LayerIndex> overhang_top_layer(overhangs.size(), -1);
         std::vector<double>     overhang_contact_top_z(overhangs.size(), 0.);
         {
@@ -3967,8 +3945,8 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
 
         SupportGeneratorLayerStorage layer_storage;
         // Top contact areas whose exact gap Z does not land on an object layer top, keyed by that Z. Filled
-        // by generate_initial_areas(); installed as thin generator layers below, before toolpaths.
-        std::map<double, ExactContactLayer> exact_contacts;
+        // by generate_initial_areas(); installed as top-local output layers below, before toolpaths.
+        std::map<double, OrganicSupportOutputLayer> output_layers;
         SupportGeneratorLayersPtr    top_contacts;
         SupportGeneratorLayersPtr    bottom_contacts;
         SupportGeneratorLayersPtr    interface_layers;
@@ -4011,8 +3989,9 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             size_t exact_gap_refused       = 0;
             double first_refused_contact_z = 0.;
             for (size_t mesh_idx : processing.second)
-                generate_initial_areas(*print.get_object(mesh_idx), volumes, config, overhangs, overhang_top_layer,
-                    overhang_contact_top_z, move_bounds, interface_placer, exact_contacts,
+                generate_initial_areas(*print.get_object(mesh_idx), volumes, config,
+                    support_params.independent_layer_height, overhangs, overhang_top_layer,
+                    overhang_contact_top_z, move_bounds, interface_placer, output_layers,
                     exact_gap_refused, first_refused_contact_z, throw_on_cancel);
             if (exact_gap_refused > 0)
                 // Honest report instead of a silent degradation: the requested gap cannot be printed on this
@@ -4052,12 +4031,12 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             std::tie(interface_layers, base_interface_layers) = generate_interface_layers(print_object.config(), support_params,
                 bottom_contacts, top_contacts, interface_layers, base_interface_layers, intermediate_layers, layer_storage);
 
-            // Install the thin layers that finish an exact air gap. They are top contacts, so they join the
-            // list the toolpath stage reads; sorting keeps the print_z order that stage walks monotonically.
-            // Their polygons are the same contact area the layer below already carries, so they stand on it
-            // instead of overhanging it, and their `height` is the remainder they really print over.
-            for (auto &exact_contact : exact_contacts) {
-                ExactContactLayer &source = exact_contact.second;
+            // Install the top-local output layers that finish an exact air gap. They are top contacts, so
+            // they join the list the toolpath stage reads; sorting keeps the print_z order that stage walks
+            // monotonically. Their polygons are the same contact area the layer below already carries, so
+            // they stand on it instead of overhanging it, and their `height` is the remainder they print.
+            for (auto &output_layer : output_layers) {
+                OrganicSupportOutputLayer &source = output_layer.second;
                 SupportGeneratorLayer &layer = layer_storage.allocate_unguarded(SupporLayerType::TopContact);
                 layer.print_z  = source.print_z;
                 layer.bottom_z = source.bottom_z;

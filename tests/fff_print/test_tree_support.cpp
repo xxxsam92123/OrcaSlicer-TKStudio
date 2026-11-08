@@ -27,6 +27,7 @@
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Support/TreeSupportCommon.hpp"
+#include "libslic3r/Support/OrganicSupportOutputLayer.hpp"
 #include "libslic3r/Support/SupportParameters.hpp"
 #include "libslic3r/Support/SupportLayer.hpp"
 #include "libslic3r/Support/SupportCommon.hpp"
@@ -108,7 +109,7 @@ TriangleMesh two_tier_mesh_with_support_above(float upper_bottom_z = 16.f)
 // wider than asked.
 //
 // `target` is the raw millimetre the gap asks for, but the thin layer is not created at the raw double:
-// add_exact_contact_area() floors it to the micron the slicer's Z axis resolves
+// add_top_local_output_layer() floors it to the micron the slicer's Z axis resolves
 // (`std::floor(contact_top_z * 1e6) / 1e6`, TreeSupport3D.cpp). `top` is that floored Z, so it can sit up
 // to one micron below `target` and the printed air gap is that much wider - never narrower. On the
 // uniform 0.2 mm stack the layer bottom is `print_z - height` of accumulated doubles, e.g.
@@ -130,7 +131,7 @@ ContactExpectation expected_contact(const PrintObject &po, const double layer_bo
         if (layer->print_z <= expected.target + TreeSupport3D::TreeSupportLayerGrid::z_roundoff)
             expected.grid_top = layer->print_z;
     const double remainder = expected.target - expected.grid_top;
-    // The same test add_exact_contact_area() applies: a layer thinner than the profile's minimum layer
+    // The same test add_top_local_output_layer() applies: a layer thinner than the profile's minimum layer
     // height is refused, and with it the exact gap.
     expected.exact = remainder > EPSILON &&
         remainder + EPSILON >= po.slicing_parameters().min_layer_height;
@@ -1425,13 +1426,14 @@ TEST_CASE("An organic top gap follows a variable layer height below the nominal 
 // rather than a whole object layer. The remainder is printable on this profile (it is at least the minimum
 // layer height); a smaller one would leave the contact on the whole layer and widen the gap.
 //
-// independent_support_layer_height is set here because a project that had it on carries it in its config.
-// It does not give organic independent support layers: organic's grid is the object's layers regardless.
-// Slicing's layer synchronized gap processing reads it (it decides whether the top, bottom and raft gaps
-// are rounded to whole object layers, and the Cura derived support planner plans on those gaps), and none
-// of that moves the organic grid; the GUI does not offer the setting for organic ("Independent support
-// layer height is unavailable for organic tree supports"). What this case pins is that the setting reaches
-// the config and does not move the grid - not that the support layers are independent.
+// independent_support_layer_height is set here because a reported project that had it on carries it in
+// its config, and organic honours it: the top contact may be finished by an output layer of its own when
+// it is on, while off keeps every support layer on the object grid. Slicing's layer synchronized gap
+// processing reads the same key (it decides whether the top, bottom and raft gaps are rounded to whole
+// object layers, and the Cura derived support planner plans on those gaps); none of that moves the organic
+// grid, whose branch/collision index stays the object's layer stack. The GUI does not offer the setting
+// for organic yet ("Independent support layer height is unavailable for organic tree supports"), so this
+// case pins the core behaviour only.
 //
 // What this case covers: the raw millimetre in the config, the style routing to the organic generator, and
 // that the gap stays exact below the nominal layer height. The two variable layer height cases ("... follows
@@ -3125,7 +3127,7 @@ TEST_CASE("An organic top gap ends at the requested Z unless its remainder is be
 
     // The gap split: the contact layer of the object grid, the remainder above it, and whether that
     // remainder is printable on this profile. The printable minimum is the profile's own
-    // min_layer_height, the same number add_exact_contact_area() refuses on.
+    // min_layer_height, the same number add_top_local_output_layer() refuses on.
     const double min_layer_height = po.slicing_parameters().min_layer_height;
     const double target     = layer_bottom - gap;
     const double grid_top   = std::floor((target + 1e-9) / 0.2) * 0.2;
@@ -3169,7 +3171,212 @@ TEST_CASE("An organic top gap ends at the requested Z unless its remainder is be
     CHECK(motion.extrusion_at(contact.print_z) > 0.);
 }
 
-// The overhang face of a real slice need not sit on a layer boundary. The upper plate's underside at
+// independent_support_layer_height is the switch for whether support may print layers of its own between
+// the object's layers. Organic plans its branches, its collision volumes and its branch indices on the
+// object's layer grid either way - none of that may move - and the top contact is the one place where it
+// can print a support layer that is not an object layer. On a fixed 0.2 mm profile,
+// support_top_z_distance 0.15 leaves a 0.05 mm remainder above the object layer that carries the plate.
+// With the option on that remainder is a real output layer: non-empty contact area, its own 0.05 mm
+// height, standing on the contact layer. With it off the contact stays on the whole object layer, so the
+// printed air gap is one whole layer - wider than requested, never narrower - and no support layer leaves
+// the object's grid.
+TEST_CASE("An organic top gap prints its own support layer only with independent support layer heights on",
+          "[TreeSupportOrganicGap]")
+{
+    constexpr double layer_height = 0.2;
+    constexpr double gap          = 0.15;
+    const bool       independent  = GENERATE(true, false);
+    INFO("independent_support_layer_height " << independent);
+
+    Slic3r::Print print;
+    slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
+        { "independent_support_layer_height", independent ? 1 : 0 },
+        { "support_top_z_distance",           gap },
+        { "support_interface_top_layers",     2 },
+        // The 0.05 remainder above the contact layer has to be printable for the exact output layer to
+        // exist. The test states that bound instead of relying on a profile default it never set.
+        { "min_layer_height",                 0.04 },
+    });
+    const PrintObject &po = *print.objects().front();
+    REQUIRE_THAT(po.slicing_parameters().min_layer_height, Catch::Matchers::WithinAbs(0.04, 1e-9));
+
+    // The object's own stack is the slicing result and stays the 0.2 mm stack: no support setting may buy
+    // the gap by rewriting it.
+    REQUIRE(po.layer_count() == 95);
+    for (size_t i = 0; i < po.layer_count(); ++ i) {
+        const Layer &layer = *po.get_layer(i);
+        INFO("object layer " << i);
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(layer_height, 1e-9));
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(layer_height * double(i + 1), 1e-9));
+    }
+
+    const double layer_bottom = plate_underside_z(po);
+    REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
+    // The requested Z, and the highest object layer that still keeps the requested gap under the plate.
+    const double target   = layer_bottom - gap;
+    const double grid_top = std::floor((target + 1e-9) / layer_height) * layer_height;
+
+    std::vector<const SupportLayer *> printed_layers;
+    for (const SupportLayer *layer : po.support_layers())
+        if (layer->has_extrusions())
+            printed_layers.emplace_back(layer);
+    REQUIRE(! printed_layers.empty());
+    std::sort(printed_layers.begin(), printed_layers.end(),
+              [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
+
+    // A layer that is not on an object layer top is a support output layer of its own.
+    const auto off_grid = [&po](const SupportLayer &layer) { return object_layer_at(po, layer.print_z) == nullptr; };
+    const SupportLayer &contact = *printed_layers.back();
+
+    if (independent) {
+        // The exact output layer reaches the requested Z, is a real layer of its own and stands on the
+        // contact layer of the object grid.
+        CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(target, 1e-6));
+        CHECK(contact.print_z <= target + 1e-9);
+        CHECK_THAT(contact.bottom_z(), Catch::Matchers::WithinAbs(grid_top, 1e-9));
+        CHECK(contact.height > 0.);
+        CHECK(contact.height >= po.slicing_parameters().min_layer_height - 1e-9);
+        CHECK(contact.height <= layer_height + 1e-9);
+        CHECK_THAT(contact.height, Catch::Matchers::WithinAbs(contact.print_z - contact.bottom_z(), 1e-6));
+        REQUIRE(printed_layers.size() > 1);
+        const SupportLayer &below = *printed_layers[printed_layers.size() - 2];
+        CHECK_THAT(below.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-9));
+        check_supported_from_below(contact, below);
+        // Real material: the contact area has toolpaths, and every path is as thick as the layer.
+        CHECK(! support_covered_area(contact).empty());
+        CHECK(check_layer_paths_thickness(contact, po) > 0);
+        // The rest of the stack never left the object grid: this is the only output layer of its own.
+        size_t off_grid_layers = 0;
+        for (const SupportLayer *layer : printed_layers)
+            off_grid_layers += off_grid(*layer) ? 1 : 0;
+        CHECK(off_grid_layers == 1);
+        // The layer is really printed: the machine moves to its Z and extrudes support there.
+        const GcodeMotion motion = support_gcode_motion(Slic3r::Test::gcode(print));
+        CHECK(motion.extrusion_at(contact.print_z) > 0.);
+        // Same input, same layers.
+        Slic3r::Print again;
+        slice_with_tree_support(two_tier_mesh(), again, "organic", 30, 0, 0, {
+            { "independent_support_layer_height", 1 },
+            { "support_top_z_distance",           gap },
+            { "support_interface_top_layers",     2 },
+            { "min_layer_height",                 0.04 },
+        });
+        const PrintObject &repeated = *again.objects().front();
+        REQUIRE(repeated.support_layers().size() == po.support_layers().size());
+        for (size_t i = 0; i < po.support_layers().size(); ++ i)
+            CHECK_THAT(repeated.support_layers()[i]->print_z, Catch::Matchers::WithinAbs(po.support_layers()[i]->print_z, 1e-12));
+    } else {
+        // No output layer of its own: every printed support layer sits on an object layer and prints that
+        // layer's height, the top contact included. The gap is therefore one whole layer wide.
+        for (const SupportLayer *layer : printed_layers) {
+            INFO("support layer print_z " << layer->print_z << " height " << layer->height);
+            const Layer *owning = object_layer_at(po, layer->print_z);
+            CHECK(owning != nullptr);
+            // Nothing is printed at the requested Z: without the independent layer the gap can only widen.
+            CHECK(std::abs(layer->print_z - target) > 1e-6);
+            if (owning != nullptr)
+                CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(owning->height, 1e-9));
+        }
+        CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-9));
+        CHECK(layer_bottom - contact.print_z >= gap - 1e-9);
+        CHECK_THAT(layer_bottom - contact.print_z, Catch::Matchers::WithinAbs(layer_height, 1e-9));
+    }
+}
+
+// The contract of a top-local output layer on its own, without a slice: G is read and never renumbered, O
+// names the object layers on either side of the finished slab, P is only the output stack's order, and
+// exact / refuse / widen are decided by this one entry point.
+TEST_CASE("An organic output layer maps back to its source slab and refuses an unprintable remainder",
+          "[TreeSupportOrganicGap]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // The object grid of a fixed 0.2 mm profile: entry 7 is the layer [1.4, 1.6].
+    TreeSupportLayerGrid grid;
+    for (int i = 0; i < 10; ++ i) {
+        TreeSupportLayerGrid::Entry entry;
+        entry.print_z       = 0.2 * double(i + 1);
+        entry.bottom_z      = 0.2 * double(i);
+        entry.obj_bottom_z  = entry.bottom_z;
+        entry.height        = 0.2;
+        entry.obj_layer_idx = LayerIndex(i);
+        grid.entries.emplace_back(entry);
+    }
+    REQUIRE(grid.raft_layers == 0);
+
+    const Polygons area_a { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(5., 0.),
+                                       Point::new_scale(5., 5.), Point::new_scale(0., 5.) } } };
+    const Polygons area_b { Polygon{ { Point::new_scale(6., 0.), Point::new_scale(10., 0.),
+                                       Point::new_scale(10., 5.), Point::new_scale(6., 5.) } } };
+
+    std::map<double, OrganicSupportOutputLayer> layers;
+    // G 7 stands on [1.4, 1.6]; the requested 1.65 finishes 0.05 above its top, inside the next slab.
+    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.04, area_a) == TopLocalOutputLayerResult::Added);
+    REQUIRE(layers.size() == 1);
+    {
+        const OrganicSupportOutputLayer &layer = layers.begin()->second;
+        CHECK_THAT(layer.bottom_z, Catch::Matchers::WithinAbs(1.6, 1e-12));
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(1.65, 1e-12));
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(0.05, 1e-12));
+        CHECK(! layer.polygons.empty());
+        CHECK(area(layer.polygons) > 0.);
+        // G and O map back to the slab the layer stands on and the layer that owns the gap above it.
+        CHECK(layer.mapping.source_layer_below == 7);
+        CHECK(layer.mapping.source_layer_above == 8);
+        CHECK(layer.mapping.object_layer_below == 7);
+        CHECK(layer.mapping.object_layer_above == 8);
+        CHECK_THAT(layer.mapping.source_bottom_z, Catch::Matchers::WithinAbs(1.6, 1e-12));
+        CHECK_THAT(layer.mapping.source_next_top_z, Catch::Matchers::WithinAbs(1.8, 1e-12));
+    }
+
+    // A second area at the same Z joins that output layer instead of creating a near duplicate.
+    const double area_before_merge = area(layers.begin()->second.polygons);
+    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.04, area_b) == TopLocalOutputLayerResult::Added);
+    CHECK(layers.size() == 1);
+    CHECK(area(layers.begin()->second.polygons) > area_before_merge);
+
+    // A different Z in the same slab is a second output layer; P is their ascending print_z order.
+    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.7, 0.04, area_a) == TopLocalOutputLayerResult::Added);
+    REQUIRE(layers.size() == 2);
+    CHECK_THAT(layers.begin()->second.print_z, Catch::Matchers::WithinAbs(1.65, 1e-12));
+    CHECK_THAT(layers.rbegin()->second.print_z, Catch::Matchers::WithinAbs(1.7, 1e-12));
+
+    // A remainder thinner than the printable minimum is refused: the contact stays on the whole layer
+    // below, which widens the gap instead of printing a layer the profile cannot print.
+    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.08, area_a) == TopLocalOutputLayerResult::Refused);
+    CHECK(layers.size() == 2);
+    // A remainder within EPSILON of the next grid top would be grouped onto that layer and lifted, which
+    // would narrow the gap: refused, same as before.
+    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.8 - 0.5 * EPSILON, 0.04, area_a) ==
+            TopLocalOutputLayerResult::Refused);
+    CHECK(layers.size() == 2);
+    // A gap that already ends on the contact layer's top needs no output layer at all.
+    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.6, 0.04, area_a) == TopLocalOutputLayerResult::None);
+    CHECK(layers.size() == 2);
+    // Empty geometry and an out-of-range G are no-ops, not empty layers.
+    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.04, Polygons{}) == TopLocalOutputLayerResult::None);
+    REQUIRE(add_top_local_output_layer(layers, grid, LayerIndex(grid.size()), 1.65, 0.04, area_a) ==
+            TopLocalOutputLayerResult::None);
+    CHECK(layers.size() == 2);
+
+    // The key is the existing bool and defaults on: a project that does not carry it keeps the organic
+    // behaviour this branch already has, and only an explicit false turns the output layer off.
+    const DynamicPrintConfig defaults = DynamicPrintConfig::full_print_config();
+    REQUIRE(defaults.has("independent_support_layer_height"));
+    CHECK(defaults.option<ConfigOptionBool>("independent_support_layer_height")->value);
+
+    // The planner only read the grid: same entries, same G and O, nothing inserted, no object layer moved.
+    REQUIRE(grid.size() == 10);
+    for (size_t i = 0; i < grid.size(); ++ i) {
+        INFO("grid entry " << i);
+        CHECK_THAT(grid.entries[i].print_z, Catch::Matchers::WithinAbs(0.2 * double(i + 1), 1e-12));
+        CHECK_THAT(grid.entries[i].bottom_z, Catch::Matchers::WithinAbs(0.2 * double(i), 1e-12));
+        CHECK_THAT(grid.entries[i].height, Catch::Matchers::WithinAbs(0.2, 1e-12));
+        CHECK(grid.entries[i].obj_layer_idx == LayerIndex(i));
+    }
+}
+
+// The overhang face of a real slice need not sit on a layer boundary.
 // 16.05 lands inside the object layer [16.0, 16.2], whose material starts at 16.0; the gap is measured
 // from that boundary, so a requested 0.1 must end the support at 15.9. Measuring it from the mesh face
 // instead put the top at 15.95, i.e. 0.05 of air - narrower than requested, with no warning and without
