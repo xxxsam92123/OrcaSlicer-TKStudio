@@ -3392,6 +3392,294 @@ TEST_CASE("An organic output layer maps back to its source slab and refuses an u
     }
 }
 
+// The top-local layer plan on its own: the Z boundaries, the heights and the P order of the support
+// layers that finish one air gap. Every layer is real material with a height inside the support
+// profile's [min_layer_height, max_suport_layer_height], the layers are contiguous and every one maps
+// back to the G slab and the O layers it finishes. The object grid is only read, never rewritten.
+TEST_CASE("A top-local layer plan splits its slab into layers of a printable height",
+          "[TreeSupportOrganicGap][TreeSupportOrganicGapPlanner]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // The grid build_layer_grid() produces for a list of layer heights: one entry per layer, with the
+    // first `raft` entries standing for raft layers, which own no object layer.
+    auto make_grid = [](const std::vector<double> &heights, size_t raft = 0) {
+        TreeSupportLayerGrid grid;
+        double               bottom = 0.;
+        for (size_t i = 0; i < heights.size(); ++ i) {
+            TreeSupportLayerGrid::Entry entry;
+            entry.bottom_z      = bottom;
+            entry.obj_bottom_z  = bottom;
+            entry.print_z       = bottom + heights[i];
+            entry.height        = heights[i];
+            entry.obj_layer_idx = i < raft ? LayerIndex(-1) : LayerIndex(i - raft);
+            bottom              = entry.print_z;
+            grid.entries.emplace_back(entry);
+        }
+        grid.raft_layers = raft;
+        return grid;
+    };
+
+    SECTION("A fixed 0.2 mm grid finishes a 0.1 mm gap in one layer of its own height") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        // Entry 6 is the layer [1.2, 1.4] and the overhang starts at 1.6, so a 0.1 mm gap asks for a
+        // support top at 1.5: 0.1 mm of material on top of the grid layer.
+        const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 6, 1.5, 0.08, 0.2);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 1);
+        CHECK(plan.refusal == TopLocalRefusalReason::None);
+        const OrganicSupportOutputLayer &layer = plan.layers.front();
+        CHECK_THAT(layer.bottom_z, Catch::Matchers::WithinAbs(1.4, 1e-9));
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(1.5, 1e-9));
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(0.1, 1e-9));
+        // The layer is thinner than the object's 0.2 mm: this different height is the point of an
+        // independent support layer.
+        CHECK(layer.height < grid.h(6) - 1e-9);
+        // G and O map back to the slab it stands on and to the entry directly above that slab.
+        CHECK(layer.mapping.source_layer_below == 6);
+        CHECK(layer.mapping.source_layer_above == 7);
+        CHECK(layer.mapping.object_layer_below == 6);
+        CHECK(layer.mapping.object_layer_above == 7);
+        CHECK_THAT(layer.mapping.source_bottom_z, Catch::Matchers::WithinAbs(1.4, 1e-9));
+        CHECK_THAT(layer.mapping.source_next_top_z, Catch::Matchers::WithinAbs(1.6, 1e-9));
+        CHECK(layer.mapping.plan_index == 0);
+        CHECK(layer.mapping.plan_size == 1);
+    }
+
+    SECTION("A 0.15 mm gap on a 0.2 mm grid is refused at min 0.08 instead of faked") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        // The requested top is 0.05 above the contact layer's top. That is the whole material a finishing
+        // layer could print, and 0.05 is below the profile's 0.08 minimum. No split helps - splitting can
+        // only make the pieces thinner - and ending the support higher would narrow the gap. So the
+        // contact stays on the whole layer below and the printed gap widens from 0.15 to 0.2.
+        const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 6, 1.45, 0.08, 0.2);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == TopLocalRefusalReason::BelowMinHeight);
+        CHECK(plan.layers.empty());
+        // The refusal is caused by the minimum layer height and by nothing else: the material it would
+        // have to print is exactly this thick.
+        CHECK_THAT(grid.z(7) - 0.15 - grid.z(6), Catch::Matchers::WithinAbs(0.05, 1e-9));
+        CHECK(0.05 < 0.08);
+    }
+
+    SECTION("A slab thicker than the support maximum is split into two printable layers") {
+        // 0.3 mm object layers - a 0.4 mm nozzle printing at its maximum - with the support printed
+        // through a 0.2 mm support nozzle, whose maximum layer height is 0.15. A 0.1 mm gap under a
+        // 0.3 mm layer leaves 0.2 mm of material, which no single support layer may print.
+        const TreeSupportLayerGrid grid  = make_grid(std::vector<double>(6, 0.3));
+        // Entry 2 is the layer [0.6, 0.9] and the overhang starts at 1.2.
+        const OrganicTopLocalPlan  plan  = plan_top_local_layers(grid, 2, 1.1, 0.08, 0.15);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 2);
+        CHECK(plan.refusal == TopLocalRefusalReason::None);
+        CHECK_THAT(plan.layers[0].bottom_z, Catch::Matchers::WithinAbs(0.9, 1e-9));
+        CHECK_THAT(plan.layers[0].print_z, Catch::Matchers::WithinAbs(1.0, 1e-9));
+        CHECK_THAT(plan.layers[0].height, Catch::Matchers::WithinAbs(0.1, 1e-9));
+        CHECK_THAT(plan.layers[1].bottom_z, Catch::Matchers::WithinAbs(1.0, 1e-9));
+        CHECK_THAT(plan.layers[1].print_z, Catch::Matchers::WithinAbs(1.1, 1e-9));
+        CHECK_THAT(plan.layers[1].height, Catch::Matchers::WithinAbs(0.1, 1e-9));
+        for (const OrganicSupportOutputLayer &layer : plan.layers) {
+            INFO("layer " << layer.mapping.plan_index);
+            // Every layer of the plan is printable on this profile ...
+            CHECK(layer.height >= 0.08 - 1e-9);
+            CHECK(layer.height <= 0.15 + 1e-9);
+            // ... and is a support layer, not an object layer: 0.1 against the object's 0.3.
+            CHECK(layer.height < grid.h(3) - 1e-9);
+            // All of them finish the same source slab, so they share its G and O mapping.
+            CHECK(layer.mapping.source_layer_below == 2);
+            CHECK(layer.mapping.source_layer_above == 3);
+            CHECK(layer.mapping.object_layer_below == 2);
+            CHECK(layer.mapping.object_layer_above == 3);
+            CHECK_THAT(layer.mapping.source_bottom_z, Catch::Matchers::WithinAbs(0.9, 1e-9));
+            CHECK_THAT(layer.mapping.source_next_top_z, Catch::Matchers::WithinAbs(1.2, 1e-9));
+            CHECK(layer.mapping.plan_size == 2);
+        }
+        // P order is the print order: 0 stands on the grid top, 1 stands on 0, and nothing is missing in
+        // between, so the stack is contiguous.
+        CHECK(plan.layers[0].mapping.plan_index == 0);
+        CHECK(plan.layers[1].mapping.plan_index == 1);
+        CHECK_THAT(plan.layers[1].bottom_z, Catch::Matchers::WithinAbs(plan.layers[0].print_z, 1e-12));
+        CHECK_THAT(plan.layers[0].bottom_z, Catch::Matchers::WithinAbs(grid.z(2), 1e-12));
+    }
+
+    SECTION("The minimum and the maximum layer height bound the plan") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(6, 0.3));
+        // Exactly the maximum: one layer of 0.2 is still allowed.
+        const OrganicTopLocalPlan at_max = plan_top_local_layers(grid, 2, 1.1, 0.08, 0.2);
+        REQUIRE(at_max.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(at_max.layers.size() == 1);
+        CHECK_THAT(at_max.layers.front().height, Catch::Matchers::WithinAbs(0.2, 1e-9));
+        // Just above the maximum: split instead of printing a layer that is too thick.
+        const OrganicTopLocalPlan above_max = plan_top_local_layers(grid, 2, 1.1, 0.08, 0.19);
+        REQUIRE(above_max.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(above_max.layers.size() == 2);
+        for (const OrganicSupportOutputLayer &layer : above_max.layers)
+            CHECK(layer.height <= 0.19 + 1e-9);
+        // Exactly the minimum: one layer of 0.08 is still allowed.
+        const OrganicTopLocalPlan at_min = plan_top_local_layers(grid, 2, 0.98, 0.08, 0.2);
+        REQUIRE(at_min.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(at_min.layers.size() == 1);
+        CHECK_THAT(at_min.layers.front().height, Catch::Matchers::WithinAbs(0.08, 1e-9));
+        // Below the minimum: refused, because printing it would need a layer the profile cannot print.
+        const OrganicTopLocalPlan below_min = plan_top_local_layers(grid, 2, 0.979, 0.08, 0.2);
+        REQUIRE(below_min.result == TopLocalOutputLayerResult::Refused);
+        CHECK(below_min.refusal == TopLocalRefusalReason::BelowMinHeight);
+        CHECK(below_min.layers.empty());
+        // 0.23 does not fit either bound: two layers would be 0.115 each, below the 0.12 minimum.
+        const OrganicTopLocalPlan unsplittable = plan_top_local_layers(grid, 2, 1.13, 0.12, 0.2);
+        REQUIRE(unsplittable.result == TopLocalOutputLayerResult::Refused);
+        CHECK(unsplittable.refusal == TopLocalRefusalReason::InfeasibleSplit);
+        CHECK(unsplittable.layers.empty());
+    }
+
+    SECTION("A contact standing on a raft layer is refused and an object contact above it is planned") {
+        // Two raft layers, then 0.2 mm object layers: entries 0 and 1 are the raft.
+        const TreeSupportLayerGrid grid = make_grid({ 0.3, 0.3, 0.2, 0.2, 0.2, 0.2 }, 2);
+        REQUIRE(grid.raft_layers == 2);
+        REQUIRE(grid.entries[1].obj_layer_idx == -1);
+        // A slab above a raft layer is the raft-to-object gap, which the raft contact owns: no top-local
+        // layer stands on a raft layer, because there is no object layer below it to map onto.
+        const OrganicTopLocalPlan on_raft = plan_top_local_layers(grid, 1, 0.5, 0.08, 0.2);
+        REQUIRE(on_raft.result == TopLocalOutputLayerResult::Refused);
+        CHECK(on_raft.refusal == TopLocalRefusalReason::NotAnObjectLayer);
+        CHECK(on_raft.layers.empty());
+        // Entry 3 is the object layer [0.8, 1.0] and is planned exactly as it is on a raftless grid.
+        const OrganicTopLocalPlan on_object = plan_top_local_layers(grid, 3, 1.13, 0.08, 0.2);
+        REQUIRE(on_object.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(on_object.layers.size() == 1);
+        CHECK_THAT(on_object.layers.front().bottom_z, Catch::Matchers::WithinAbs(1.0, 1e-9));
+        CHECK_THAT(on_object.layers.front().print_z, Catch::Matchers::WithinAbs(1.13, 1e-9));
+        CHECK(on_object.layers.front().mapping.object_layer_below == 1);
+        CHECK(on_object.layers.front().mapping.object_layer_above == 2);
+    }
+
+    SECTION("The plan is the same in a shifted Z frame, as a belt print's grid is") {
+        // build_layer_grid() removes the belt's global Z offset from the object layers, so the plan may
+        // not depend on where the stack starts. The same stack shifted down by an offset gives the same
+        // heights at the shifted Zs.
+        TreeSupportLayerGrid shifted = make_grid(std::vector<double>(6, 0.3));
+        const TreeSupportLayerGrid grid = shifted;
+        const double offset = 0.32;
+        for (TreeSupportLayerGrid::Entry &entry : shifted.entries) {
+            entry.print_z      -= offset;
+            entry.bottom_z     -= offset;
+            entry.obj_bottom_z -= offset;
+        }
+        const OrganicTopLocalPlan plan         = plan_top_local_layers(grid, 2, 1.1, 0.08, 0.15);
+        const OrganicTopLocalPlan shifted_plan = plan_top_local_layers(shifted, 2, 1.1 - offset, 0.08, 0.15);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(shifted_plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == shifted_plan.layers.size());
+        for (size_t i = 0; i < plan.layers.size(); ++ i) {
+            INFO("layer " << i);
+            // The frame shift is exact in double, but the plan floors its Zs to the micron, so compare
+            // the height with that resolution.
+            CHECK_THAT(shifted_plan.layers[i].height, Catch::Matchers::WithinAbs(plan.layers[i].height, 1e-6));
+            CHECK_THAT(shifted_plan.layers[i].print_z, Catch::Matchers::WithinAbs(plan.layers[i].print_z - offset, 1e-6));
+            CHECK_THAT(shifted_plan.layers[i].bottom_z, Catch::Matchers::WithinAbs(plan.layers[i].bottom_z - offset, 1e-6));
+            CHECK(shifted_plan.layers[i].mapping.plan_index == plan.layers[i].mapping.plan_index);
+            CHECK(shifted_plan.layers[i].mapping.plan_size == plan.layers[i].mapping.plan_size);
+        }
+    }
+
+    SECTION("The installer adds every planned layer in P order with the same contact area") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(6, 0.3));
+        const Polygons contact_area { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(5., 0.),
+                                                Point::new_scale(5., 5.), Point::new_scale(0., 5.) } } };
+        std::map<double, OrganicSupportOutputLayer> layers;
+        REQUIRE(add_top_local_output_layers(layers, grid, 2, 1.1, 0.08, 0.15, contact_area) ==
+                TopLocalOutputLayerResult::Added);
+        REQUIRE(layers.size() == 2);
+        // The map is keyed by print_z, so iterating it is the P order the installer relies on.
+        size_t index = 0;
+        for (const auto &entry : layers) {
+            INFO("output layer " << index);
+            CHECK_THAT(entry.second.print_z, Catch::Matchers::WithinAbs(0.9 + 0.1 * double(index + 1), 1e-9));
+            CHECK_THAT(entry.second.bottom_z, Catch::Matchers::WithinAbs(0.9 + 0.1 * double(index), 1e-9));
+            CHECK(entry.second.mapping.plan_index == index);
+            CHECK(entry.second.mapping.plan_size == 2);
+            // Every layer carries the real contact area, not an empty Z-only placeholder.
+            CHECK_THAT(area(entry.second.polygons), Catch::Matchers::WithinAbs(area(contact_area), 1e-6));
+            ++ index;
+        }
+        // A refused plan installs nothing.
+        std::map<double, OrganicSupportOutputLayer> refused;
+        REQUIRE(add_top_local_output_layers(refused, grid, 2, 0.98 - 0.001, 0.08, 0.15, contact_area) ==
+                TopLocalOutputLayerResult::Refused);
+        CHECK(refused.empty());
+    }
+}
+
+// Material thicker than the support profile's maximum layer height is printed as more than one support
+// layer, never as a single too-thick one. 0.3 mm object layers with the support limited to 0.15 mm leave
+// 0.2 mm of material under a 0.1 mm gap, so the contact is two 0.1 mm layers standing on the contact layer
+// of the object grid - and the air gap is still the requested one.
+TEST_CASE("A thick object layer finishes its air gap in two support layers of their own",
+          "[TreeSupportOrganicGap][TreeSupportOrganicGapPlanner]")
+{
+    constexpr double layer_height = 0.3;
+    constexpr double gap          = 0.1;
+    constexpr double max_support  = 0.15;
+
+    Slic3r::Print print;
+    slice_with_tree_support(two_tier_mesh(15.6f), print, "organic", 30, 0, 0, {
+        { "layer_height",                 layer_height },
+        // A uniform 0.3 mm stack, first layer included, so the plate underside is a layer boundary.
+        { "initial_layer_print_height",   layer_height },
+        { "max_layer_height",             max_support },
+        { "min_layer_height",             0.08 },
+        { "support_top_z_distance",       gap },
+        { "support_interface_top_layers", 2 },
+    });
+    const PrintObject &po = *print.objects().front();
+    // The profile really limits the support to 0.15 mm while the object prints 0.3 mm layers: that
+    // mismatch is what forces the split, so the test requires it instead of assuming it.
+    REQUIRE_THAT(po.slicing_parameters().max_suport_layer_height, Catch::Matchers::WithinAbs(max_support, 1e-9));
+    REQUIRE_THAT(po.slicing_parameters().min_layer_height, Catch::Matchers::WithinAbs(0.08, 1e-9));
+    // The object's own stack is untouched: the same layers as without support.
+    for (const Layer *layer : po.layers()) {
+        INFO("object layer " << layer->print_z);
+        CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer_height, 1e-9));
+    }
+
+    const double layer_bottom = plate_underside_z(po);
+    REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(15.6, 1e-6));
+    const double target   = std::floor((layer_bottom - gap) * 1e6) / 1e6;
+    const double grid_top = std::floor((layer_bottom - gap) / layer_height) * layer_height;
+
+    std::vector<const SupportLayer *> printed_layers;
+    for (const SupportLayer *layer : po.support_layers())
+        if (layer->has_extrusions())
+            printed_layers.emplace_back(layer);
+    std::sort(printed_layers.begin(), printed_layers.end(),
+              [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
+    REQUIRE(printed_layers.size() > 1);
+    const SupportLayer &top_layer = *printed_layers.back();
+    const SupportLayer &lower     = *printed_layers[printed_layers.size() - 2];
+    INFO("top support layer " << top_layer.print_z << " height " << top_layer.height);
+    INFO("layer below it     " << lower.print_z << " height " << lower.height);
+
+    // The gap is finished by two layers of 0.1 mm, not by one layer of the whole 0.2 mm: the second one is
+    // what keeps every layer inside the support profile's maximum layer height.
+    CHECK_THAT(top_layer.print_z, Catch::Matchers::WithinAbs(target, 1e-6));
+    CHECK_THAT(top_layer.height, Catch::Matchers::WithinAbs(0.1, 1e-6));
+    CHECK_THAT(lower.print_z, Catch::Matchers::WithinAbs(grid_top + 0.1, 1e-6));
+    CHECK_THAT(lower.height, Catch::Matchers::WithinAbs(0.1, 1e-6));
+    // Both are support layers of their own: no object layer is printed at either Z.
+    CHECK(object_layer_at(po, top_layer.print_z) == nullptr);
+    CHECK(object_layer_at(po, lower.print_z) == nullptr);
+    // The stack is contiguous and its bottom stands on the contact layer of the object grid.
+    CHECK_THAT(top_layer.print_z - lower.print_z, Catch::Matchers::WithinAbs(0.1, 1e-6));
+    CHECK_THAT(lower.bottom_z(), Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    // Real material in both, printed at the height the layer reports.
+    CHECK(! support_covered_area(top_layer).empty());
+    CHECK(! support_covered_area(lower).empty());
+    CHECK(check_layer_paths_thickness(top_layer, po) > 0);
+    CHECK(check_layer_paths_thickness(lower, po) > 0);
+    // The printed air gap is the requested one up to the micron floor, never narrower.
+    check_exact_gap(layer_bottom - top_layer.print_z, gap);
+}
+
 // The overhang face of a real slice need not sit on a layer boundary.
 // 16.05 lands inside the object layer [16.0, 16.2], whose material starts at 16.0; the gap is measured
 // from that boundary, so a requested 0.1 must end the support at 15.9. Measuring it from the mesh face

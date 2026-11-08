@@ -13,6 +13,7 @@
 
 #include "libslic3r/Polygon.hpp"
 
+#include <cstddef>
 #include <map>
 #include <vector>
 
@@ -38,8 +39,8 @@ namespace TreeSupport3D {
 // that slab.
 struct OrganicOutputLayerMapping
 {
-    // G of the grid entry whose top the output layer stands on. Its print_z is the output layer's
-    // bottom_z, so the layer is supported by that object layer instead of overhanging it.
+    // G of the grid entry whose top the lowest layer of the plan stands on. Its print_z is that layer's
+    // bottom_z, so the plan is supported by that object layer instead of overhanging it.
     LayerIndex source_layer_below { -1 };
     // G of the grid entry directly above the finished slab - always `source_layer_below + 1`. This is the
     // upper bound of the slab, NOT necessarily the object layer that owns the overhang: when
@@ -56,6 +57,13 @@ struct OrganicOutputLayerMapping
     // The requested gap Z lies strictly inside it, which is why an output layer is needed at all.
     double     source_bottom_z    { 0. };
     double     source_next_top_z  { 0. };
+    // A slab may need more than one output layer: material thicker than the support profile's maximum
+    // layer height has to be split. `plan_index` is this layer's position in that plan, counted up from
+    // the bottom, and `plan_size` is the number of layers the plan holds. Only `plan_index == 0` stands
+    // on `source_layer_below`; every other layer stands on the print_z of the layer before it, so its
+    // bottom_z is an output-layer top and not a grid Z.
+    size_t     plan_index { 0 };
+    size_t     plan_size  { 1 };
 };
 
 // A support layer that prints between two object layers. `height` is the material thickness it really
@@ -75,28 +83,94 @@ struct OrganicSupportOutputLayer
 enum class TopLocalOutputLayerResult
 {
     None,    // the gap already ends on a grid top; no output layer is needed
-    Added,   // one output layer finishes the requested Z
-    Refused  // the remainder cannot be a layer of its own on this profile: thinner than min_height, or
-             // within EPSILON below the next grid top, where the support layer grouping would lift it.
-             // The contact then stays on the whole grid layer below, so the printed gap is wider than
-             // requested - never narrower. A refusal is reported, never rounded into the request.
+    Added,   // the output layers finish the requested Z
+    Refused  // the remainder cannot be printed as a layer of its own on this profile. The contact then
+             // stays on the whole grid layer below, so the printed gap is wider than requested - never
+             // narrower. A refusal is reported, never rounded into the request.
 };
 
-// Add the top contact `polygons` of `contact_layer` as an output layer at `contact_top_z`.
+// Why a plan produced no layer (with result None) or refused to (with result Refused). A refusal always
+// widens the printed gap; it never narrows it and it never moves an object layer.
+enum class TopLocalRefusalReason
+{
+    None,
+    // None: the contact layer is no grid entry, or it is the topmost one, which has no entry above it to
+    // bound the slab and to name as `source_layer_above`.
+    OutsideGrid,
+    // None: the requested Z is not above the contact layer's top, so the gap already ends on a grid top.
+    OnGridTop,
+    // Refused: the requested Z is at or above the next grid top, including within EPSILON below it. Such a
+    // layer would reach into the object layer above, or be grouped with the layer printed at that top and
+    // lifted by the support layer grouping, which narrows the gap.
+    CrossesNextGridTop,
+    // Refused: the slab stands on a raft layer (`obj_layer_idx < 0`). The raft-to-object gap belongs to
+    // the raft contact, and a raft layer owns no object layer to map an output layer onto.
+    NotAnObjectLayer,
+    // Refused: the material to print is thinner than `min_layer_height`. Splitting can only make the
+    // pieces thinner, so no plan exists; ending the support higher would narrow the gap, which a refusal
+    // never does.
+    BelowMinHeight,
+    // Refused: no count of equal layers puts every height inside [min_layer_height, max_height].
+    InfeasibleSplit,
+};
+
+// The Z plan of the support layers that finish one air gap. It decides boundaries, heights, P order and
+// the G/O mapping and nothing else: the polygons are the caller's to assign, because where the material
+// comes from (a source slice, a branch polygon, a copy of the slab below) is a separate decision.
 //
-// Exact / refuse / widen contract:
-//   - `contact_top_z` is floored to the micron, so the printed gap may grow by less than a micron and
-//     can never shrink. A value at or below the contact layer's top needs no layer (None).
-//   - a remainder that is thinner than `min_height`, or that ends within EPSILON below the next grid top
-//     (generate_support_layers() would group it with the layer printed there and average its Z upwards),
-//     is Refused and adds nothing: the caller widens the gap instead of forcing an illegal layer.
-//   - areas that ask for the same Z are merged into one output layer (same slab, same height, polygons
-//     unioned), so one overhang never turns into several layers a few microns apart.
-//   - a `contact_layer` outside the grid, or the topmost entry (no next entry above it, so no slab to
-//     finish and no entry to name as `source_layer_above`), is a no-op: nothing is added.
+// The plan is the finest legal split of the material the gap leaves: the count is
+// `ceil(remainder / max_height)`, the one with the coarsest layers and therefore the one that fits
+// `min_height` whenever any split does. More, thinner layers would only be printable when the minimum
+// allowed it, and would add Z moves for nothing.
+//
+// The plan never lowers `min_layer_height`, never raises the support top above the requested Z, never
+// writes `grid` and never touches an object layer.
+struct OrganicTopLocalPlan
+{
+    TopLocalOutputLayerResult result  { TopLocalOutputLayerResult::None };
+    TopLocalRefusalReason     refusal { TopLocalRefusalReason::None };
+    // P order: ascending print_z, contiguous, every height inside [min_height, max_height] (within
+    // EPSILON). `layers.front().bottom_z` is the source grid top, `layers.back().print_z` the requested Z
+    // floored to the micron. Empty unless `result == Added`.
+    std::vector<OrganicSupportOutputLayer> layers;
+};
+
+// Plan the support layers that finish the air gap whose top is `contact_top_z` and whose material stands
+// on `contact_layer`. `contact_top_z` is where the support may end - the overhang's owning object layer
+// bottom minus `support_top_z_distance` - and the material spans from the contact layer's top up to it.
+//
+// Contract:
+//   - `contact_top_z` is floored to the micron, so the printed gap may grow by less than a micron and can
+//     never shrink.
+//   - the material is split into `ceil(remainder / max_height)` equally high layers. Every layer is a real
+//     layer with a height in [min_height, max_height]. A remainder that is thinner than `min_height`, or
+//     that no equal split can fit into both bounds of, is Refused and yields no layers: the only legal
+//     reactions to an unprintable remainder are to widen the gap or to report it, never to print a layer
+//     the profile cannot print and never to end the support higher.
+//   - a requested Z at or within EPSILON below the next grid top is Refused: the support layer grouping
+//     would move it up onto that top and narrow the gap.
+//   - a contact layer outside the grid or the topmost entry (no next entry above it) is a no-op, and a
+//     contact layer that is a raft layer is Refused; neither yields layers.
+//   - `max_height <= 0` means "no maximum is known" and yields the single layer of the whole remainder.
 //
 // The grid is read only: G and O are recorded in the mapping, no entry is added, moved or rewritten, and
 // no object layer is touched.
+[[nodiscard]] OrganicTopLocalPlan plan_top_local_layers(
+    const TreeSupportLayerGrid &grid, LayerIndex contact_layer, double contact_top_z,
+    double min_height, double max_height);
+
+// Plan and install the output layers of one contact area into `layers`, keyed by print_z so that iterating
+// the map is the P order. Every installed layer carries `polygons`, the real contact area; areas that ask
+// for the same Z are merged into one layer (same slab, same height, polygons unioned), so one overhang
+// never turns into several layers a few microns apart.
+[[nodiscard]] TopLocalOutputLayerResult add_top_local_output_layers(
+    std::map<double, OrganicSupportOutputLayer> &layers, const TreeSupportLayerGrid &grid,
+    LayerIndex contact_layer, double contact_top_z, double min_height, double max_height,
+    const Polygons &polygons);
+
+// The same installation without a maximum layer height: one layer for the whole remainder. Kept for
+// callers that have no support profile at hand; the generator uses the plural form with the profile's
+// `max_suport_layer_height`.
 [[nodiscard]] TopLocalOutputLayerResult add_top_local_output_layer(
     std::map<double, OrganicSupportOutputLayer> &layers, const TreeSupportLayerGrid &grid,
     LayerIndex contact_layer, double contact_top_z, double min_height, const Polygons &polygons);
