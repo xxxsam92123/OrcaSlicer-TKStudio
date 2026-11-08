@@ -5,7 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <iterator>
 #include <utility>
 
 namespace Slic3r {
@@ -136,39 +136,91 @@ OrganicTopLocalPlan plan_top_local_layers(const TreeSupportLayerGrid &grid, cons
     return plan;
 }
 
-TopLocalOutputLayerResult add_top_local_output_layers(
-    std::map<double, OrganicSupportOutputLayer> &layers, const TreeSupportLayerGrid &grid,
-    const LayerIndex contact_layer, const double contact_top_z, const double min_height,
-    const double max_height, const Polygons &polygons)
+Polygons top_local_output_material(const Polygons &contact_area, const Polygons &source_layer)
 {
-    // Nothing to print: an output layer would be an empty Z-only placeholder.
-    if (polygons.empty())
-        return TopLocalOutputLayerResult::None;
-    const OrganicTopLocalPlan plan = plan_top_local_layers(grid, contact_layer, contact_top_z, min_height, max_height);
-    if (plan.result != TopLocalOutputLayerResult::Added)
-        return plan.result;
-    // Every layer of the plan carries the real contact area of the slab it finishes. Layers from different
-    // contacts that end at the same Z are merged, so one overhang never turns into several layers a few
-    // microns apart.
-    for (const OrganicSupportOutputLayer &planned : plan.layers) {
-        auto it = layers.find(planned.print_z);
-        if (it == layers.end()) {
-            OrganicSupportOutputLayer layer = planned;
-            layer.polygons = polygons;
-            layers.emplace(layer.print_z, std::move(layer));
-        } else
-            it->second.polygons = union_(it->second.polygons, polygons);
-    }
-    return TopLocalOutputLayerResult::Added;
+    // A stack may print only material its source layer really holds. Clipping only ever shrinks the
+    // candidate area, so the output layer can never overhang the layer it stands on; an empty side or an
+    // empty intersection means no material to print, and the installer reports NoMaterial for it.
+    if (contact_area.empty() || source_layer.empty())
+        return Polygons();
+    return intersection(contact_area, source_layer);
 }
 
-TopLocalOutputLayerResult add_top_local_output_layer(
-    std::map<double, OrganicSupportOutputLayer> &layers, const TreeSupportLayerGrid &grid,
-    const LayerIndex contact_layer, const double contact_top_z, const double min_height,
-    const Polygons &polygons)
+TopLocalOutputLayerResult add_top_local_output_layers(
+    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
+    OrganicOutputLayerMaterial material)
 {
-    return add_top_local_output_layers(layers, grid, contact_layer, contact_top_z, min_height,
-                                       std::numeric_limits<double>::infinity(), polygons);
+    if (plan.result != TopLocalOutputLayerResult::Added)
+        return plan.result;
+    if (plan.layers.empty())
+        return TopLocalOutputLayerResult::Refused;
+
+    const size_t     num_layers   = plan.layers.size();
+    const LayerIndex source_below = plan.layers.front().mapping.source_layer_below;
+    // The material must come from the slab the plan finishes. Accepting polygons from anywhere else would
+    // break the one trace that ties a support layer to the object grid.
+    if (material.source_layer_below != source_below)
+        return TopLocalOutputLayerResult::NoMaterial;
+    if (material.polygons.empty())
+        return TopLocalOutputLayerResult::NoMaterial;
+
+    // Validate the whole plan before touching the map. A stack installed half way would print material
+    // without the layer it stands on, and repairing a number here would hide a planner bug instead of
+    // reporting it.
+    double expected_bottom = plan.layers.front().mapping.source_bottom_z;
+    for (size_t i = 0; i < num_layers; ++ i) {
+        const OrganicSupportOutputLayer &layer = plan.layers[i];
+        if (layer.mapping.source_layer_below != source_below ||
+            layer.mapping.plan_size != num_layers || layer.mapping.plan_index != i)
+            return TopLocalOutputLayerResult::Refused;
+        if (std::abs(layer.print_z - (layer.bottom_z + layer.height)) > TreeSupportLayerGrid::z_roundoff)
+            return TopLocalOutputLayerResult::Refused;
+        if (std::abs(layer.bottom_z - expected_bottom) > TreeSupportLayerGrid::z_roundoff)
+            return TopLocalOutputLayerResult::Refused;
+        // generate_support_layers() groups print_z values within EPSILON and prints the group at their
+        // average Z. Two layers closer than that would be lifted into one another, moving the lower one
+        // up and narrowing the gap, so such a plan is not installable.
+        if (i > 0 && layer.print_z - plan.layers[i - 1].print_z <= EPSILON)
+            return TopLocalOutputLayerResult::Refused;
+        expected_bottom = layer.print_z;
+    }
+
+    // Resolve every conflict and every merge before inserting anything. Sharing a print_z is legal only
+    // for the same slab printed at the same thickness - the one merge that cannot change the print.
+    std::vector<Polygons> polygons_to_use;
+    polygons_to_use.reserve(num_layers);
+    for (const OrganicSupportOutputLayer &layer : plan.layers) {
+        const auto exact = layers.find(layer.print_z);
+        if (exact != layers.end()) {
+            if (std::abs(exact->second.bottom_z - layer.bottom_z) > TreeSupportLayerGrid::z_roundoff ||
+                std::abs(exact->second.height - layer.height) > TreeSupportLayerGrid::z_roundoff ||
+                exact->second.mapping.source_layer_below != source_below)
+                return TopLocalOutputLayerResult::Conflicted;
+            polygons_to_use.emplace_back(union_(exact->second.polygons, material.polygons));
+            continue;
+        }
+        const auto next = layers.lower_bound(layer.print_z);
+        if (next != layers.end() && next->first - layer.print_z <= EPSILON)
+            return TopLocalOutputLayerResult::Conflicted;
+        if (next != layers.begin() && layer.print_z - std::prev(next)->first <= EPSILON)
+            return TopLocalOutputLayerResult::Conflicted;
+        polygons_to_use.emplace_back(material.polygons);
+    }
+
+    // Everything passed: install all layers. The mapping travels with the planned layer and is kept
+    // verbatim, so G, O and the P order are still readable after the installation.
+    for (size_t i = 0; i < num_layers; ++ i) {
+        const OrganicSupportOutputLayer &planned = plan.layers[i];
+        const auto exact = layers.find(planned.print_z);
+        if (exact != layers.end())
+            exact->second.polygons = std::move(polygons_to_use[i]);
+        else {
+            OrganicSupportOutputLayer layer = planned;
+            layer.polygons = std::move(polygons_to_use[i]);
+            layers.emplace(layer.print_z, std::move(layer));
+        }
+    }
+    return TopLocalOutputLayerResult::Added;
 }
 
 } // namespace TreeSupport3D

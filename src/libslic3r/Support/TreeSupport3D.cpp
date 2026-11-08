@@ -35,6 +35,7 @@
 #include "libslic3r/Support/SupportLayer.hpp"
 #include "SupportCommon.hpp"
 #include "libslic3r/Surface.hpp"
+#include "libslic3r/Slicing.hpp"
 #include "TriangleMesh.hpp"
 #include "TriangleMeshSlicer.hpp"
 #include "TreeSupport.hpp"
@@ -1492,6 +1493,17 @@ void sample_overhang_area(
     }
 }
 
+// A planned finishing stack and the contact area it was planned for. The plan fixes the Z boundaries and
+// is made while the roofs are collected; the material is resolved later, when the source contact layer
+// has its final polygons (after remove_undefined_layers() and organic_draw_branches()). Keeping the two
+// steps apart is what lets the installer check the material against the plan's own G instead of trusting
+// a roof polygon that may have grown past the layer it belongs to.
+struct PlannedOutputStack
+{
+    OrganicTopLocalPlan plan;
+    Polygons            contact_area;
+};
+
 /*!
  * \brief Creates the initial influence areas (that can later be propagated down) by placing them below the overhang.
  *
@@ -1522,7 +1534,9 @@ static void generate_initial_areas(
     const std::vector<double>       &overhang_contact_top_z,
     std::vector<SupportElements>    &move_bounds,
     InterfacePlacer                 &interface_placer,
-    std::map<double, OrganicSupportOutputLayer> &output_layers,
+    // Planned finishing stacks of this mesh. The plans are made here; their material is resolved and
+    // installed later, once the source contact layers hold their final polygons.
+    std::vector<PlannedOutputStack> &planned_output_stacks,
     // Number of this mesh's top contact areas whose exact gap was refused, and the first such Z. The caller
     // aggregates them over the whole mesh group and logs one warning.
     size_t                          &refused_exact_contacts,
@@ -1740,21 +1754,28 @@ static void generate_initial_areas(
         }
     });
 
+    const SlicingParameters &slicing_params = print_object.slicing_parameters();
     for (RichInterfacePlacer::Placement &placement : placements) {
-        for (const RichInterfacePlacer::PendingRoof &roof : placement.roofs)
+        for (RichInterfacePlacer::PendingRoof &roof : placement.roofs)
             // With independent_support_layer_height off, organic may not print a support layer of its
             // own: the contact stays on the whole object layer, so the air gap is wider than requested,
             // never narrower. Nothing is planned and nothing is reported in that case.
-            if (independent_output_layers && roof.dtt_roof == 0 && roof.contact_top_z > 0.)
-                if (add_top_local_output_layers(output_layers, config.layer_grid, LayerIndex(roof.layer_idx),
-                        roof.contact_top_z, print_object.slicing_parameters().min_layer_height,
-                        print_object.slicing_parameters().max_suport_layer_height, roof.polygons) ==
-                    TopLocalOutputLayerResult::Refused) {
+            if (independent_output_layers && roof.dtt_roof == 0 && roof.contact_top_z > 0.) {
+                OrganicTopLocalPlan plan = plan_top_local_layers(config.layer_grid, LayerIndex(roof.layer_idx),
+                    roof.contact_top_z, slicing_params.min_layer_height,
+                    slicing_params.max_suport_layer_height);
+                if (plan.result == TopLocalOutputLayerResult::Added) {
+                    // The polygons of this roof are only a candidate material: the stack may print only
+                    // the part its source contact layer really ends up holding, which is not known until
+                    // the layer is final. Install later; here only the Z plan and the candidate area.
+                    planned_output_stacks.push_back({ std::move(plan), roof.polygons });
+                } else if (plan.result == TopLocalOutputLayerResult::Refused) {
                     // The gap cannot be printed on this profile. Count it and remember the first Z so the
                     // caller can report the whole mesh group once instead of once per mesh.
                     if (refused_exact_contacts ++ == 0)
                         first_refused_contact_z = roof.contact_top_z;
                 }
+            }
         rich_interface_placer.commit(std::move(placement));
     }
 
@@ -3902,8 +3923,11 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
 
         SupportGeneratorLayerStorage layer_storage;
         // Top contact areas whose exact gap Z does not land on an object layer top, keyed by that Z. Filled
-        // by generate_initial_areas(); installed as top-local output layers below, before toolpaths.
+        // by the installation below from the plans generate_initial_areas() collected and from the final
+        // material of the source contact layer.
         std::map<double, OrganicSupportOutputLayer> output_layers;
+        // Plans made while the roofs were collected; their material is resolved at the installation.
+        std::vector<PlannedOutputStack>             planned_output_stacks;
         SupportGeneratorLayersPtr    top_contacts;
         SupportGeneratorLayersPtr    bottom_contacts;
         SupportGeneratorLayersPtr    interface_layers;
@@ -3948,7 +3972,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             for (size_t mesh_idx : processing.second)
                 generate_initial_areas(*print.get_object(mesh_idx), volumes, config,
                     support_params.independent_layer_height, overhangs, overhang_top_layer,
-                    overhang_contact_top_z, move_bounds, interface_placer, output_layers,
+                    overhang_contact_top_z, move_bounds, interface_placer, planned_output_stacks,
                     exact_gap_refused, first_refused_contact_z, throw_on_cancel);
             if (exact_gap_refused > 0)
                 // Honest report instead of a silent degradation: the requested gap cannot be printed on this
@@ -3992,10 +4016,66 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             std::tie(interface_layers, base_interface_layers) = generate_interface_layers(print_object.config(), support_params,
                 bottom_contacts, top_contacts, interface_layers, base_interface_layers, intermediate_layers, layer_storage);
 
+            // Resolve every planned stack's material against the source contact layer that is now final,
+            // then install it. This runs after remove_undefined_layers(), so top_contacts no longer has one
+            // entry per G: the source layer is found by print_z, never by index. organic_draw_branches()
+            // has already added its roofs to that layer, so `polygons` is the material the stack really
+            // stands on. A roof polygon that grew past the layer is clipped to it here.
+            size_t output_no_material = 0;
+            size_t output_conflicted  = 0;
+            size_t output_refused     = 0;
+            double first_output_refusal_z = 0.;
+            const auto find_top_contact_at = [&top_contacts](const double print_z) -> const SupportGeneratorLayer * {
+                for (const SupportGeneratorLayer *layer : top_contacts)
+                    if (layer != nullptr && std::abs(layer->print_z - print_z) <= TreeSupportLayerGrid::z_roundoff)
+                        return layer;
+                return nullptr;
+            };
+            for (const PlannedOutputStack &stack : planned_output_stacks) {
+                const OrganicSupportOutputLayer &lowest = stack.plan.layers.front();
+                const SupportGeneratorLayer    *source  = find_top_contact_at(lowest.bottom_z);
+                Polygons material;
+                if (source != nullptr)
+                    material = top_local_output_material(stack.contact_area, source->polygons);
+                // The ownership rule is checked, not assumed: the material a stack prints must lie inside
+                // the layer it stands on. Clipping after this point (raft/exclusion/bed/belt) may shrink
+                // both, but nothing may grow the output layer past its source.
+                assert(material.empty() || diff(material, source->polygons).empty());
+                if (material.empty()) {
+                    if (output_no_material ++ == 0)
+                        first_output_refusal_z = lowest.bottom_z;
+                    continue;
+                }
+                const TopLocalOutputLayerResult result = add_top_local_output_layers(output_layers, stack.plan,
+                    { std::move(material), lowest.mapping.source_layer_below });
+                if (result == TopLocalOutputLayerResult::Conflicted) {
+                    if (output_conflicted ++ == 0)
+                        first_output_refusal_z = lowest.print_z;
+                } else if (result == TopLocalOutputLayerResult::NoMaterial) {
+                    if (output_no_material ++ == 0)
+                        first_output_refusal_z = lowest.bottom_z;
+                } else if (result != TopLocalOutputLayerResult::Added) {
+                    // A plan that was Added but no longer installs is reported, never repaired: printing a
+                    // partially installed stack would leave material without the layer it stands on.
+                    if (output_refused ++ == 0)
+                        first_output_refusal_z = lowest.print_z;
+                }
+            }
+            if (output_no_material + output_conflicted + output_refused > 0)
+                BOOST_LOG_TRIVIAL(warning)
+                    << "Organic support: " << (output_no_material + output_conflicted + output_refused)
+                    << " top-local support layer stack(s) were not installed (first at Z " << first_output_refusal_z
+                    << "): " << output_no_material << " had no material on the contact layer they stand on, "
+                    << output_conflicted << " conflicted with an installed layer at the same or a nearly equal Z, "
+                    << output_refused << " were no longer self-consistent. Those areas keep the whole contact "
+                    << "layer below, so their air gap is wider than requested, never narrower.";
+
             // Install the top-local output layers that finish an exact air gap. They are top contacts, so
             // they join the list the toolpath stage reads; sorting keeps the print_z order that stage walks
-            // monotonically. Their polygons are the same contact area the layer below already carries, so
-            // they stand on it instead of overhanging it, and their `height` is the remainder they print.
+            // monotonically. `idx_object_layer_above` is the object layer directly above the slab the
+            // output layer finishes; that field is the one SupportGeneratorLayer defines for a top contact.
+            // G and the P order stay on the OrganicSupportOutputLayer entry, which is kept alive for the
+            // trace back to the plan instead of being forced into an index field that means something else.
             for (auto &output_layer : output_layers) {
                 OrganicSupportOutputLayer &source = output_layer.second;
                 SupportGeneratorLayer &layer = layer_storage.allocate_unguarded(SupporLayerType::TopContact);
@@ -4003,6 +4083,8 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 layer.bottom_z = source.bottom_z;
                 layer.height   = source.height;
                 layer.polygons = std::move(source.polygons);
+                layer.idx_object_layer_above = source.mapping.object_layer_above < 0 ?
+                    size_t(-1) : size_t(source.mapping.object_layer_above);
                 top_contacts.push_back(&layer);
             }
             std::sort(top_contacts.begin(), top_contacts.end(),

@@ -82,11 +82,18 @@ struct OrganicSupportOutputLayer
 // What became of one top contact area whose requested gap Z does not end on a grid layer top.
 enum class TopLocalOutputLayerResult
 {
-    None,    // the gap already ends on a grid top; no output layer is needed
-    Added,   // the output layers finish the requested Z
-    Refused  // the remainder cannot be printed as a layer of its own on this profile. The contact then
-             // stays on the whole grid layer below, so the printed gap is wider than requested - never
-             // narrower. A refusal is reported, never rounded into the request.
+    None,        // the gap already ends on a grid top; no output layer is needed
+    Added,       // the output layers finish the requested Z
+    Refused,     // the remainder cannot be printed as a layer of its own on this profile, or the plan is
+                 // not self-consistent. The contact then stays on the whole grid layer below, so the
+                 // printed gap is wider than requested - never narrower. A refusal is reported, never
+                 // rounded into the request.
+    Conflicted,  // a planned layer would share a print_z with an installed layer of another bottom or
+                 // height, or sit within EPSILON of one: the two would be grouped downstream and either be
+                 // lifted (narrowing the gap) or silently lose one material. Nothing of the plan is
+                 // installed.
+    NoMaterial   // the material is empty or does not come from the slab the plan names. No empty Z-only
+                 // layer is ever installed for it.
 };
 
 // Why a plan produced no layer (with result None) or refused to (with result Refused). A refusal always
@@ -166,21 +173,52 @@ struct OrganicTopLocalPlan
     const TreeSupportLayerGrid &grid, LayerIndex contact_layer, double contact_top_z,
     double min_height, double max_height);
 
-// Plan and install the output layers of one contact area into `layers`, keyed by print_z so that iterating
-// the map is the P order. Every installed layer carries `polygons`, the real contact area; areas that ask
-// for the same Z are merged into one layer (same slab, same height, polygons unioned), so one overhang
-// never turns into several layers a few microns apart.
-[[nodiscard]] TopLocalOutputLayerResult add_top_local_output_layers(
-    std::map<double, OrganicSupportOutputLayer> &layers, const TreeSupportLayerGrid &grid,
-    LayerIndex contact_layer, double contact_top_z, double min_height, double max_height,
-    const Polygons &polygons);
+// The real material one output-layer stack prints, traced back to the support layer it stands on.
+//
+// The plan decides the Z boundaries and the order; it deliberately carries no polygons, because where
+// the material comes from is a separate decision. A top-local stack finishes one source slab, so its
+// material is the part of the contact area that the source slab's support layer really holds: a roof
+// that grew past the layer it belongs to must not print air above the layer's edge, and a source layer
+// that was reduced (or that organic_draw_branches() extended with another roof) decides the result.
+//
+// `source_layer_below` must be the G entry whose top the stack stands on. It is checked against the
+// plan's own mapping, so the traceability survives all the way to the installation instead of being a
+// comment on the call site.
+struct OrganicOutputLayerMaterial
+{
+    Polygons   polygons;
+    LayerIndex source_layer_below { -1 };
+};
 
-// The same installation without a maximum layer height: one layer for the whole remainder. Kept for
-// callers that have no support profile at hand; the generator uses the plural form with the profile's
-// `max_suport_layer_height`.
-[[nodiscard]] TopLocalOutputLayerResult add_top_local_output_layer(
-    std::map<double, OrganicSupportOutputLayer> &layers, const TreeSupportLayerGrid &grid,
-    LayerIndex contact_layer, double contact_top_z, double min_height, const Polygons &polygons);
+// The material a finishing stack may claim: `contact_area` clipped to the source layer's final
+// polygons. Returns empty when either side is empty, which the installer turns into NoMaterial rather
+// than an empty output layer.
+Polygons top_local_output_material(const Polygons &contact_area, const Polygons &source_layer);
+
+// Install every layer of `plan` into `layers`, keyed by print_z so that iterating the map is the P
+// order. `layers` may already hold output layers of other contact areas.
+//
+// The installation is all-or-nothing: the plan and the material are validated first, and only when every
+// layer passes is anything inserted.
+//
+//   Added      - every layer of the plan is installed. Its mapping (G, O, the slab Zs and P order) is
+//                kept verbatim on the installed entry, so a consumer can still tell which slab the
+//                layer finishes. Two plans that agree on bottom_z and height merge their polygons into
+//                one layer, which is the only legal merge: same slab, same thickness.
+//   None / Refused - the plan produced nothing. No layer is installed.
+//   NoMaterial - `material.polygons` is empty or `material.source_layer_below` is not the plan's slab.
+//                No layer is installed, and no empty Z-only placeholder ever is.
+//   Conflicted - a planned layer shares its print_z with an installed layer of a different bottom_z or
+//                height, or lies within EPSILON (the downstream layer-grouping tolerance) of an
+//                installed one, or disagrees with the installed layer's mapping. Nothing of this plan
+//                is installed, so the stack never ends up half built.
+//
+// A plan that is not self-consistent (print_z != bottom_z + height, non-contiguous layers, wrong
+// plan_index / plan_size, layers within EPSILON of each other) is refused instead of being repaired:
+// the downstream grouping would otherwise lift one of them and narrow the gap.
+[[nodiscard]] TopLocalOutputLayerResult add_top_local_output_layers(
+    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
+    OrganicOutputLayerMaterial material);
 
 } // namespace TreeSupport3D
 } // namespace Slic3r

@@ -110,7 +110,7 @@ TriangleMesh two_tier_mesh_with_support_above(float upper_bottom_z = 16.f)
 // wider than asked.
 //
 // `target` is the raw millimetre the gap asks for, but the thin layer is not created at the raw double:
-// add_top_local_output_layer() floors it to the micron the slicer's Z axis resolves
+// plan_top_local_layers() floors it to the micron the slicer's Z axis resolves
 // (`std::floor(contact_top_z * 1e6) / 1e6`, TreeSupport3D.cpp). `top` is that floored Z, so it can sit up
 // to one micron below `target` and the printed air gap is that much wider - never narrower. On the
 // uniform 0.2 mm stack the layer bottom is `print_z - height` of accumulated doubles, e.g.
@@ -132,7 +132,7 @@ ContactExpectation expected_contact(const PrintObject &po, const double layer_bo
         if (layer->print_z <= expected.target + TreeSupport3D::TreeSupportLayerGrid::z_roundoff)
             expected.grid_top = layer->print_z;
     const double remainder = expected.target - expected.grid_top;
-    // The same test add_top_local_output_layer() applies: a layer thinner than the profile's minimum layer
+    // The same test the planner applies: a layer thinner than the profile's minimum layer
     // height is refused, and with it the exact gap.
     expected.exact = remainder > EPSILON &&
         remainder + EPSILON >= po.slicing_parameters().min_layer_height;
@@ -3128,7 +3128,7 @@ TEST_CASE("An organic top gap ends at the requested Z unless its remainder is be
 
     // The gap split: the contact layer of the object grid, the remainder above it, and whether that
     // remainder is printable on this profile. The printable minimum is the profile's own
-    // min_layer_height, the same number add_top_local_output_layer() refuses on.
+    // min_layer_height, the same number the planner refuses on.
     const double min_layer_height = po.slicing_parameters().min_layer_height;
     const double target     = layer_bottom - gap;
     const double grid_top   = std::floor((target + 1e-9) / 0.2) * 0.2;
@@ -3294,7 +3294,8 @@ TEST_CASE("An organic top gap prints its own support layer only with independent
 
 // The contract of a top-local output layer on its own, without a slice: G is read and never renumbered, O
 // names the object layers on either side of the finished slab, P is only the output stack's order, and
-// exact / refuse / widen are decided by this one entry point.
+// exact / refuse / widen are decided by the planner and the installer together. The plan carries the Z
+// boundaries, the material is resolved separately from the source layer, and the installer validates both.
 TEST_CASE("An organic output layer maps back to its source slab and refuses an unprintable remainder",
           "[TreeSupportOrganicGap]")
 {
@@ -3318,9 +3319,18 @@ TEST_CASE("An organic output layer maps back to its source slab and refuses an u
     const Polygons area_b { Polygon{ { Point::new_scale(6., 0.), Point::new_scale(10., 0.),
                                        Point::new_scale(10., 5.), Point::new_scale(6., 5.) } } };
 
+    // Plans and installs one contact area, naming the G entry its material was taken from.
+    const auto install = [&grid](std::map<double, OrganicSupportOutputLayer> &layers, LayerIndex contact,
+                                 double contact_top_z, double min_height, const Polygons &polygons,
+                                 LayerIndex material_source) {
+        return add_top_local_output_layers(
+            layers, plan_top_local_layers(grid, contact, contact_top_z, min_height, 0.2),
+            { polygons, material_source });
+    };
+
     std::map<double, OrganicSupportOutputLayer> layers;
     // G 7 stands on [1.4, 1.6]; the requested 1.65 finishes 0.05 above its top, inside the next slab.
-    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.04, area_a) == TopLocalOutputLayerResult::Added);
+    REQUIRE(install(layers, 7, 1.65, 0.04, area_a, 7) == TopLocalOutputLayerResult::Added);
     REQUIRE(layers.size() == 1);
     {
         const OrganicSupportOutputLayer &layer = layers.begin()->second;
@@ -3337,42 +3347,44 @@ TEST_CASE("An organic output layer maps back to its source slab and refuses an u
         CHECK(layer.mapping.object_layer_above == 8);
         CHECK_THAT(layer.mapping.source_bottom_z, Catch::Matchers::WithinAbs(1.6, 1e-12));
         CHECK_THAT(layer.mapping.source_next_top_z, Catch::Matchers::WithinAbs(1.8, 1e-12));
+        CHECK(layer.mapping.plan_index == 0);
+        CHECK(layer.mapping.plan_size == 1);
     }
 
     // A second area at the same Z joins that output layer instead of creating a near duplicate.
     const double area_before_merge = area(layers.begin()->second.polygons);
-    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.04, area_b) == TopLocalOutputLayerResult::Added);
+    REQUIRE(install(layers, 7, 1.65, 0.04, area_b, 7) == TopLocalOutputLayerResult::Added);
     CHECK(layers.size() == 1);
     CHECK(area(layers.begin()->second.polygons) > area_before_merge);
 
     // A different Z in the same slab is a second output layer; P is their ascending print_z order.
-    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.7, 0.04, area_a) == TopLocalOutputLayerResult::Added);
+    REQUIRE(install(layers, 7, 1.7, 0.04, area_a, 7) == TopLocalOutputLayerResult::Added);
     REQUIRE(layers.size() == 2);
     CHECK_THAT(layers.begin()->second.print_z, Catch::Matchers::WithinAbs(1.65, 1e-12));
     CHECK_THAT(layers.rbegin()->second.print_z, Catch::Matchers::WithinAbs(1.7, 1e-12));
 
     // A remainder thinner than the printable minimum is refused: the contact stays on the whole layer
     // below, which widens the gap instead of printing a layer the profile cannot print.
-    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.08, area_a) == TopLocalOutputLayerResult::Refused);
+    REQUIRE(install(layers, 7, 1.65, 0.08, area_a, 7) == TopLocalOutputLayerResult::Refused);
     CHECK(layers.size() == 2);
     // A remainder within EPSILON of the next grid top would be grouped onto that layer and lifted, which
     // would narrow the gap: refused, same as before.
-    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.8 - 0.5 * EPSILON, 0.04, area_a) ==
-            TopLocalOutputLayerResult::Refused);
+    REQUIRE(install(layers, 7, 1.8 - 0.5 * EPSILON, 0.04, area_a, 7) == TopLocalOutputLayerResult::Refused);
     CHECK(layers.size() == 2);
     // A gap that already ends on the contact layer's top needs no output layer at all.
-    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.6, 0.04, area_a) == TopLocalOutputLayerResult::None);
+    REQUIRE(install(layers, 7, 1.6, 0.04, area_a, 7) == TopLocalOutputLayerResult::None);
     CHECK(layers.size() == 2);
-    // Empty geometry and a G outside the grid are no-ops, not empty layers. A negative G is out of range
-    // in the same way; a grid is never indexed backwards.
-    REQUIRE(add_top_local_output_layer(layers, grid, 7, 1.65, 0.04, Polygons{}) == TopLocalOutputLayerResult::None);
-    REQUIRE(add_top_local_output_layer(layers, grid, LayerIndex(grid.size()), 1.65, 0.04, area_a) ==
+    // Empty material and a G outside the grid are no-ops, not empty layers. Empty material is reported as
+    // NoMaterial: a Z-only placeholder is never installed. A negative G is out of range in the same way;
+    // a grid is never indexed backwards.
+    REQUIRE(install(layers, 7, 1.65, 0.04, Polygons{}, 7) == TopLocalOutputLayerResult::NoMaterial);
+    REQUIRE(install(layers, LayerIndex(grid.size()), 1.65, 0.04, area_a, LayerIndex(grid.size())) ==
             TopLocalOutputLayerResult::None);
-    REQUIRE(add_top_local_output_layer(layers, grid, -1, 1.65, 0.04, area_a) == TopLocalOutputLayerResult::None);
+    REQUIRE(install(layers, -1, 1.65, 0.04, area_a, -1) == TopLocalOutputLayerResult::None);
     // The topmost entry has no next entry: a gap that would end inside the slab above it has no entity to
     // name as source_layer_above, and reading entries[contact_layer + 1] there would run off the vector.
     // It is rejected outright rather than served by extrapolating grid.z() past the last entry.
-    REQUIRE(add_top_local_output_layer(layers, grid, LayerIndex(grid.size()) - 1, 2.05, 0.04, area_a) ==
+    REQUIRE(install(layers, LayerIndex(grid.size()) - 1, 2.05, 0.04, area_a, LayerIndex(grid.size()) - 1) ==
             TopLocalOutputLayerResult::None);
     CHECK(layers.size() == 2);
 
@@ -3587,8 +3599,11 @@ TEST_CASE("A top-local layer plan splits its slab into layers of a printable hei
         const TreeSupportLayerGrid grid = make_grid(std::vector<double>(6, 0.3));
         const Polygons contact_area { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(5., 0.),
                                                 Point::new_scale(5., 5.), Point::new_scale(0., 5.) } } };
+        const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 2, 1.1, 0.08, 0.15);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
         std::map<double, OrganicSupportOutputLayer> layers;
-        REQUIRE(add_top_local_output_layers(layers, grid, 2, 1.1, 0.08, 0.15, contact_area) ==
+        // The material is resolved from the slab the plan stands on, so the installer checks its G.
+        REQUIRE(add_top_local_output_layers(layers, plan, { contact_area, 2 }) ==
                 TopLocalOutputLayerResult::Added);
         REQUIRE(layers.size() == 2);
         // The map is keyed by print_z, so iterating it is the P order the installer relies on.
@@ -3605,8 +3620,9 @@ TEST_CASE("A top-local layer plan splits its slab into layers of a printable hei
         }
         // A refused plan installs nothing.
         std::map<double, OrganicSupportOutputLayer> refused;
-        REQUIRE(add_top_local_output_layers(refused, grid, 2, 0.98 - 0.001, 0.08, 0.15, contact_area) ==
-                TopLocalOutputLayerResult::Refused);
+        REQUIRE(add_top_local_output_layers(
+                    refused, plan_top_local_layers(grid, 2, 0.98 - 0.001, 0.08, 0.15),
+                    { contact_area, 2 }) == TopLocalOutputLayerResult::Refused);
         CHECK(refused.empty());
     }
 
@@ -3767,11 +3783,195 @@ TEST_CASE("A top-local layer plan splits its slab into layers of a printable hei
         const Polygons contact_area { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(5., 0.),
                                                 Point::new_scale(5., 5.), Point::new_scale(0., 5.) } } };
         std::map<double, OrganicSupportOutputLayer> layers;
-        REQUIRE(add_top_local_output_layers(layers, grid, 2, 1.15, 0.08, 0., contact_area) ==
-                TopLocalOutputLayerResult::Added);
+        REQUIRE(add_top_local_output_layers(layers, plan_top_local_layers(grid, 2, 1.15, 0.08, 0.),
+                                            { contact_area, 2 }) == TopLocalOutputLayerResult::Added);
         REQUIRE(layers.size() == 1);
         CHECK_THAT(layers.begin()->second.height, Catch::Matchers::WithinAbs(0.25, 1e-9));
         CHECK(! layers.begin()->second.polygons.empty());
+    }
+}
+
+// Installing a top-local stack is an ownership decision, not a Z bookkeeping one. The material a stack
+// prints is the part of its contact area that the source support layer really holds, the install is
+// all-or-nothing, and an install that cannot be justified is refused instead of producing a stack half
+// material and half placeholder. These cases drive the production entry points - the planner, the
+// material rule and the installer - rather than a copy of their arithmetic.
+TEST_CASE("A top-local stack claims only its source layer's material and installs atomically",
+          "[TreeSupportOrganicGap][TreeSupportOrganicGapInstall]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // Six 0.3 mm layers: entry 2 is the layer [0.6, 0.9], a 0.1 mm gap asks for 1.1.
+    TreeSupportLayerGrid grid;
+    for (int i = 0; i < 6; ++ i) {
+        TreeSupportLayerGrid::Entry entry;
+        entry.bottom_z      = 0.3 * double(i);
+        entry.obj_bottom_z  = entry.bottom_z;
+        entry.print_z       = 0.3 * double(i + 1);
+        entry.height        = 0.3;
+        entry.obj_layer_idx = LayerIndex(i);
+        grid.entries.emplace_back(entry);
+    }
+    // The plan splits the 0.2 mm the slab leaves into two 0.1 mm layers: P0 [0.9, 1.0], P1 [1.0, 1.1].
+    const OrganicTopLocalPlan plan = plan_top_local_layers(grid, 2, 1.1, 0.08, 0.15);
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 2);
+
+    // The roof really grew past the layer it belongs to: 0..10 mm against the layer's 0..5 mm.
+    const Polygons roof { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(10., 0.),
+                                     Point::new_scale(10., 10.), Point::new_scale(0., 10.) } } };
+    const Polygons source_layer { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(5., 0.),
+                                            Point::new_scale(5., 5.), Point::new_scale(0., 5.) } } };
+    const Polygons other_area { Polygon{ { Point::new_scale(6., 0.), Point::new_scale(9., 0.),
+                                          Point::new_scale(9., 3.), Point::new_scale(6., 3.) } } };
+    // The roof is 10x10 mm against the source layer's 5x5 mm; area() is in scaled units, so compare the
+    // ratio rather than a millimetre value.
+    REQUIRE_THAT(area(roof) / area(source_layer), Catch::Matchers::WithinAbs(4., 1e-9));
+
+    SECTION("The material is clipped to the source layer before any layer is installed") {
+        const Polygons material = top_local_output_material(roof, source_layer);
+        // Only the part the source layer holds survives: the stack may not print air beside it.
+        REQUIRE(! material.empty());
+        CHECK_THAT(area(material), Catch::Matchers::WithinAbs(area(source_layer), 1e-6));
+        CHECK(area(diff(material, source_layer)) < 1e-6);
+
+        std::map<double, OrganicSupportOutputLayer> layers;
+        REQUIRE(add_top_local_output_layers(layers, plan, { material, 2 }) ==
+                TopLocalOutputLayerResult::Added);
+        REQUIRE(layers.size() == 2);
+        size_t index = 0;
+        for (const auto &entry : layers) {
+            INFO("output layer " << index);
+            // Every layer is real material and only the source layer's own area.
+            CHECK(! entry.second.polygons.empty());
+            CHECK(area(entry.second.polygons) > 0.);
+            CHECK(area(diff(entry.second.polygons, source_layer)) < 1e-6);
+            CHECK_THAT(area(entry.second.polygons), Catch::Matchers::WithinAbs(area(source_layer), 1e-6));
+            // The G/O/P mapping reaches the installed entry untouched, per layer.
+            CHECK(entry.second.mapping.source_layer_below == 2);
+            CHECK(entry.second.mapping.source_layer_above == 3);
+            CHECK(entry.second.mapping.object_layer_below == 2);
+            CHECK(entry.second.mapping.object_layer_above == 3);
+            CHECK(entry.second.mapping.plan_index == index);
+            CHECK(entry.second.mapping.plan_size == 2);
+            CHECK_THAT(entry.second.bottom_z, Catch::Matchers::WithinAbs(plan.layers[index].bottom_z, 1e-12));
+            CHECK_THAT(entry.second.print_z, Catch::Matchers::WithinAbs(plan.layers[index].print_z, 1e-12));
+            ++ index;
+        }
+    }
+
+    SECTION("An empty intersection installs no layer at all") {
+        // The roof and the source layer do not overlap: there is no material this stack may print.
+        const Polygons disjoint_roof { Polygon{ { Point::new_scale(6., 0.), Point::new_scale(10., 0.),
+                                                 Point::new_scale(10., 5.), Point::new_scale(6., 5.) } } };
+        const Polygons material = top_local_output_material(disjoint_roof, source_layer);
+        CHECK(material.empty());
+
+        std::map<double, OrganicSupportOutputLayer> layers;
+        REQUIRE(add_top_local_output_layers(layers, plan, { material, 2 }) ==
+                TopLocalOutputLayerResult::NoMaterial);
+        CHECK(layers.empty());
+    }
+
+    SECTION("Material named from another source slab is refused") {
+        std::map<double, OrganicSupportOutputLayer> layers;
+        // The polygons are fine, but they are not this plan's slab: accepting them would break the
+        // G-to-material trace the mapping exists for.
+        REQUIRE(add_top_local_output_layers(layers, plan, { source_layer, 1 }) ==
+                TopLocalOutputLayerResult::NoMaterial);
+        CHECK(layers.empty());
+    }
+
+    SECTION("A layer at the same Z with another bottom or height refuses the whole stack") {
+        // Another slab happened to land on P1's print_z with a different thickness. Unioning them would
+        // print one bottom_z with two materials, and the downstream grouping would keep only one.
+        std::map<double, OrganicSupportOutputLayer> layers;
+        OrganicSupportOutputLayer installed;
+        installed.bottom_z = 1.05;
+        installed.print_z  = 1.1;
+        installed.height   = 0.05;
+        installed.polygons = other_area;
+        layers.emplace(installed.print_z, installed);
+
+        REQUIRE(add_top_local_output_layers(layers, plan, { source_layer, 2 }) ==
+                TopLocalOutputLayerResult::Conflicted);
+        // Atomic: P0 [0.9, 1.0] was valid but is not installed either.
+        REQUIRE(layers.size() == 1);
+        CHECK(layers.find(1.0) == layers.end());
+        const OrganicSupportOutputLayer &untouched = layers.at(1.1);
+        CHECK_THAT(untouched.bottom_z, Catch::Matchers::WithinAbs(1.05, 1e-12));
+        CHECK_THAT(untouched.height, Catch::Matchers::WithinAbs(0.05, 1e-12));
+        CHECK_THAT(area(untouched.polygons), Catch::Matchers::WithinAbs(area(other_area), 1e-6));
+    }
+
+    SECTION("A layer within the downstream grouping tolerance is refused instead of merged") {
+        // generate_support_layers() groups print_z values within EPSILON and prints the group at their
+        // average Z, which would lift the lower layer and narrow the gap.
+        std::map<double, OrganicSupportOutputLayer> layers;
+        OrganicSupportOutputLayer installed;
+        installed.bottom_z = 1.0 + 0.5 * EPSILON - 0.05;
+        installed.print_z  = 1.0 + 0.5 * EPSILON;
+        installed.height   = 0.05;
+        installed.polygons = other_area;
+        layers.emplace(installed.print_z, installed);
+
+        REQUIRE(add_top_local_output_layers(layers, plan, { source_layer, 2 }) ==
+                TopLocalOutputLayerResult::Conflicted);
+        REQUIRE(layers.size() == 1);
+        CHECK(layers.find(1.0) == layers.end());
+        CHECK(layers.find(1.1) == layers.end());
+    }
+
+    SECTION("A plan that is not self-consistent is refused, never repaired") {
+        OrganicTopLocalPlan broken = plan;
+        // print_z no longer equals bottom_z + height.
+        broken.layers[1].height += 0.01;
+        std::map<double, OrganicSupportOutputLayer> layers;
+        REQUIRE(add_top_local_output_layers(layers, broken, { source_layer, 2 }) ==
+                TopLocalOutputLayerResult::Refused);
+        CHECK(layers.empty());
+    }
+
+    SECTION("Layers that the downstream grouping would merge are refused") {
+        // min_height <= EPSILON disables the minimum (documented), so a plan may legally ask for two
+        // layers 0.05 micron apart. They would be grouped downstream and printed as one zavg; the
+        // installer has to reject that plan instead of relying on the grouping.
+        OrganicTopLocalPlan tiny;
+        tiny.result = TopLocalOutputLayerResult::Added;
+        for (size_t i = 0; i < 2; ++ i) {
+            OrganicSupportOutputLayer layer;
+            layer.bottom_z = 0.9 + 5e-5 * double(i);
+            layer.print_z  = layer.bottom_z + 5e-5;
+            layer.height   = 5e-5;
+            layer.mapping.source_layer_below = 2;
+            layer.mapping.source_layer_above = 3;
+            layer.mapping.object_layer_below = 2;
+            layer.mapping.object_layer_above = 3;
+            layer.mapping.source_bottom_z    = 0.9;
+            layer.mapping.source_next_top_z  = 1.2;
+            layer.mapping.plan_index         = i;
+            layer.mapping.plan_size          = 2;
+            tiny.layers.emplace_back(layer);
+        }
+        std::map<double, OrganicSupportOutputLayer> layers;
+        REQUIRE(add_top_local_output_layers(layers, tiny, { source_layer, 2 }) ==
+                TopLocalOutputLayerResult::Refused);
+        CHECK(layers.empty());
+    }
+
+    SECTION("Two contact areas of the same slab merge into one stack") {
+        std::map<double, OrganicSupportOutputLayer> layers;
+        REQUIRE(add_top_local_output_layers(layers, plan, { source_layer, 2 }) ==
+                TopLocalOutputLayerResult::Added);
+        REQUIRE(add_top_local_output_layers(layers, plan, { other_area, 2 }) ==
+                TopLocalOutputLayerResult::Added);
+        // Same bottom_z and height, so this is the one legal merge: the slab's material is the union.
+        REQUIRE(layers.size() == 2);
+        for (const auto &entry : layers) {
+            INFO("output layer " << entry.first);
+            CHECK_THAT(area(entry.second.polygons),
+                       Catch::Matchers::WithinAbs(area(source_layer) + area(other_area), 1e-6));
+        }
     }
 }
 
@@ -3841,8 +4041,83 @@ TEST_CASE("A thick object layer finishes its air gap in two support layers of th
     CHECK(! support_covered_area(lower).empty());
     CHECK(check_layer_paths_thickness(top_layer, po) > 0);
     CHECK(check_layer_paths_thickness(lower, po) > 0);
+    // The finishing stack claims only the material of the layer it stands on: the source contact layer
+    // at grid_top is a real support layer, and both output layers are contained in it (one line width
+    // allowed for the pattern difference). This is the installation-time ownership rule observed end to
+    // end, not just the planner's Z bookkeeping.
+    const SupportLayer *source_contact = nullptr;
+    for (const SupportLayer *layer : printed_layers)
+        if (std::abs(layer->print_z - grid_top) < 1e-6)
+            source_contact = layer;
+    REQUIRE(source_contact != nullptr);
+    check_supported_from_below(lower, *source_contact);
+    check_supported_from_below(top_layer, lower);
     // The printed air gap is the requested one up to the micron floor, never narrower.
     check_exact_gap(layer_bottom - top_layer.print_z, gap);
+}
+
+// The user's own profile: a fixed 0.2 mm object grid, a 0.15 mm top gap and a 0.08 mm support minimum.
+// The gap leaves 0.05 mm above the contact layer, which is below the minimum, so no output layer can
+// print it. The stack stays on the whole contact layer, the printed air gap is one full layer (wider,
+// never narrower), and every support layer stays on an object layer. Getting this exact needs a
+// replacement material scheme across the object grid; this test pins the honest refusal until then.
+TEST_CASE("A 0.15 mm gap on a 0.2 mm profile with a 0.08 mm support minimum stays one whole layer",
+          "[TreeSupportOrganicGap]")
+{
+    constexpr double layer_height = 0.2;
+    constexpr double gap          = 0.15;
+    constexpr double min_support  = 0.08;
+
+    Slic3r::Print print;
+    slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
+        { "independent_support_layer_height", 1 },
+        { "support_top_z_distance",          gap },
+        { "support_interface_top_layers",    2 },
+        { "min_layer_height",                min_support },
+    });
+    const PrintObject &po = *print.objects().front();
+    REQUIRE_THAT(po.slicing_parameters().min_layer_height, Catch::Matchers::WithinAbs(min_support, 1e-9));
+
+    // The object's own stack is untouched by the support profile.
+    REQUIRE(po.layer_count() == 95);
+    for (const Layer *layer : po.layers())
+        CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer_height, 1e-9));
+
+    const double layer_bottom = plate_underside_z(po);
+    REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
+    const double target   = layer_bottom - gap;
+    const double grid_top = std::floor((target + 1e-9) / layer_height) * layer_height;
+    // The remainder this profile would have to print is exactly the part below its minimum.
+    REQUIRE_THAT(target - grid_top, Catch::Matchers::WithinAbs(0.05, 1e-6));
+    CHECK(0.05 < min_support);
+
+    std::vector<const SupportLayer *> printed_layers;
+    for (const SupportLayer *layer : po.support_layers())
+        if (layer->has_extrusions())
+            printed_layers.emplace_back(layer);
+    REQUIRE(! printed_layers.empty());
+    std::sort(printed_layers.begin(), printed_layers.end(),
+              [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
+    const SupportLayer &contact = *printed_layers.back();
+
+    // Refused, not faked: the top is the contact layer's own top, and the printed gap is a whole layer.
+    CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-9));
+    CHECK_THAT(layer_bottom - contact.print_z, Catch::Matchers::WithinAbs(layer_height, 1e-6));
+    CHECK(layer_bottom - contact.print_z >= gap - 1e-9);
+    // No output layer of its own exists, so every printed support layer stands on an object layer and
+    // prints that layer's height.
+    for (const SupportLayer *layer : printed_layers) {
+        INFO("support layer print_z " << layer->print_z << " height " << layer->height);
+        const Layer *owning = object_layer_at(po, layer->print_z);
+        REQUIRE(owning != nullptr);
+        CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(owning->height, 1e-9));
+    }
+    // Real material, printed at the height it reports: the refusal widens the gap, it does not blank it.
+    CHECK(! support_covered_area(contact).empty());
+    CHECK(check_layer_paths_thickness(contact, po) > 0);
+    const GcodeMotion motion = support_gcode_motion(Slic3r::Test::gcode(print));
+    REQUIRE(! motion.support_moves.empty());
+    CHECK(motion.extrusion_at(contact.print_z) > 0.);
 }
 
 // The overhang face of a real slice need not sit on a layer boundary.
