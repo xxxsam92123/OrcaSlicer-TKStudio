@@ -21,31 +21,41 @@ double floor_micron(const double z)
     return std::floor(z * 1e6) / 1e6;
 }
 
-} // namespace
-
-OrganicTopLocalPlan plan_top_local_layers(const TreeSupportLayerGrid &grid, const LayerIndex contact_layer,
-                                          const double contact_top_z, const double min_height,
-                                          const double max_height)
+// The common Z arithmetic of both placements. `contact_layer` is the grid entry whose material the plan
+// prints: `source_layer` when the stack stands on it, `source_layer + 1` when it replaces that entry's slab.
+// Only the starting grid top and that index differ, so the two placements share one implementation instead
+// of drifting apart on the bounds, the EPSILON handling or the mapping.
+OrganicTopLocalPlan plan_stack(const TreeSupportLayerGrid &grid, const LayerIndex source_layer,
+                               const double contact_top_z, const double min_height, const double max_height,
+                               const OrganicTopLocalPlacement placement)
 {
     OrganicTopLocalPlan plan;
+    plan.placement = placement;
+    const bool       replaces      = placement == OrganicTopLocalPlacement::ReplaceContactSlab;
+    const LayerIndex contact_layer = replaces ? source_layer + 1 : source_layer;
     // The next grid entry is read below, so the topmost entry is out of range too: there is no entry above
     // it to name as `source_layer_above` nor to bound the slab. `grid.z()` would extrapolate past the last
     // entry, but `grid.entries[]` may not be indexed that far.
-    if (contact_layer < 0 || size_t(contact_layer) + 1 >= grid.size()) {
+    if (source_layer < 0 || contact_layer < 0 || size_t(contact_layer) + 1 >= grid.size()) {
+        // A replacement is only asked for after a finishing plan refused, so not finding the slab below is a
+        // refusal of that scheme rather than "no output layer is needed".
+        plan.result  = replaces ? TopLocalOutputLayerResult::Refused : TopLocalOutputLayerResult::None;
         plan.refusal = TopLocalRefusalReason::OutsideGrid;
         return plan;
     }
     // A raft layer stands for no object layer: the raft-to-object gap is the raft contact's, and there is
-    // no O to map an output layer onto.
-    if (grid.entries[size_t(contact_layer)].obj_layer_idx < 0) {
+    // no O to map an output layer onto. A replacement also needs object material in the layer below.
+    if (grid.entries[size_t(contact_layer)].obj_layer_idx < 0 ||
+        (replaces && grid.entries[size_t(source_layer)].obj_layer_idx < 0)) {
         plan.result  = TopLocalOutputLayerResult::Refused;
         plan.refusal = TopLocalRefusalReason::NotAnObjectLayer;
         return plan;
     }
 
-    // The source slab the gap ends in: the contact layer's top is where the material stands, the next grid
-    // top is where it must not reach. G is read, never renumbered or extended.
-    const double bottom_z   = grid.z(contact_layer);
+    // The source slab the material starts in: its bottom is where the stack stands, the top of the contact
+    // layer above is where the finishing stack must not reach (it is the owning layer for a replacement).
+    // G is read, never renumbered or extended.
+    const double bottom_z   = grid.z(source_layer);
     const double next_top_z = grid.z(contact_layer + 1);
     if (contact_top_z <= bottom_z + EPSILON) {
         plan.refusal = TopLocalRefusalReason::OnGridTop;
@@ -115,18 +125,29 @@ OrganicTopLocalPlan plan_top_local_layers(const TreeSupportLayerGrid &grid, cons
             plan.refusal = TopLocalRefusalReason::InfeasibleSplit;
             return plan;
         }
+        // A replacement stack spans the contact layer's own slab, and that top is a print_z of the object
+        // grid. A support layer landing there would be grouped with the object layer printed at that Z (and
+        // with any support material that shares it), so its height would no longer be the height it
+        // reports. Refused before the grouping sees it, never repaired by an average Z.
+        if (replaces && std::abs(layer_top - grid.z(contact_layer)) <= EPSILON) {
+            plan.layers.clear();
+            plan.result  = TopLocalOutputLayerResult::Refused;
+            plan.refusal = TopLocalRefusalReason::LayerOnGridTop;
+            return plan;
+        }
         OrganicSupportOutputLayer layer;
         layer.bottom_z = layer_bottom;
         layer.print_z  = layer_top;
         layer.height   = height;
         // All layers of a plan finish the same source slab, so G and O are the same for every one of them;
         // only the position inside the plan differs.
-        layer.mapping.source_layer_below  = contact_layer;
-        layer.mapping.source_layer_above  = contact_layer + 1;
-        layer.mapping.object_layer_below  = grid.entries[size_t(contact_layer)].obj_layer_idx;
-        layer.mapping.object_layer_above  = grid.entries[size_t(contact_layer) + 1].obj_layer_idx;
+        layer.mapping.source_layer_below  = source_layer;
+        layer.mapping.source_layer_above  = source_layer + 1;
+        layer.mapping.object_layer_below  = grid.entries[size_t(source_layer)].obj_layer_idx;
+        layer.mapping.object_layer_above  = grid.entries[size_t(source_layer) + 1].obj_layer_idx;
         layer.mapping.source_bottom_z     = bottom_z;
-        layer.mapping.source_next_top_z   = next_top_z;
+        layer.mapping.source_next_top_z   = grid.z(source_layer + 1);
+        layer.mapping.material_layer      = contact_layer;
         layer.mapping.plan_index          = i - 1;
         layer.mapping.plan_size           = n;
         plan.layers.emplace_back(std::move(layer));
@@ -134,6 +155,26 @@ OrganicTopLocalPlan plan_top_local_layers(const TreeSupportLayerGrid &grid, cons
     }
     plan.result = TopLocalOutputLayerResult::Added;
     return plan;
+}
+
+} // namespace
+
+OrganicTopLocalPlan plan_top_local_layers(const TreeSupportLayerGrid &grid, const LayerIndex contact_layer,
+                                          const double contact_top_z, const double min_height,
+                                          const double max_height)
+{
+    return plan_stack(grid, contact_layer, contact_top_z, min_height, max_height,
+                      OrganicTopLocalPlacement::FinishGap);
+}
+
+OrganicTopLocalPlan plan_top_local_layers_replacing_contact(
+    const TreeSupportLayerGrid &grid, const LayerIndex contact_layer, const double contact_top_z,
+    const double min_height, const double max_height)
+{
+    // One entry down: the stack stands on the grid top below the contact layer and spans that layer's own
+    // slab on the way to the requested Z.
+    return plan_stack(grid, contact_layer - 1, contact_top_z, min_height, max_height,
+                      OrganicTopLocalPlacement::ReplaceContactSlab);
 }
 
 Polygons top_local_output_material(const Polygons &contact_area, const Polygons &source_layer)
@@ -227,7 +268,7 @@ OrganicSlabInstallResult check_and_install_top_local_stack(
     std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
     OrganicOutputLayerMaterial material, const Polygons &source_material,
     const OrganicSupportMaterialSlab &slab, const std::optional<Polygons> &object_collision,
-    const Polygons &other_support)
+    const Polygons &other_support, const bool replaces_source_material)
 {
     OrganicSlabInstallResult result;
     result.install = plan.result;
@@ -251,8 +292,19 @@ OrganicSlabInstallResult check_and_install_top_local_stack(
     result.removed_fraction = filtered.removed_fraction;
     if (filtered.verdict != OrganicSlabVerdict::Safe)
         return result;
+    // Replacing a layer that is already planned is fail-closed: the part the clearance would clip has to
+    // stay in the contact layer and keeps printing at that layer's own top, so one overhang would be held
+    // at two different Zs. Refusing the whole replacement leaves the contact layer untouched, which widens
+    // the gap - it never narrows it and never prints a footprint twice.
+    if (replaces_source_material && filtered.removed_fraction > 0.) {
+        result.verdict = OrganicSlabVerdict::ReplacementTrimmed;
+        return result;
+    }
 
-    result.install = add_top_local_output_layers(layers, plan,
+    // The exact material this stack claims: the caller removes it from the contact layer it replaces, so
+    // the ledger is this polygon set and not "roughly the contact area".
+    result.material = filtered.material;
+    result.install  = add_top_local_output_layers(layers, plan,
         OrganicOutputLayerMaterial{ std::move(filtered.material), material.source_layer_below });
     return result;
 }

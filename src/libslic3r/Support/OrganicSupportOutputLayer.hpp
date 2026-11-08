@@ -54,10 +54,17 @@ struct OrganicOutputLayerMapping
     // object layer directly above the slab, not the object layer the overhang belongs to.
     LayerIndex object_layer_below { -1 };
     LayerIndex object_layer_above { -1 };
-    // The source slab the output layer finishes: [source_bottom_z, source_next_top_z] in the grid frame.
-    // The requested gap Z lies strictly inside it, which is why an output layer is needed at all.
+    // The source slab the output layer stands on: [source_bottom_z, source_next_top_z] in the grid frame.
+    // A finishing stack has the requested gap Z strictly inside it, which is why it is needed at all. A
+    // replacement stack continues above that top - it spans the contact layer's slab too - but the slab it
+    // stands on is still this one.
     double     source_bottom_z    { 0. };
     double     source_next_top_z  { 0. };
+    // G of the grid entry that holds the material this stack prints. A finishing stack stands on that entry,
+    // so it equals `source_layer_below`; a replacement stack spans the slab above it and therefore prints the
+    // contact of `source_layer_below + 1`, whose own material is removed from that layer while the stack is
+    // installed. Read it instead of guessing the contact layer from a print_z.
+    LayerIndex material_layer { -1 };
     // A slab may need more than one output layer: material thicker than the support profile's maximum
     // layer height has to be split. `plan_index` is this layer's position in that plan, counted up from
     // the bottom, and `plan_size` is the number of layers the plan holds. Only `plan_index == 0` stands
@@ -120,6 +127,23 @@ enum class TopLocalRefusalReason
     BelowMinHeight,
     // Refused: no count of equal layers puts every height inside [min_layer_height, max_height].
     InfeasibleSplit,
+    // Refused: a replacement layer would land exactly on the object layer top it spans over. That layer is
+    // printed by the object, and the support layer grouping would fold the two together, so there is no
+    // self-consistent Z to print at.
+    LayerOnGridTop,
+};
+
+// Where the material of a top-local stack comes from.
+enum class OrganicTopLocalPlacement
+{
+    // The stack stands on a grid top and finishes the part of the gap above it. Nothing already planned is
+    // touched: this is the plain case and the shape the feature has always had.
+    FinishGap,
+    // The gap above the contact layer is thinner than the profile can print. The stack instead starts on the
+    // grid top below the contact layer and claims that layer's material: the contact layer gives the
+    // footprint up and the stack prints it, plus the material it adds, at its own Zs. The printed gap is the
+    // requested one and never narrower, and the same material is never printed twice.
+    ReplaceContactSlab,
 };
 
 // The Z plan of the support layers that finish one air gap. It decides boundaries, heights, P order and
@@ -137,6 +161,9 @@ struct OrganicTopLocalPlan
 {
     TopLocalOutputLayerResult result  { TopLocalOutputLayerResult::None };
     TopLocalRefusalReason     refusal { TopLocalRefusalReason::None };
+    // Which slab the plan stands on and where its material comes from; see plan_top_local_layers() and
+    // plan_top_local_layers_replacing_contact().
+    OrganicTopLocalPlacement  placement { OrganicTopLocalPlacement::FinishGap };
     // P order: ascending print_z, contiguous, every height inside [min_height, max_height] (within
     // EPSILON), or only bounded below when `max_height` is not positive. `layers.front().bottom_z` is the
     // source grid top, `layers.back().print_z` the requested Z floored to the micron. Empty unless
@@ -171,6 +198,31 @@ struct OrganicTopLocalPlan
 // The grid is read only: G and O are recorded in the mapping, no entry is added, moved or rewritten, and
 // no object layer is touched.
 [[nodiscard]] OrganicTopLocalPlan plan_top_local_layers(
+    const TreeSupportLayerGrid &grid, LayerIndex contact_layer, double contact_top_z,
+    double min_height, double max_height);
+
+// The same Z plan, one grid entry lower: the stack stands on the grid top *below* the contact layer and
+// reaches the requested Z from there, so its material starts one object layer lower than the contact
+// layer's own slab. That is the only legal way to an exact gap whose remainder above the contact layer is
+// thinner than `min_layer_height`: the material to print then spans a whole layer height plus that
+// remainder, and a whole layer height is printable.
+//
+// This is a replacement, not an addition. The contact layer `contact_layer` gives up the material the stack
+// prints (the caller removes exactly the installed material from that layer), so the two never print the
+// same footprint. The contract of plan_top_local_layers() holds otherwise: the top is the requested Z
+// floored to the micron, every layer is inside [min_layer_height, max_height], EPSILON-grouped boundaries
+// are refused before the plan is made, the grid is only read, and no object layer moves.
+//
+// Refusals beyond those of plan_top_local_layers():
+//   - OutsideGrid when there is no grid entry below the contact layer, or the entry below is a raft layer
+//     (a raft top owns no object material to replace);
+//   - LayerOnGridTop when a planned boundary would land on the contact layer's own top. That Z is printed by
+//     the object layer the stack spans, and the support layer grouping would fold the two together, so the
+//     layer's height could not be trusted.
+//
+// The caller must check the result against the object material of the band it now spans - one object layer
+// more than a finishing plan would - before installing it; the plan alone proves nothing about collisions.
+[[nodiscard]] OrganicTopLocalPlan plan_top_local_layers_replacing_contact(
     const TreeSupportLayerGrid &grid, LayerIndex contact_layer, double contact_top_z,
     double min_height, double max_height);
 
@@ -229,14 +281,16 @@ struct OrganicSlabInstallResult
     TopLocalOutputLayerResult install { TopLocalOutputLayerResult::Refused };
     OrganicSlabVerdict        verdict { OrganicSlabVerdict::Unprovable };
     double                    removed_fraction { 0. };
+    // Added: the material this stack claimed. A replacement stack's caller removes exactly this from the
+    // contact layer it takes over, so the ledger stays exact instead of "roughly the same footprint".
+    Polygons                  material;
 };
 
 // Gate one planned stack behind the conservative slab check, then install it:
 //
 //   1. the slab has to be complete (see resolve_material_slab()) - a nominal bottom below the physical
 //      bottom, a physical layer under the profile minimum or a band that leaves the grid refuses the stack;
-//   2. the material has to lie inside `source_material`, the final polygons of the contact layer it stands
-//      on;
+//   2. the material has to lie inside `source_material`, the final polygons of the contact layer it claims;
 //   3. the material is clipped to the area the object's material in the band leaves free, and to the area
 //      the support material printed in the same Z band leaves free. `object_collision` must be the answer of
 //      collision_for_material_slab(); nullopt means the band could not be queried and refuses the stack.
@@ -244,11 +298,17 @@ struct OrganicSlabInstallResult
 // The installed material is only ever a subset of the candidate material: coverage of the source layer is
 // preserved, the Z plan is untouched, and the air gap can only widen. A stack that leaves nothing to print
 // is refused as a whole - never installed half, and never installed as an empty Z-only layer.
+//
+// `replaces_source_material` marks a plan that takes its contact layer over (plan_top_local_layers_replacing
+// _contact()). Such a stack is fail-closed: any clipping at all refuses it, because the part that would have
+// to stay behind keeps printing at the contact layer's own top and the support would end at two Zs under one
+// overhang. `other_support` must already exclude the material the stack claims, so the contact layer it
+// replaces is not counted as a conflict with itself.
 [[nodiscard]] OrganicSlabInstallResult check_and_install_top_local_stack(
     std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
     OrganicOutputLayerMaterial material, const Polygons &source_material,
     const OrganicSupportMaterialSlab &slab, const std::optional<Polygons> &object_collision,
-    const Polygons &other_support);
+    const Polygons &other_support, bool replaces_source_material = false);
 
 } // namespace TreeSupport3D
 } // namespace Slic3r

@@ -1764,14 +1764,27 @@ static void generate_initial_areas(
                 OrganicTopLocalPlan plan = plan_top_local_layers(config.layer_grid, LayerIndex(roof.layer_idx),
                     roof.contact_top_z, slicing_params.min_layer_height,
                     slicing_params.max_suport_layer_height);
+                if (plan.result == TopLocalOutputLayerResult::Refused) {
+                    // The gap above the contact layer is thinner than this profile can print. The only other
+                    // way to the requested Z is to start one grid layer lower and replace the contact layer's
+                    // own slab: the material then spans a whole layer height plus that remainder, which is
+                    // printable. A plan is only a candidate here - the installation still has to prove the
+                    // wider Z band clear and take the material over from the contact layer.
+                    OrganicTopLocalPlan replacement = plan_top_local_layers_replacing_contact(
+                        config.layer_grid, LayerIndex(roof.layer_idx), roof.contact_top_z,
+                        slicing_params.min_layer_height, slicing_params.max_suport_layer_height);
+                    if (replacement.result == TopLocalOutputLayerResult::Added)
+                        plan = std::move(replacement);
+                }
                 if (plan.result == TopLocalOutputLayerResult::Added) {
                     // The polygons of this roof are only a candidate material: the stack may print only
                     // the part its source contact layer really ends up holding, which is not known until
                     // the layer is final. Install later; here only the Z plan and the candidate area.
                     planned_output_stacks.push_back({ std::move(plan), roof.polygons });
                 } else if (plan.result == TopLocalOutputLayerResult::Refused) {
-                    // The gap cannot be printed on this profile. Count it and remember the first Z so the
-                    // caller can report the whole mesh group once instead of once per mesh.
+                    // The gap cannot be printed on this profile, not even by replacing the contact layer's
+                    // slab. Count it and remember the first Z so the caller can report the whole mesh group
+                    // once instead of once per mesh.
                     if (refused_exact_contacts ++ == 0)
                         first_refused_contact_z = roof.contact_top_z;
                 }
@@ -4053,17 +4066,20 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 collect(intermediate_layers);
             }
 
-            size_t output_no_material     = 0;
-            size_t output_conflicted      = 0;
-            size_t output_refused         = 0;
-            size_t output_unprovable      = 0;
-            size_t output_collision       = 0;
-            size_t output_support_overlap = 0;
-            size_t output_not_covered     = 0;
-            size_t output_trimmed         = 0;
-            bool   have_refusal_z         = false;
-            double first_output_refusal_z = 0.;
-            double first_output_trimmed_z = 0.;
+            size_t output_no_material         = 0;
+            size_t output_conflicted          = 0;
+            size_t output_refused             = 0;
+            size_t output_unprovable          = 0;
+            size_t output_collision           = 0;
+            size_t output_support_overlap     = 0;
+            size_t output_not_covered         = 0;
+            size_t output_trimmed             = 0;
+            size_t output_replacement_trimmed = 0;
+            size_t output_replaced            = 0;
+            bool   have_refusal_z             = false;
+            double first_output_refusal_z     = 0.;
+            double first_output_trimmed_z     = 0.;
+            double first_output_replaced_z    = 0.;
             const auto note_refusal = [&have_refusal_z, &first_output_refusal_z](const double z) {
                 if (! have_refusal_z) {
                     first_output_refusal_z = z;
@@ -4076,8 +4092,10 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             // when the grid does not confirm it.
             std::map<double, LayerIndex> output_owner;
             const Polygons no_source_material;
-            const auto find_top_contact_at = [&top_contacts](const double print_z) -> const SupportGeneratorLayer * {
-                for (const SupportGeneratorLayer *layer : top_contacts)
+            // A stack's material comes from the contact layer its mapping names, not from the grid entry it
+            // stands on: a replacement stack stands one entry lower and prints the contact above it.
+            const auto find_top_contact_at = [&top_contacts](const double print_z) -> SupportGeneratorLayer * {
+                for (SupportGeneratorLayer *layer : top_contacts)
                     if (layer != nullptr && std::abs(layer->print_z - print_z) <= TreeSupportLayerGrid::z_roundoff)
                         return layer;
                 return nullptr;
@@ -4085,7 +4103,11 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             for (const PlannedOutputStack &stack : planned_output_stacks) {
                 const OrganicSupportOutputLayer &lowest  = stack.plan.layers.front();
                 const OrganicSupportOutputLayer &highest = stack.plan.layers.back();
-                const SupportGeneratorLayer    *source   = find_top_contact_at(lowest.bottom_z);
+                const bool       replaces       = stack.plan.placement == OrganicTopLocalPlacement::ReplaceContactSlab;
+                const LayerIndex material_layer = lowest.mapping.material_layer;
+                SupportGeneratorLayer *source   =
+                    material_layer >= 0 && size_t(material_layer) < config.layer_grid.size() ?
+                        find_top_contact_at(config.layer_grid.z(material_layer)) : nullptr;
                 Polygons material;
                 if (source != nullptr)
                     material = top_local_output_material(stack.contact_area, source->polygons);
@@ -4112,14 +4134,19 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 if (slab.complete())
                     object_collision = volumes.collision_for_material_slab(slab.first_object_layer,
                         slab.last_object_layer, output_min_xy_dist);
-                const Polygons other_support = slab.complete() ?
+                Polygons other_support = slab.complete() ?
                     overlapping_support_material(slab_support_layers, slab.physical_bottom, highest.print_z) :
                     Polygons();
+                if (replaces)
+                    // The stack takes the contact layer's own material over, so that material cannot be a
+                    // conflict with itself. What stays in the layer - other roofs, and the branch material
+                    // outside this footprint - is still counted, and the stack is clipped away from it.
+                    other_support = diff(other_support, material);
 
                 const OrganicSlabInstallResult check = check_and_install_top_local_stack(output_layers, stack.plan,
                     { std::move(material), lowest.mapping.source_layer_below },
                     source != nullptr ? source->polygons : no_source_material, slab, object_collision,
-                    other_support);
+                    other_support, replaces);
                 if (check.install != TopLocalOutputLayerResult::Added) {
                     if (check.install == TopLocalOutputLayerResult::Conflicted) {
                         ++ output_conflicted;
@@ -4141,6 +4168,9 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                         case OrganicSlabVerdict::SupportOverlap:
                             ++ output_support_overlap;
                             break;
+                        case OrganicSlabVerdict::ReplacementTrimmed:
+                            ++ output_replacement_trimmed;
+                            break;
                         case OrganicSlabVerdict::NotPlanned:
                         case OrganicSlabVerdict::Safe:
                             // A plan the check accepted no longer installs: reported, never repaired.
@@ -4153,6 +4183,15 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     // on, so nothing of it is installed.
                     continue;
                 }
+                if (replaces) {
+                    // The material ledger: the contact layer that held this footprint gives it up, so the
+                    // stack's material is printed once. Only an installed stack removes anything - a refused
+                    // one left the layer untouched and the gap wider.
+                    if (source != nullptr)
+                        source->polygons = diff(source->polygons, check.material);
+                    if (output_replaced ++ == 0)
+                        first_output_replaced_z = lowest.bottom_z;
+                }
                 if (check.removed_fraction > 0.) {
                     if (output_trimmed ++ == 0)
                         first_output_trimmed_z = lowest.bottom_z;
@@ -4161,7 +4200,8 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     output_owner[layer.print_z] = slab.owning_layer;
             }
             const size_t output_not_installed = output_no_material + output_conflicted + output_refused +
-                output_unprovable + output_collision + output_support_overlap + output_not_covered;
+                output_unprovable + output_collision + output_support_overlap + output_not_covered +
+                output_replacement_trimmed;
             if (output_not_installed > 0)
                 BOOST_LOG_TRIVIAL(warning)
                     << "Organic support: " << output_not_installed
@@ -4172,15 +4212,23 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     << output_unprovable << " had a Z band the object outlines could not prove free (below the "
                     << "source layer's top, under the profile's minimum layer height, or outside the grid), "
                     << output_not_covered << " were not covered by the layer they stand on, "
-                    << output_collision << " collided with the object's material inside their Z band and "
-                    << output_support_overlap << " with support material printed in it. Those areas keep the "
-                    << "whole contact layer below, so their air gap is wider than requested, never narrower.";
+                    << output_collision << " collided with the object's material inside their Z band, "
+                    << output_support_overlap << " with support material printed in it, and "
+                    << output_replacement_trimmed << " would have replaced a contact layer only partly (that "
+                    << "layer keeps its whole top instead). Those areas keep the whole contact layer below, so "
+                    << "their air gap is wider than requested, never narrower.";
             if (output_trimmed > 0)
                 BOOST_LOG_TRIVIAL(warning)
                     << "Organic support: " << output_trimmed
                     << " top-local support layer stack(s) were clipped to the area their Z band leaves free "
                     << "(first at Z " << first_output_trimmed_z << "). The layers keep their Z and the air gap "
                     << "can only widen; the clipped part is covered by the contact layer below.";
+            if (output_replaced > 0)
+                BOOST_LOG_TRIVIAL(info)
+                    << "Organic support: " << output_replaced
+                    << " top-local support layer stack(s) replace the contact layer below them to print the "
+                    << "requested gap exactly (first at Z " << first_output_replaced_z << "). The replaced "
+                    << "contact footprint is printed by those stacks instead, never twice.";
 
             // Install the top-local output layers that finish an exact air gap. They are top contacts, so
             // they join the list the toolpath stage reads; sorting keeps the print_z order that stage walks

@@ -168,6 +168,10 @@ enum class OrganicSlabVerdict
     ObjectCollision,
     // Other support material printed in the same Z band leaves no material to print.
     SupportOverlap,
+    // A replacement stack would have to be clipped to print: part of the contact layer it claims to replace
+    // has to stay, so the support would end at two different Zs under one overhang. The replacement is
+    // refused and the contact layer stays whole, which widens the gap - never narrows it.
+    ReplacementTrimmed,
 };
 
 struct OrganicSlabFilterResult

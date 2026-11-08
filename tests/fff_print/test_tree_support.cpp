@@ -7,6 +7,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Point.hpp"
 #include <cstddef>
+#include <cstdint>
 #include "libslic3r/libslic3r.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -122,6 +123,11 @@ struct ContactExpectation
     double target   { 0. };  // layer_bottom - gap, the raw requested Z
     double top      { 0. };  // Z the printed support really ends at
     bool   exact    { false };
+    // True when the gap is exact only because the contact layer's slab is replaced: the stack stands one
+    // object layer lower (`stack_bottom`) and prints that layer's material plus the material it adds.
+    bool   replacement { false };
+    double stack_bottom { 0. };
+    size_t stack_layers { 0 };  // how many support layers the replacement slab is split into
 };
 
 ContactExpectation expected_contact(const PrintObject &po, const double layer_bottom, const double gap)
@@ -138,6 +144,38 @@ ContactExpectation expected_contact(const PrintObject &po, const double layer_bo
         remainder + EPSILON >= po.slicing_parameters().min_layer_height;
     // Only the thin exact layer is floored to the micron; a whole object layer keeps its own print_z.
     expected.top = expected.exact ? std::floor(expected.target * 1e6) / 1e6 : expected.grid_top;
+    expected.stack_bottom = expected.grid_top;
+    if (expected.exact || remainder <= EPSILON)
+        return expected;
+
+    // The remainder is below the minimum, so it cannot finish the gap on top of the contact layer. It can
+    // still be printed exactly by replacing that layer's slab: the stack starts on the grid top below and
+    // prints a whole object layer plus the remainder, split into layers this profile accepts. Stated from the
+    // design (the split rule and the bounds), not read back from the planner.
+    double below = 0.;
+    for (const Layer *layer : po.layers())
+        if (layer->print_z < expected.grid_top - 1e-9 && layer->print_z > below)
+            below = layer->print_z;
+    const double slab  = expected.target - below;
+    const double min_h = po.slicing_parameters().min_layer_height;
+    const double max_h = po.slicing_parameters().max_suport_layer_height;
+    const size_t n_min = max_h > EPSILON ?
+        std::max<size_t>(1, size_t(std::ceil((slab - EPSILON) / max_h))) : 1;
+    const size_t n_max = min_h > EPSILON ? size_t(std::floor((slab + EPSILON) / min_h)) : n_min;
+    bool         on_grid_top = false;
+    if (n_min <= n_max) {
+        const double step = slab / double(n_min);
+        for (size_t i = 1; i < n_min; ++ i)
+            if (std::abs(std::floor((below + step * double(i)) * 1e6) / 1e6 - expected.grid_top) <= EPSILON)
+                on_grid_top = true;
+    }
+    if (n_min <= n_max && ! on_grid_top) {
+        expected.exact        = true;
+        expected.replacement  = true;
+        expected.stack_bottom = below;
+        expected.stack_layers = n_min;
+        expected.top          = std::floor(expected.target * 1e6) / 1e6;
+    }
     return expected;
 }
 
@@ -972,15 +1010,35 @@ size_t check_support_layers_on_object_grid(const PrintObject &po, const ContactE
 {
     size_t                      paths_checked   = 0;
     size_t                      exact_layers    = 0;
+    // A replacement stack prints *off* the object grid, so its layers are exactly the support layers in the
+    // replaced Z range that no object layer sits on. The contact layer it replaced is still on the grid and is
+    // not one of them, even though it shares the stack's bottom.
+    const auto is_replacement_layer = [&po, &expected](const SupportLayer &layer) {
+        return expected.replacement && layer.print_z > expected.stack_bottom + 1e-9 &&
+               layer.print_z <= expected.top + 1e-9 && object_layer_at(po, layer.print_z) == nullptr;
+    };
     for (const SupportLayer *layer : po.support_layers()) {
         INFO("support layer print_z " << layer->print_z << " height " << layer->height
                                       << " expected contact " << expected.top << " exact " << expected.exact);
-        const bool exact_contact = expected.exact && std::abs(layer->print_z - expected.top) < 1e-9;
+        const bool exact_contact = expected.exact && std::abs(layer->print_z - expected.top) < 1e-9 &&
+            ! expected.replacement;
         if (exact_contact) {
             ++ exact_layers;
             CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer->print_z - expected.grid_top, 1e-6));
             for (const SupportPathRole &path : support_path_roles(*layer)) {
                 INFO("exact contact path role " << int(path.role) << " height " << path.height);
+                CHECK_THAT(path.height, Catch::Matchers::WithinAbs(micron_rounded(layer->height), 1e-6));
+                ++ paths_checked;
+            }
+            continue;
+        }
+        if (is_replacement_layer(*layer)) {
+            ++ exact_layers;
+            CHECK(layer->height >= po.slicing_parameters().min_layer_height - EPSILON);
+            CHECK(layer->height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
+            CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer->print_z - layer->bottom_z(), 1e-6));
+            for (const SupportPathRole &path : support_path_roles(*layer)) {
+                INFO("replacement path role " << int(path.role) << " height " << path.height);
                 CHECK_THAT(path.height, Catch::Matchers::WithinAbs(micron_rounded(layer->height), 1e-6));
                 ++ paths_checked;
             }
@@ -997,7 +1055,9 @@ size_t check_support_layers_on_object_grid(const PrintObject &po, const ContactE
             ++ paths_checked;
         }
     }
-    if (expected.exact)
+    if (expected.replacement)
+        CHECK(exact_layers == expected.stack_layers);
+    else if (expected.exact)
         CHECK(exact_layers == 1);
     else
         CHECK(exact_layers == 0);
@@ -1323,12 +1383,12 @@ void slice_with_layer_height_profile(Slic3r::Print &print, const std::vector<dou
 // A gap narrower than the nominal layer height is reachable only because the layers there are thinner: the
 // contact is the highest object layer whose top still leaves the requested distance under the owning
 // layer's bottom, and on a 0.1 mm section that layer is one 0.1 mm step down. Both requests here leave a
-// 0.05 mm remainder above that layer, below the profile's 0.07 mm minimum, so no thin layer is printed and
-// the contact stays on the whole layer: 0.05 gives 0.1 mm of air, 0.15 gives 0.2 mm - one 0.1 mm layer
-// wider, never narrower, not an upward quantisation of the request to the nominal layer height. Quantising
-// the gap to `layer_height` instead would put every request below 0.2 on the same 0.2 mm layer - the
-// "0.12 comes out as 0.2" shape - and the 0.05 case would leave 0.2 mm of air here instead of the 0.1 mm
-// its stack allows.
+// 0.05 mm remainder above that layer, below the profile's 0.07 mm minimum, so no finishing layer fits on top
+// of it. The slicer then replaces that contact layer's slab: the stack stands one 0.1 mm layer lower and
+// prints 0.15 mm, which is printable and ends at the requested Z. Before the replacement scheme those areas
+// kept the whole contact layer and the gap came out 0.1 / 0.2 mm wide - never narrower, but not exact either.
+// Quantising the gap to `layer_height` instead would put every request below 0.2 on the same 0.2 mm layer -
+// the "0.12 comes out as 0.2" shape - and the 0.05 case would leave 0.2 mm of air here.
 //
 // What this adds over "An organic top gap keeps a variable layer height profile's support layers on its
 // heights": that case keeps the requested gap at or above the nominal layer height and asserts the layer
@@ -1402,7 +1462,12 @@ TEST_CASE("An organic top gap follows a variable layer height below the nominal 
     if (expected.exact) {
         // The printed gap is the requested one, up to the micron the exact layer's Z is floored to.
         check_exact_gap(actual_gap, gap);
-        CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
+        // A finishing layer prints exactly the remainder above the contact layer. A replacement layer prints
+        // the whole replaced slab instead, which is why its height is only bound, not equal to that remainder.
+        if (! expected.replacement)
+            CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
+        else
+            CHECK(contact->height >= po.slicing_parameters().min_layer_height - EPSILON);
         // A request below 0.2 still gives less than 0.2 of air when the profile can print the remainder:
         // the contact is the thin layer at the requested Z, not an upward quantisation to the nominal
         // 0.2 mm layer height. Only an exact placement can claim this - when the minimum layer height
@@ -1467,6 +1532,9 @@ TEST_CASE("A gap below the layer height is printed exactly on a 0.2 mm profile",
     const ContactExpectation expected = expected_contact(po, layer_bottom, 0.12);
     INFO("expected contact " << expected.top << " grid top " << expected.grid_top << " exact " << expected.exact);
     REQUIRE(expected.exact);
+    // The premise: 0.08 of material above the contact layer is printable on this profile, so this case is
+    // about a finishing layer, not about replacing the contact layer's slab.
+    REQUIRE(! expected.replacement);
 
     const SupportLayer *contact = support_layer_at(po, expected.top);
     REQUIRE(contact != nullptr);
@@ -2663,7 +2731,7 @@ GcodeMotion support_gcode_motion(const std::string &gcode)
     std::istringstream lines(gcode);
     std::string        line;
     while (std::getline(lines, line)) {
-        if (! line.empty() && line.back() == '\r')
+        if (! line.empty() && line.back() == char(13))
             line.pop_back();
         if (line.rfind(";TYPE:", 0) == 0) {
             support = line.rfind(";TYPE:Support", 0) == 0;
@@ -2706,6 +2774,136 @@ GcodeMotion support_gcode_motion(const std::string &gcode)
         }
     }
     return motion;
+}
+
+// FNV-1a over the object layer stack and every object extruding move of the G-code. A support-layer change
+// must leave both untouched, and a hash makes that one comparable number instead of a move-by-move diff.
+void hash_mix(uint64_t &hash, const double value)
+{
+    uint64_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(value));
+    std::memcpy(&bits, &value, sizeof(bits));
+    hash ^= bits;
+    hash *= 1099511628211ull;
+}
+
+uint64_t object_stack_and_extrusion_hash(const PrintObject &po, const std::string &gcode)
+{
+    uint64_t hash = 1469598103934665603ull;
+    for (const Layer *layer : po.layers()) {
+        hash_mix(hash, layer->print_z);
+        hash_mix(hash, layer->height);
+        hash_mix(hash, layer->slice_z);
+    }
+    double      x = 0., y = 0., z = 0., e = 0.;
+    bool        xyz_relative = false;
+    bool        e_relative   = false;
+    bool        support      = false;
+    std::istringstream lines(gcode);
+    std::string        line;
+    while (std::getline(lines, line)) {
+        if (! line.empty() && line.back() == char(13))
+            line.pop_back();
+        if (line.rfind(";TYPE:", 0) == 0) {
+            support = line.rfind(";TYPE:Support", 0) == 0;
+            continue;
+        }
+        if (line.rfind(";", 0) == 0)
+            continue;
+        if (gcode_is_command(line, "G90")) { xyz_relative = false; continue; }
+        if (gcode_is_command(line, "G91")) { xyz_relative = true;  continue; }
+        if (gcode_is_command(line, "M82")) { e_relative   = false; continue; }
+        if (gcode_is_command(line, "M83")) { e_relative   = true;  continue; }
+        const std::vector<std::pair<char, double>> words = gcode_axis_words(line);
+        if (gcode_is_command(line, "G92")) {
+            for (const std::pair<char, double> &word : words) {
+                if (word.first == 'X') x = word.second;
+                else if (word.first == 'Y') y = word.second;
+                else if (word.first == 'Z') z = word.second;
+                else if (word.first == 'E') e = word.second;
+            }
+            continue;
+        }
+        if (! gcode_is_command(line, "G0") && ! gcode_is_command(line, "G1") &&
+            ! gcode_is_command(line, "G2") && ! gcode_is_command(line, "G3"))
+            continue;
+        const double old_e = e;
+        bool         has_xy = false;
+        for (const std::pair<char, double> &word : words) {
+            switch (word.first) {
+            case 'X': x = xyz_relative ? x + word.second : word.second; has_xy = true; break;
+            case 'Y': y = xyz_relative ? y + word.second : word.second; has_xy = true; break;
+            case 'Z': z = xyz_relative ? z + word.second : word.second; break;
+            case 'E': e = e_relative ? e + word.second : word.second;   break;
+            default: break;
+            }
+        }
+        const double extruded = e - old_e;
+        if (! support && has_xy && extruded > 0.) {
+            // Position only: the extruded length of a move depends on the extrusion mode (an absolute E axis
+            // counts support material printed between object moves), so it is not part of the object's
+            // geometry. The machine position is.
+            hash_mix(hash, x);
+            hash_mix(hash, y);
+            hash_mix(hash, z);
+        }
+    }
+    return hash;
+}
+
+// Object filament laid down per object layer Z, from the machine G-code's extruding moves outside the
+// support sections. The object's material per layer must not change when the support stack changes.
+std::map<double, double> object_filament_by_layer(const std::string &gcode)
+{
+    std::map<double, double> by_layer;
+    double      x = 0., y = 0., z = 0., e = 0.;
+    bool        xyz_relative = false;
+    bool        e_relative   = false;
+    bool        support      = false;
+    std::istringstream lines(gcode);
+    std::string        line;
+    while (std::getline(lines, line)) {
+        if (! line.empty() && line.back() == char(13))
+            line.pop_back();
+        if (line.rfind(";TYPE:", 0) == 0) {
+            support = line.rfind(";TYPE:Support", 0) == 0;
+            continue;
+        }
+        if (line.rfind(";", 0) == 0)
+            continue;
+        if (gcode_is_command(line, "G90")) { xyz_relative = false; continue; }
+        if (gcode_is_command(line, "G91")) { xyz_relative = true;  continue; }
+        if (gcode_is_command(line, "M82")) { e_relative   = false; continue; }
+        if (gcode_is_command(line, "M83")) { e_relative   = true;  continue; }
+        const std::vector<std::pair<char, double>> words = gcode_axis_words(line);
+        if (gcode_is_command(line, "G92")) {
+            for (const std::pair<char, double> &word : words) {
+                if (word.first == 'X') x = word.second;
+                else if (word.first == 'Y') y = word.second;
+                else if (word.first == 'Z') z = word.second;
+                else if (word.first == 'E') e = word.second;
+            }
+            continue;
+        }
+        if (! gcode_is_command(line, "G0") && ! gcode_is_command(line, "G1") &&
+            ! gcode_is_command(line, "G2") && ! gcode_is_command(line, "G3"))
+            continue;
+        const double old_e = e;
+        bool         has_xy = false;
+        for (const std::pair<char, double> &word : words) {
+            switch (word.first) {
+            case 'X': x = xyz_relative ? x + word.second : word.second; has_xy = true; break;
+            case 'Y': y = xyz_relative ? y + word.second : word.second; has_xy = true; break;
+            case 'Z': z = xyz_relative ? z + word.second : word.second; break;
+            case 'E': e = e_relative ? e + word.second : word.second;   break;
+            default: break;
+            }
+        }
+        const double extruded = e - old_e;
+        if (! support && has_xy && extruded > 0.)
+            by_layer[std::round(z * 1e6) / 1e6] += extruded;
+    }
+    return by_layer;
 }
 
 // The support area a layer covers including the spacing between its lines: what it really lays under the
@@ -3090,10 +3288,11 @@ TEST_CASE("An organic top gap of 0.1 mm leaves 0.1 mm of air under the overhang 
     CHECK(support_gcode_motion(Slic3r::Test::gcode(again)).support_z == motion.support_z);
 }
 
-// The requested gap is a millimetre distance, so it is printed exactly whenever the remainder above the
-// object layer can be printed at all: whole multiples of the layer height need no extra layer, a fraction
-// gets one thin layer. A remainder below the profile's minimum layer height cannot be printed; the contact
-// then stays on the whole layer below and the gap comes out wider than requested - never narrower.
+// The requested gap is a millimetre distance, so it is printed exactly whenever the material under it can be
+// printed at all: whole multiples of the layer height need no extra layer, a fraction gets one thin layer,
+// and a fraction thinner than the profile's minimum is printed by replacing the contact layer's slab with a
+// stack that starts one grid layer lower. Only when even that slab is unprintable does the contact stay on
+// the whole layer below, and the gap comes out wider than requested - never narrower.
 TEST_CASE("An organic top gap ends at the requested Z unless its remainder is below the minimum layer height",
           "[TreeSupportOrganicGapExact]")
 {
@@ -3130,13 +3329,27 @@ TEST_CASE("An organic top gap ends at the requested Z unless its remainder is be
     // remainder is printable on this profile. The printable minimum is the profile's own
     // min_layer_height, the same number the planner refuses on.
     const double min_layer_height = po.slicing_parameters().min_layer_height;
+    const double max_layer_height = po.slicing_parameters().max_suport_layer_height;
     const double target     = layer_bottom - gap;
     const double grid_top   = std::floor((target + 1e-9) / 0.2) * 0.2;
     const double remainder  = target - grid_top;
-    const bool   printable  = remainder > EPSILON && remainder + EPSILON >= min_layer_height;
-    const double expected   = printable ? target : grid_top;
+    const bool   thin_layer = remainder > EPSILON && remainder + EPSILON >= min_layer_height;
+    // A remainder below the minimum cannot finish the gap on top of the contact layer. It can still be
+    // printed exactly by replacing that layer's slab: the stack starts one object layer lower, so it prints
+    // a whole layer height plus the remainder, and that material has to split into layers this profile
+    // accepts. The bounds below are stated from the design, not read back from the planner.
+    const double replaced_slab = remainder + 0.2;
+    const size_t replaced_min  = max_layer_height > EPSILON ?
+        std::max<size_t>(1, size_t(std::ceil((replaced_slab - EPSILON) / max_layer_height))) : 1;
+    const size_t replaced_max  = min_layer_height > EPSILON ?
+        (std::floor((replaced_slab + EPSILON) / min_layer_height) >= 1. ?
+            size_t(std::floor((replaced_slab + EPSILON) / min_layer_height)) : 0) : replaced_min;
+    const bool   replacement = !thin_layer && remainder > EPSILON && replaced_min <= replaced_max;
+    const bool   exact_gap   = thin_layer || replacement;
+    const double expected    = exact_gap ? std::floor(target * 1e6) / 1e6 : grid_top;
     INFO("contact print_z " << contact.print_z << " height " << contact.height << " expected " << expected
-                            << " remainder " << remainder << " min layer height " << min_layer_height);
+                            << " remainder " << remainder << " min layer height " << min_layer_height
+                            << " replacement " << replacement);
     CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(expected, 1e-6));
     // The air gap never gets narrower than requested: a rounded-up remainder could lift the contact onto a
     // grid top that sits above the requested Z.
@@ -3147,7 +3360,7 @@ TEST_CASE("An organic top gap ends at the requested Z unless its remainder is be
     std::set<double> support_print_zs;
     for (const SupportLayer *layer : po.support_layers())
         CHECK(support_print_zs.insert(micron_rounded(layer->print_z)).second);
-    if (printable)
+    if (exact_gap)
         CHECK_THAT(layer_bottom - contact.print_z, Catch::Matchers::WithinAbs(gap, 1e-6));
     else {
         // A requested Z that already is a layer top (gap 0, or a whole multiple of the layer height) needs
@@ -3162,7 +3375,7 @@ TEST_CASE("An organic top gap ends at the requested Z unless its remainder is be
         CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer->print_z - layer->bottom_z(), 1e-6));
         CHECK(check_layer_paths_thickness(*layer, po) > 0);
     }
-    if (std::abs(contact.print_z - target) < 1e-6 && printable) {
+    if (thin_layer && std::abs(contact.print_z - target) < 1e-6) {
         REQUIRE(printed_layers.size() > 1);
         check_supported_from_below(contact, *printed_layers[printed_layers.size() - 2]);
     }
@@ -3791,6 +4004,142 @@ TEST_CASE("A top-local layer plan splits its slab into layers of a printable hei
     }
 }
 
+// The replacement plan: when the gap above the contact layer is thinner than the profile can print, the only
+// printable material sits one grid layer lower, so the stack starts there and takes the contact layer's slab
+// over. The sliced test below exercises that end to end; this locks the Z arithmetic and the refusals.
+TEST_CASE("A gap too thin to print above the contact layer is planned one grid layer lower",
+          "[TreeSupportOrganicGapPlanner][TreeSupportOrganicGapReplace]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    auto make_grid = [](const std::vector<double> &heights, size_t raft = 0) {
+        TreeSupportLayerGrid grid;
+        double               bottom = 0.;
+        for (size_t i = 0; i < heights.size(); ++ i) {
+            TreeSupportLayerGrid::Entry entry;
+            entry.bottom_z      = bottom;
+            entry.obj_bottom_z  = bottom;
+            entry.print_z       = bottom + heights[i];
+            entry.height        = heights[i];
+            entry.obj_layer_idx = i < raft ? LayerIndex(-1) : LayerIndex(i - raft);
+            bottom              = entry.print_z;
+            grid.entries.emplace_back(entry);
+        }
+        grid.raft_layers = raft;
+        return grid;
+    };
+
+    SECTION("0.05 above the contact layer becomes one 0.25 layer on the grid top below it") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        // Entry 7 is [1.4, 1.6] and the overhang starts at 1.8, so a 0.15 gap asks for a top at 1.65: 0.05 of
+        // material above the contact layer, below the 0.08 minimum. Standing one entry lower gives 0.25.
+        const OrganicTopLocalPlan finish = plan_top_local_layers(grid, 7, 1.65, 0.08, 0.3);
+        REQUIRE(finish.result == TopLocalOutputLayerResult::Refused);
+        CHECK(finish.refusal == TopLocalRefusalReason::BelowMinHeight);
+        CHECK(finish.placement == OrganicTopLocalPlacement::FinishGap);
+
+        const OrganicTopLocalPlan plan = plan_top_local_layers_replacing_contact(grid, 7, 1.65, 0.08, 0.3);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        CHECK(plan.refusal == TopLocalRefusalReason::None);
+        CHECK(plan.placement == OrganicTopLocalPlacement::ReplaceContactSlab);
+        REQUIRE(plan.layers.size() == 1);
+        const OrganicSupportOutputLayer &layer = plan.layers.front();
+        CHECK_THAT(layer.bottom_z, Catch::Matchers::WithinAbs(1.4, 1e-9));
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(1.65, 1e-9));
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(0.25, 1e-9));
+        CHECK(layer.height >= 0.08 - EPSILON);
+        CHECK(layer.height <= 0.3 + EPSILON);
+        // The stack stands on entry 6 and prints the contact of entry 7, which is the layer it takes over.
+        CHECK(layer.mapping.source_layer_below == 6);
+        CHECK(layer.mapping.source_layer_above == 7);
+        CHECK(layer.mapping.material_layer == 7);
+        CHECK(layer.mapping.object_layer_below == 6);
+        CHECK(layer.mapping.object_layer_above == 7);
+        CHECK_THAT(layer.mapping.source_bottom_z, Catch::Matchers::WithinAbs(1.4, 1e-9));
+        CHECK_THAT(layer.mapping.source_next_top_z, Catch::Matchers::WithinAbs(1.6, 1e-9));
+    }
+
+    SECTION("The taller slab is split inside the same maximum and minimum") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        // 0.25 of material with a 0.12 maximum: three layers of 0.0833, every one above the 0.08 minimum.
+        const OrganicTopLocalPlan plan = plan_top_local_layers_replacing_contact(grid, 7, 1.65, 0.08, 0.12);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        for (const OrganicSupportOutputLayer &layer : plan.layers) {
+            INFO("layer " << layer.mapping.plan_index << " height " << layer.height);
+            CHECK(layer.height >= 0.08 - EPSILON);
+            CHECK(layer.height <= 0.12 + EPSILON);
+            // No boundary may fall on the contact layer's own top: the object prints there.
+            CHECK(std::abs(layer.print_z - grid.z(7)) > EPSILON);
+        }
+        // 0.25 cannot be one 0.15-thick layer and cannot be split into 0.15 ones either: refused, never
+        // lowered to the minimum.
+        const OrganicTopLocalPlan refused = plan_top_local_layers_replacing_contact(grid, 7, 1.65, 0.15, 0.2);
+        REQUIRE(refused.result == TopLocalOutputLayerResult::Refused);
+        CHECK(refused.refusal == TopLocalRefusalReason::InfeasibleSplit);
+        CHECK(refused.layers.empty());
+    }
+
+    SECTION("A boundary landing on the contact layer's own top is refused") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        // A 0.1 gap above the top at 1.6 asks for 1.7, i.e. 0.3 of material from 1.4. With a 0.1 maximum that
+        // is three 0.1 layers, and the middle one lands exactly on 1.6 - the object layer's own print_z.
+        const OrganicTopLocalPlan plan = plan_top_local_layers_replacing_contact(grid, 7, 1.7, 0.08, 0.1);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == TopLocalRefusalReason::LayerOnGridTop);
+        CHECK(plan.layers.empty());
+    }
+
+    SECTION("A raft layer below the contact, or no entry below it, refuses the replacement") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(6, 0.2), /*raft=*/1);
+        const OrganicTopLocalPlan raft_below = plan_top_local_layers_replacing_contact(grid, 1, 0.45, 0.08, 0.3);
+        REQUIRE(raft_below.result == TopLocalOutputLayerResult::Refused);
+        CHECK(raft_below.refusal == TopLocalRefusalReason::NotAnObjectLayer);
+        const OrganicTopLocalPlan bottom = plan_top_local_layers_replacing_contact(grid, 0, 0.25, 0.08, 0.3);
+        REQUIRE(bottom.result == TopLocalOutputLayerResult::Refused);
+        CHECK(bottom.refusal == TopLocalRefusalReason::OutsideGrid);
+        CHECK(bottom.layers.empty());
+    }
+
+    SECTION("A replacement that would have to be clipped is refused whole") {
+        const TreeSupportLayerGrid grid = make_grid(std::vector<double>(10, 0.2));
+        const OrganicTopLocalPlan  plan = plan_top_local_layers_replacing_contact(grid, 7, 1.65, 0.08, 0.3);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        const Polygons material { Polygon{ { Point::new_scale(0., 0.), Point::new_scale(4., 0.),
+                                            Point::new_scale(4., 4.), Point::new_scale(0., 4.) } } };
+        const OrganicSupportMaterialSlab slab = resolve_material_slab(grid,
+            OrganicSlabRequest{ 6, plan.layers.front().bottom_z, plan.layers.back().print_z,
+                                plan.layers.front().height, 0.15, 0.08 });
+        REQUIRE(slab.complete());
+        // Object material covering half of the footprint: a finishing stack would be clipped to the free half,
+        // a replacement may not be - the clipped half would keep printing at the contact layer's own top.
+        const std::optional<Polygons> collision = Polygons{ Polygon{ { Point::new_scale(0., 0.),
+            Point::new_scale(2., 0.), Point::new_scale(2., 4.), Point::new_scale(0., 4.) } } };
+
+        std::map<double, OrganicSupportOutputLayer> replacing;
+        const OrganicSlabInstallResult refused = check_and_install_top_local_stack(
+            replacing, plan, { material, 6 }, material, slab, collision, Polygons(), true);
+        CHECK(refused.install == TopLocalOutputLayerResult::Refused);
+        CHECK(refused.verdict == OrganicSlabVerdict::ReplacementTrimmed);
+        CHECK(replacing.empty());
+
+        // Fully clear: the same check installs it and hands the exact claimed material back, which is what
+        // the caller removes from the contact layer.
+        std::map<double, OrganicSupportOutputLayer> clear;
+        const Polygons far_away { Polygon{ { Point::new_scale(20., 20.), Point::new_scale(21., 20.),
+                                            Point::new_scale(21., 21.), Point::new_scale(20., 21.) } } };
+        const OrganicSlabInstallResult installed = check_and_install_top_local_stack(
+            clear, plan, { material, 6 }, material, slab, far_away, Polygons(), true);
+        REQUIRE(installed.install == TopLocalOutputLayerResult::Added);
+        CHECK(installed.verdict == OrganicSlabVerdict::Safe);
+        CHECK_THAT(installed.removed_fraction, Catch::Matchers::WithinAbs(0., 1e-12));
+        CHECK_THAT(area(installed.material), Catch::Matchers::WithinAbs(area(material), 1e-6));
+        REQUIRE(clear.size() == 1);
+        CHECK_THAT(clear.begin()->second.print_z, Catch::Matchers::WithinAbs(1.65, 1e-9));
+        CHECK_THAT(clear.begin()->second.height, Catch::Matchers::WithinAbs(0.25, 1e-9));
+    }
+}
+
 // Installing a top-local stack is an ownership decision, not a Z bookkeeping one. The material a stack
 // prints is the part of its contact area that the source support layer really holds, the install is
 // all-or-nothing, and an install that cannot be justified is refused instead of producing a stack half
@@ -4057,12 +4406,13 @@ TEST_CASE("A thick object layer finishes its air gap in two support layers of th
 }
 
 // The user's own profile: a fixed 0.2 mm object grid, a 0.15 mm top gap and a 0.08 mm support minimum.
-// The gap leaves 0.05 mm above the contact layer, which is below the minimum, so no output layer can
-// print it. The stack stays on the whole contact layer, the printed air gap is one full layer (wider,
-// never narrower), and every support layer stays on an object layer. Getting this exact needs a
-// replacement material scheme across the object grid; this test pins the honest refusal until then.
-TEST_CASE("A 0.15 mm gap on a 0.2 mm profile with a 0.08 mm support minimum stays one whole layer",
-          "[TreeSupportOrganicGap]")
+// The gap leaves 0.05 mm above the contact layer - below the minimum, so no layer can finish the gap
+// there. The grid top one layer further down leaves 0.25 mm, which is printable, so the stack replaces the
+// contact layer's slab: that layer gives up its footprint, and the same material is printed as the bottom
+// of a stack that starts on the grid top below it and ends at the requested Z. The object's own stack and
+// extrusions are untouched - checked against the same slice with the feature off.
+TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contact layer's slab",
+          "[TreeSupportOrganicGap][TreeSupportOrganicGapExact][TreeSupportOrganicGapReplace]")
 {
     constexpr double layer_height = 0.2;
     constexpr double gap          = 0.15;
@@ -4085,9 +4435,12 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile with a 0.08 mm support minimum stay
 
     const double layer_bottom = plate_underside_z(po);
     REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
-    const double target   = layer_bottom - gap;
-    const double grid_top = std::floor((target + 1e-9) / layer_height) * layer_height;
-    // The remainder this profile would have to print is exactly the part below its minimum.
+    const double target      = layer_bottom - gap;
+    const double grid_top    = std::floor((target + 1e-9) / layer_height) * layer_height;
+    // The stack stands on the grid top below the contact layer, and that slab is 0.25 mm tall.
+    const double slab_bottom = grid_top - layer_height;
+    const double wanted_top  = std::floor(target * 1e6) / 1e6;
+    // The remainder the contact layer's own top would leave is exactly the part below the minimum.
     REQUIRE_THAT(target - grid_top, Catch::Matchers::WithinAbs(0.05, 1e-6));
     CHECK(0.05 < min_support);
 
@@ -4098,26 +4451,86 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile with a 0.08 mm support minimum stay
     REQUIRE(! printed_layers.empty());
     std::sort(printed_layers.begin(), printed_layers.end(),
               [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
-    const SupportLayer &contact = *printed_layers.back();
+    const SupportLayer &top = *printed_layers.back();
 
-    // Refused, not faked: the top is the contact layer's own top, and the printed gap is a whole layer.
-    CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-9));
-    CHECK_THAT(layer_bottom - contact.print_z, Catch::Matchers::WithinAbs(layer_height, 1e-6));
-    CHECK(layer_bottom - contact.print_z >= gap - 1e-9);
-    // No output layer of its own exists, so every printed support layer stands on an object layer and
-    // prints that layer's height.
-    for (const SupportLayer *layer : printed_layers) {
-        INFO("support layer print_z " << layer->print_z << " height " << layer->height);
-        const Layer *owning = object_layer_at(po, layer->print_z);
-        REQUIRE(owning != nullptr);
-        CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(owning->height, 1e-9));
+    // The support ends at the requested Z, not on the contact layer's own top: 0.05 mm of air more than
+    // the contact layer could give, printed as real material of its own.
+    INFO("top support layer " << top.print_z << " height " << top.height << " target " << wanted_top);
+    CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-9));
+    CHECK(object_layer_at(po, top.print_z) == nullptr);
+    check_exact_gap(layer_bottom - top.print_z, gap);
+
+    // The finishing stack is contiguous from the grid top below the old contact layer to the requested Z,
+    // and every layer of it is inside the support profile's size bounds.
+    size_t first = printed_layers.size();
+    while (first > 0 && printed_layers[first - 1]->print_z > slab_bottom + EPSILON)
+        -- first;
+    REQUIRE(first < printed_layers.size());
+    CHECK_THAT(printed_layers[first]->bottom_z(), Catch::Matchers::WithinAbs(slab_bottom, 1e-6));
+    // It stands on a real support layer at that grid top - the material it replaces is above it, the material
+    // that carries it is below - so the stack is not printed over air.
+    const SupportLayer *below_stack = nullptr;
+    for (const SupportLayer *layer : printed_layers)
+        if (std::abs(layer->print_z - slab_bottom) < 1e-6)
+            below_stack = layer;
+    REQUIRE(below_stack != nullptr);
+    check_supported_from_below(*printed_layers[first], *below_stack);
+    for (size_t i = first; i < printed_layers.size(); ++ i) {
+        const SupportLayer &layer = *printed_layers[i];
+        INFO("stack layer " << i << " print_z " << layer.print_z << " height " << layer.height);
+        CHECK(layer.height >= min_support - EPSILON);
+        CHECK(layer.height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
+        CHECK(object_layer_at(po, layer.print_z) == nullptr);
+        if (i > first)
+            CHECK_THAT(layer.bottom_z(), Catch::Matchers::WithinAbs(printed_layers[i - 1]->print_z, 1e-6));
+        CHECK(! support_covered_area(layer).empty());
+        CHECK(check_layer_paths_thickness(layer, po) > 0);
     }
-    // Real material, printed at the height it reports: the refusal widens the gap, it does not blank it.
-    CHECK(! support_covered_area(contact).empty());
-    CHECK(check_layer_paths_thickness(contact, po) > 0);
-    const GcodeMotion motion = support_gcode_motion(Slic3r::Test::gcode(print));
+
+    // The replaced material is printed by the stack, not twice: nothing of the old contact layer's top is
+    // printed inside the footprint the stack now covers, and the stack itself really extrudes.
+    const std::string gcode_text = Slic3r::Test::gcode(print);
+    const GcodeMotion motion     = support_gcode_motion(gcode_text);
     REQUIRE(! motion.support_moves.empty());
-    CHECK(motion.extrusion_at(contact.print_z) > 0.);
+    CHECK(motion.extrusion_at(top.print_z) > 0.);
+    CHECK(motion.extrusion_at(grid_top) < 1e-3);
+    const SupportLayer *old_top = nullptr;
+    for (const SupportLayer *layer : printed_layers)
+        if (std::abs(layer->print_z - grid_top) < 1e-6)
+            old_top = layer;
+    if (old_top != nullptr) {
+        const Polygons still_printed = intersection(support_covered_area(*old_top), support_covered_area(top));
+        INFO("area still printed at the old contact Z " << area(still_printed));
+        CHECK(area(still_printed) < 0.01 * area(support_covered_area(top)));
+    }
+
+    // The object is not part of this trade: the same profile with the feature off slices the object's
+    // layer stack and its extruding moves to the same hash.
+    Slic3r::Print reference;
+    slice_with_tree_support(two_tier_mesh(), reference, "organic", 30, 0, 0, {
+        { "independent_support_layer_height", 0 },
+        { "support_top_z_distance",          gap },
+        { "support_interface_top_layers",    2 },
+        { "min_layer_height",                min_support },
+    });
+    const PrintObject &reference_po = *reference.objects().front();
+    REQUIRE(reference_po.layer_count() == po.layer_count());
+    const std::string reference_gcode = Slic3r::Test::gcode(reference);
+    CHECK(object_stack_and_extrusion_hash(po, gcode_text) ==
+          object_stack_and_extrusion_hash(reference_po, reference_gcode));
+    // ... and so does the object's material: the same filament is laid down per object layer. The E values are
+    // read from the machine moves (relative extrusion mode), not from a layer-height comment.
+    const std::map<double, double> supported_filament = object_filament_by_layer(gcode_text);
+    const std::map<double, double> reference_filament = object_filament_by_layer(reference_gcode);
+    REQUIRE(supported_filament.size() == reference_filament.size());
+    double max_filament_delta = 0.;
+    for (const auto &entry : supported_filament) {
+        const auto it = reference_filament.find(entry.first);
+        REQUIRE(it != reference_filament.end());
+        max_filament_delta = std::max(max_filament_delta, std::abs(entry.second - it->second));
+    }
+    INFO("max object filament delta per layer " << max_filament_delta);
+    CHECK(max_filament_delta < 1e-6);
 }
 
 // The overhang face of a real slice need not sit on a layer boundary.
