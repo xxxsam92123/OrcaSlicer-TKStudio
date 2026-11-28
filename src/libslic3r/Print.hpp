@@ -1638,7 +1638,8 @@ private:
     // plate still reports. The caller holds state_mutex and has already invalidated the steps.
     void                                    drop_slicing_state_locked();
     // What DynamicPrintConfig::normalize_fdm_2() has to see when apply() normalizes the incoming
-    // config: the filaments this plate prints with, and how many objects it prints them on. Both
+    // config: the filaments this plate prints with, and how many printable instances it prints
+    // them on (upstream #17918's unit, not the PrintObject count). Both
     // are derived from the PrintObjects, which a released print no longer has, so apply() cannot
     // re-derive them on the apply() that rebuilds it - and then the config values that
     // normalization derives (no prime tower for a single filament, no independent support layer
@@ -1646,7 +1647,7 @@ private:
     // one this print normalized while slicing, and a finished plate would be invalidated for it.
     // The release records them instead (drop_slicing_state_locked()).
     std::vector<unsigned int> used_filaments_for_normalize() const;
-    size_t                    object_count_for_normalize() const;
+    unsigned int              num_object_instances_for_normalize() const;
 
     // Estimated print time, filament consumed.
     PrintStatistics                         m_print_statistics;
@@ -1665,12 +1666,12 @@ private:
     std::vector<ObjectID>                   m_sliced_model_object_ids;
     // The normalize_fdm_2() inputs of the slice this print's result came from, recorded by
     // drop_slicing_state_locked() while the PrintObjects that derive them still exist. Read by
-    // used_filaments_for_normalize() / object_count_for_normalize() for as long as the state is
+    // used_filaments_for_normalize() / num_object_instances_for_normalize() for as long as the state is
     // released - i.e. for the apply() that rebuilds it. Protected by m_sliced_inputs_mutex: the
     // release writes them under state_mutex (holding both), but the apply() that reads them does
     // not hold state_mutex at that point, so the second lock is what serialises the two.
     std::vector<unsigned int>               m_sliced_used_filaments;
-    size_t                                  m_sliced_object_count {0};
+    unsigned int                            m_sliced_instance_count {0};
     mutable std::mutex                      m_sliced_inputs_mutex;
 
     std::vector<unsigned int> m_slice_used_filaments;

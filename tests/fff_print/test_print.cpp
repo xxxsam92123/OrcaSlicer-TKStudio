@@ -3654,6 +3654,76 @@ TEST_CASE("A released print reproduces the config normalization it sliced with",
     }
 }
 
+// The released rebuild reproduces the normalization the live slice ran, and upstream #17918 makes
+// that normalization count printable instances, not PrintObjects. A plate that prints one
+// multicolor object twice, by object, is the case the two disagree on: two printable instances
+// clear the prime tower, one PrintObject alone would keep it and instead turn the independent
+// support layer height off. Recording the object count at the release would therefore normalize
+// the rebuild against a stale unit, diff the plate's own config back as a change, and throw away
+// a finished plate's result - exactly what the release is not supposed to do.
+TEST_CASE("A released print reproduces the instance-count normalization of a multi-instance plate", "[Print][Memory]")
+{
+    // The plate hands apply() the preset config. Of everything the engine rewrote while slicing,
+    // only the values normalize_fdm_2() derives differ from what the presets still say, so
+    // restoring those two on top of the print's own config is what that preset config looks like.
+    const auto preset_config = [](const Print &print) {
+        DynamicPrintConfig preset = print.full_print_config();
+        preset.set_key_value("enable_prime_tower", new ConfigOptionBool(true));
+        preset.set_key_value("independent_support_layer_height", new ConfigOptionBool(true));
+        return preset;
+    };
+
+    // Two used filaments, so the tower is not cleared by the used-filament rule and the printable
+    // instance count is the only input that decides it.
+    DynamicPrintConfig config = multifilament_config(2, {
+        { "layer_height", 0.2 },
+        { "enable_prime_tower", true },
+        { "independent_support_layer_height", true },
+        { "print_sequence", "by object" },
+        { "layer_change_gcode", "G92 E0\n" }, // sequential-print validation resets relative E
+        // The tower goes in the corner of the 200x200 test bed the two arranged copies leave
+        // free, as in the other prime-tower tests here; the default y is outside that bed.
+        { "printable_area", "0x0,200x0,200x200,0x200" },
+        { "prime_tower_width", 35 },
+        { "wipe_tower_x", 120 },
+        { "wipe_tower_y", 120 },
+        { "skirt_loops", 0 },
+        { "brim_type", "no_brim" },
+    });
+    Print print;
+    Model model;
+    // One multicolor object printed twice by object: same rotation, offset-only instances, so
+    // apply() groups them into one PrintObject carrying two instances.
+    ModelObject *object = model.add_object();
+    object->add_volume(cube(20));
+    object->add_volume(cube(20))->config.set("extruder", 2);
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->add_instance()->set_offset(Vec3d(105., 80., 0.));
+    object->ensure_on_bed();
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.validate();
+    print.set_status_silent();
+    // The premise the case exists for: instance count and object count really differ here.
+    REQUIRE(print.objects().size() == 1);
+    REQUIRE(print.objects().front()->instances().size() == 2);
+    REQUIRE(print.num_object_instances() == 2);
+    print.process();
+    // The live normalization really ran on the instance count: two printable instances clear the
+    // tower and leave the independent support layer height on.
+    REQUIRE_FALSE(print.config().enable_prime_tower);
+    REQUIRE(print.config().independent_support_layer_height);
+
+    DynamicPrintConfig preset = preset_config(print);
+    REQUIRE(print.release_slicing_state());
+    const Print::ApplyStatus status = print.apply(model, preset);
+    CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) == 0);
+    CHECK(print.finished());
+    // The rebuild normalized by what the release recorded - the same two instances.
+    CHECK_FALSE(print.config().enable_prime_tower);
+    CHECK(print.config().independent_support_layer_height);
+}
+
 // A project opened from a sliced 3MF has, per plate, only the G-code file: no moves and no cached
 // statistics document. Summing that document out of the file parses the plate's whole G-code -
 // 100+ MB on a full bed - on the caller's thread, so the result has to keep it. Otherwise every
