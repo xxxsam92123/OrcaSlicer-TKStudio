@@ -8,8 +8,14 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Surface.hpp"
+#include "libslic3r/Config.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Polygon.hpp"
+#include "libslic3r/Polyline.hpp"
 
-#include <algorithm>
+#include <algorithm>>
+#include <cstddef>>
+#include <cstdint>>
 #include <cmath>
 #include <limits>
 #include <map>

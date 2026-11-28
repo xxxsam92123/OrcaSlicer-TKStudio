@@ -1,4 +1,5 @@
 #include "PerimeterGenerator.hpp"
+#include "Layer.hpp"
 #include "Arachne/utils/ExtrusionLine.hpp"
 #include "Arachne/utils/ExtrusionJunction.hpp"
 #include "BridgeDetector.hpp"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <iterator>
 #include <map>
