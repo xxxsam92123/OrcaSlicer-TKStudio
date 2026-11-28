@@ -7,6 +7,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "test_helpers.hpp"
 
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -2517,4 +2518,253 @@ TEST_CASE("A seam-marked clockwise arc takes the active external bridge fan",
     CHECK(seam_fan_in_force_at(cooled, "X22 Y12") == (external_fan >= 0 ? external_fan : 60));
     CHECK(seam_fan_in_force_at(cooled, "X23 Y13") == 60);
     CHECK(cooled.find("_EXTERNAL_BRIDGE_SEAM_FAN") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tiered overhang fan speed
+//
+// `overhang_fan_speed_1_4` .. `_4_4` give each overlap bracket of the overhang cooling activation
+// its own fan speed, the same brackets the overhang thresholds sit on. -1, the default on every
+// key, keeps the old behaviour byte for byte: the walls of the bracket cool at the overhang fan
+// speed, the gates stay the ones the overhang channel answers to, and an external bridge keeps
+// outranking everything the overhang channel asks for.
+
+// Set the per-filament tiered overhang fan speeds. The options have to be part of this build:
+// without them a case would slice the same mesh as its reference and compare two runs that are
+// equal because neither of them wrote the keys.
+static void set_overhang_tier_fan_speeds(DynamicPrintConfig &config, int tier1, int tier2, int tier3, int tier4)
+{
+    REQUIRE(print_config_def.has("overhang_fan_speed_1_4"));
+    REQUIRE(print_config_def.has("overhang_fan_speed_2_4"));
+    REQUIRE(print_config_def.has("overhang_fan_speed_3_4"));
+    REQUIRE(print_config_def.has("overhang_fan_speed_4_4"));
+    config.set_deserialize_strict({
+        { "overhang_fan_speed_1_4", tier1 },
+        { "overhang_fan_speed_2_4", tier2 },
+        { "overhang_fan_speed_3_4", tier3 },
+        { "overhang_fan_speed_4_4", tier4 },
+    });
+}
+
+// The tier marker the cooling buffer consumes, on the flat 60% layer fan with the overhang fan at
+// 80% the bridge fan cases start from.
+static const char *tier_marker_layer_gcode =
+    "G1 X10 Y10 F3000\n"
+    ";_OVERHANG_2_4_FAN_START\n"
+    "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n"
+    ";_OVERHANG_2_4_FAN_END\n"
+    "G1 X30 Y10 E1 F1200 ;_EXTRUDE_SET_SPEED\n";
+
+// A real tier value takes the fan for the walls of its bracket, and hands it back afterwards.
+TEST_CASE("A tier marker takes its bracket's own fan speed", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    set_overhang_tier_fan_speeds(config, -1, 50, -1, -1);
+
+    const std::string cooled = cool_layer(config, tier_marker_layer_gcode, 5, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60, 50, 60 });
+    // The marker is for the cooling buffer only: none of it survives into the G-code.
+    CHECK(cooled.find("_OVERHANG") == std::string::npos);
+}
+
+// The default key is the old behaviour on the same paths: with -1 the tier marker cools exactly
+// what the plain overhang marker cools, byte for byte of the emitted layer.
+TEST_CASE("A tier marker with the default key keeps the overhang fan byte for byte", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    set_overhang_tier_fan_speeds(config, -1, -1, -1, -1);
+
+    const std::string tier_marker = cool_layer(config, tier_marker_layer_gcode, 5, 1);
+    const std::string plain_marker = cool_layer(config,
+        "G1 X10 Y10 F3000\n"
+        ";_OVERHANG_FAN_START\n"
+        "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n"
+        ";_OVERHANG_FAN_END\n"
+        "G1 X30 Y10 E1 F1200 ;_EXTRUDE_SET_SPEED\n",
+        5, 1);
+    INFO("tier marker\n" << tier_marker << "\nplain marker\n" << plain_marker);
+    CHECK(fan_percents(tier_marker) == std::vector<int>{ 60, 80, 60 });
+    CHECK(tier_marker == plain_marker);
+}
+
+// The value is used as it is, the way an external bridge fan is: below the layer fan included, and
+// 0 prints the walls of the bracket with the fan off while the rest of the layer keeps its 60%.
+TEST_CASE("A tier speed is used as it is, below the layer fan and at zero included", "[Cooling][TierFan]")
+{
+    const int tier_speed = GENERATE(30, 0);
+    INFO("tier speed " << tier_speed);
+
+    DynamicPrintConfig config = bridge_fan_config(80);
+    set_overhang_tier_fan_speeds(config, -1, tier_speed, -1, -1);
+
+    const std::string cooled = cool_layer(config, tier_marker_layer_gcode, 5, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60, tier_speed, 60 });
+}
+
+// A tier change closes its bracket and opens the next, so the fan steps from one bracket speed to
+// the next with no dip to the layer fan in between.
+TEST_CASE("A tier change closes its bracket and opens the next", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    set_overhang_tier_fan_speeds(config, -1, 50, 40, -1);
+
+    const std::string cooled = cool_layer(config,
+        "G1 X10 Y10 F3000\n"
+        ";_OVERHANG_2_4_FAN_START\n"
+        "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n"
+        ";_OVERHANG_2_4_FAN_END\n"
+        ";_OVERHANG_3_4_FAN_START\n"
+        "G1 X20 Y20 E1 F1200 ;_EXTRUDE_SET_SPEED\n"
+        ";_OVERHANG_3_4_FAN_END\n"
+        "G1 X30 Y10 E1.5 F1200 ;_EXTRUDE_SET_SPEED\n",
+        5, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60, 50, 40, 60 });
+}
+
+// The switch on the cooling page is the gate: with forced overhang and bridge cooling off, a tier
+// marker is as inert as the overhang marker it replaces.
+TEST_CASE("Forced overhang cooling off leaves tier markers inert", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    config.set_deserialize_strict({ { "enable_overhang_bridge_fan", false } });
+    set_overhang_tier_fan_speeds(config, 40, 50, 60, 70);
+
+    const std::string cooled = cool_layer(config, tier_marker_layer_gcode, 5, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60 });
+}
+
+// The first layers the fan is blacked out in keep it off, tier keys or not.
+TEST_CASE("A tier marker stays off inside the no-cooling first layers", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    config.set_deserialize_strict({ { "close_fan_the_first_x_layers", 5 } });
+    set_overhang_tier_fan_speeds(config, 40, 50, 60, 70);
+
+    const std::string cooled = cool_layer(config, tier_marker_layer_gcode, 2, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 0 });
+}
+
+// The layer 0 override is the fan speed of the whole layer, the tier brackets included.
+TEST_CASE("The layer 0 fan override covers a tier marker", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    config.set_deserialize_strict({ { "initial_layer_fan_speed", 40 } });
+    set_overhang_tier_fan_speeds(config, 40, 50, 60, 70);
+
+    const std::string cooled = cool_layer(config, tier_marker_layer_gcode, 0, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 40 });
+}
+
+// The bracket a bridge takeover opened rides the overhang channel across a tool change: the next
+// filament resolves it at its own tier key when it configured one, and the bridge it inherited
+// keeps the new filament's tier speed instead of dropping to the layer fan. The bridge fill itself
+// still prints at the first filament's external bridge speed: that channel outranks the overhang
+// channel the tier markers ride.
+TEST_CASE("A tier region hands over at a tool change with the next filament's key",
+          "[Cooling][TierFan]")
+{
+    DynamicPrintConfig config = two_filament_fan_config("30,-1", "1,1", "80,40");
+    REQUIRE(print_config_def.has("overhang_fan_speed_2_4"));
+    config.set_deserialize_strict({ { "overhang_fan_speed_2_4", "50,45" } });
+
+    const std::string cooled = cool_layer(config,
+        "G1 X10 Y10 F3000\n"
+        ";_EXTERNAL_BRIDGE_FAN_START\n"
+        ";_OVERHANG_2_4_FAN_START\n"
+        "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n"
+        "T1\n"
+        "G1 X20 Y20 E1 F1200 ;_EXTRUDE_SET_SPEED\n"
+        ";_OVERHANG_2_4_FAN_END\n"
+        ";_EXTERNAL_BRIDGE_FAN_END\n"
+        "G1 X20 Y30 E1.5 F1200 ;_EXTRUDE_SET_SPEED\n",
+        5, 2);
+    INFO("cooled layer\n" << cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60, 30, 45, 60 });
+}
+
+// End to end: one sphere crosses every bracket the 10% threshold activates, so its overhang walls
+// step through the tier speeds instead of sitting on the single overhang fan speed.
+TEST_CASE("Tier speeds reach their brackets on a sphere's overhang walls", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig reference_config = bridge_fan_config(80);
+    reference_config.set_deserialize_strict({ { "overhang_fan_threshold", "10%" } });
+    const SlicedPrint reference = slice_extrusions(TestMesh::sphere_50mm, reference_config);
+
+    DynamicPrintConfig config = reference_config;
+    set_overhang_tier_fan_speeds(config, 70, 60, 50, 40);
+    const SlicedPrint tiered = slice_extrusions(TestMesh::sphere_50mm, config);
+
+    // The walls the overhang channel marks ride more roles than the preview names Overhang wall:
+    // that role only classifies the deepest bracket's walls, while the milder brackets cover
+    // ordinary and external perimeter walls the same markers are emitted on. Sample every wall
+    // role the overhang channel reaches for the bracket-spanning proof.
+    const auto wall_fans = [](const std::vector<Extrusion> &extrusions) {
+        RoleFans walls;
+        for (const Extrusion &e : extrusions)
+            if (e.role == erPerimeter || e.role == erExternalPerimeter || e.role == erOverhangPerimeter) {
+                if (std::find(walls.fans.begin(), walls.fans.end(), e.fan) == walls.fans.end())
+                    walls.fans.push_back(e.fan);
+                ++ walls.moves;
+            }
+        std::sort(walls.fans.begin(), walls.fans.end());
+        return walls;
+    };
+    const RoleFans reference_walls = wall_fans(reference.extrusions);
+    const RoleFans tiered_walls    = wall_fans(tiered.extrusions);
+    REQUIRE(reference_walls.moves > 0);
+    // A tier cut splits a path at the bracket boundary it steps over, so the tiered print can carry
+    // a few more depositing moves than the reference. It may never lose one.
+    REQUIRE(tiered_walls.moves >= reference_walls.moves);
+    // Without the keys every wall the threshold activates cools at the overhang fan; the walls it
+    // does not activate keep the layer fan.
+    CHECK(reference_walls.fans == std::vector<int>{ 60, 80 });
+    // With them the walls cool at tier speeds only, and a sphere spans more than one bracket.
+    CHECK(tiered_walls.fans.size() >= 2);
+    for (int fan : tiered_walls.fans)
+        CHECK((fan == 40 || fan == 50 || fan == 60 || fan == 70));
+    // The markers are for the cooling buffer only: none of them survives into the G-code. The base
+    // flow's ;_OVERHANG_WALL seam annotations are not tier markers and stay.
+    for (int tier : { 1, 2, 3, 4 }) {
+        const std::string marker = ";_OVERHANG_" + std::to_string(tier) + "_4_FAN_";
+        CHECK(tiered.gcode.find(marker) == std::string::npos);
+    }
+}
+
+// The zero-behaviour proof: keys written but all at -1 leave the whole print byte for byte what
+// the keys never written produce, over a fixture the tier cut would have work to do on.
+TEST_CASE("The default tier keys leave the print byte for byte", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig reference_config = bridge_fan_config(80);
+    reference_config.set_deserialize_strict({ { "overhang_fan_threshold", "10%" } });
+    const SlicedPrint reference = slice_extrusions(TestMesh::sphere_50mm, reference_config);
+
+    DynamicPrintConfig config = reference_config;
+    set_overhang_tier_fan_speeds(config, -1, -1, -1, -1);
+    const SlicedPrint inherited = slice_extrusions(TestMesh::sphere_50mm, config);
+
+    CHECK(inherited.gcode == reference.gcode);
+}
+
+// An external bridge keeps its own speed whatever the tier keys say: the bridge channel outranks
+// the overhang channel the tier markers ride.
+TEST_CASE("An external bridge keeps its own speed over the tier keys", "[Cooling][TierFan]")
+{
+    DynamicPrintConfig base = bridge_fan_config(80);
+    base.set_deserialize_strict({ { "external_bridge_fan_speed", 30 } });
+    const SlicedPrint without_tiers = slice_extrusions(TestMesh::bridge, base);
+
+    DynamicPrintConfig config = base;
+    set_overhang_tier_fan_speeds(config, 70, 60, 50, 40);
+    const SlicedPrint with_tiers = slice_extrusions(TestMesh::bridge, config);
+
+    REQUIRE(fans_of_role(without_tiers.extrusions, erBridgeInfill).moves > 0);
+    CHECK(fans_of_role(with_tiers.extrusions, erBridgeInfill).fans == std::vector<int>{ 30 });
+    CHECK(fans_of_role(with_tiers.extrusions, erBridgeInfill).fans ==
+          fans_of_role(without_tiers.extrusions, erBridgeInfill).fans);
 }

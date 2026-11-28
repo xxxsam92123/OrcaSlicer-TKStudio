@@ -2084,6 +2084,12 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionBools,              enable_overhang_bridge_fan))
     ((ConfigOptionInts,               overhang_fan_speed))
     ((ConfigOptionInts,               external_bridge_fan_speed)) // ORCA: per-filament fan speed for external bridges only
+    // ORCA: per-filament tiered overhang fan speeds, one per overlap bracket of the overhang cooling
+    // activation. -1 (the default) leaves the walls of that bracket on the overhang fan speed.
+    ((ConfigOptionInts,               overhang_fan_speed_1_4))
+    ((ConfigOptionInts,               overhang_fan_speed_2_4))
+    ((ConfigOptionInts,               overhang_fan_speed_3_4))
+    ((ConfigOptionInts,               overhang_fan_speed_4_4))
     ((ConfigOptionEnumsGeneric,       overhang_fan_threshold))
     ((ConfigOptionEnum<PrintSequence>,print_sequence))
     ((ConfigOptionEnum<PrintOrder>,   print_order))

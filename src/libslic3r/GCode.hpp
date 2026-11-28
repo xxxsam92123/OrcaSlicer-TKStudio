@@ -831,6 +831,11 @@ protected:
     // ORCA: Add support for role based fan speed control
     std::array<bool, ExtrusionRole::erCount> m_is_role_based_fan_on;
     std::array<int, ExtrusionRole::erCount>  m_role_based_fan_marker_layer;
+    // ORCA: tiered overhang fan speed. The tier marker currently open: 0 = none, 1..4 = the tier whose
+    // `_OVERHANG_<tier>_FAN_START` is in force. Kept apart from m_is_role_based_fan_on so a filament
+    // without tier keys keeps speaking the plain `_OVERHANG` markers it always did.
+    int m_overhang_tier_fan_open = 0;
+    int m_overhang_tier_fan_layer = -1;
 
     // ORCA: External bridge seam fan, ordinary-wall side. The classifier is a value scoped to one
     // object layer: it is built the first time a wall of that layer asks for it and dropped as soon as

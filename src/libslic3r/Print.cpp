@@ -572,6 +572,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "support_material_interface_fan_speed",
         "internal_bridge_fan_speed", // ORCA: Add support for separate internal bridge fan speed control
         "external_bridge_fan_speed", // ORCA: separate external bridge fan speed, G-code export only
+        "overhang_fan_speed_1_4", "overhang_fan_speed_2_4", "overhang_fan_speed_3_4", "overhang_fan_speed_4_4", // ORCA: tiered overhang fan speeds, G-code export only
         "ironing_fan_speed",
         "single_extruder_multi_material_priming",
         "activate_air_filtration",
