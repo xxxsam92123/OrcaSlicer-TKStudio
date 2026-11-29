@@ -6,6 +6,7 @@
 #include "ExPolygon.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
+#include "ExternalBridgeSourceKey.hpp"
 #include "Exception.hpp"
 #include "Flow.hpp"
 #include "Polyline.hpp"
@@ -110,6 +111,137 @@ const SeamWallSpan* Layer::seam_wall_span(uint64_t key) const
     const SeamWallSpan &span = m_seam_wall_spans[size_t(id) - 1];
     // Records are only appended and ids only grow, so the slot check is the last staleness guard.
     return span.id == id && span.generation == generation ? &span : nullptr;
+}
+
+// ORCA: external-bridge provenance. Same contract as clear_seam_wall_spans(): a sidecar that is
+// discarded and rebuilt with the perimeter pass, never read by a slicing or printing algorithm. The
+// generation bump is what invalidates every key of the previous pass, even when the new pass
+// publishes nothing.
+void Layer::clear_external_bridge_sources()
+{
+    for (LayerRegion *region : m_regions)
+        if (region != nullptr)
+            region->clear_external_bridge_sources();
+    // 0 is reserved for "no provenance", so skip it on wrap.
+    if (++ m_external_bridge_generation == 0)
+        m_external_bridge_generation = 1;
+}
+
+void LayerRegion::clear_external_bridge_sources()
+{
+    m_external_bridge_sources.clear();
+    m_external_bridge_stats = ExternalBridgeSourceStats();
+    m_next_external_bridge_source_id = 1;
+}
+
+uint64_t LayerRegion::add_external_bridge_source(ExternalBridgeSourceRecord record)
+{
+    // Never publish a record a consumer could not resolve: an unusable region id, an exhausted slot
+    // space or a call outside any generation is a conservative miss, and a miss consumes no key.
+    const int      region_id   = this->region().print_region_id();
+    const uint32_t generation  = m_layer != nullptr ? m_layer->external_bridge_generation() : 0;
+    if (region_id < 0 || uint32_t(region_id) > EXTERNAL_BRIDGE_MAX_REGION_ID || generation == 0 ||
+        m_layer == nullptr) {
+        ++ m_external_bridge_stats.records_rejected;
+        return 0;
+    }
+    if (m_next_external_bridge_source_id > EXTERNAL_BRIDGE_MAX_LOCAL_ID) {
+        ++ m_external_bridge_stats.records_rejected;
+        return 0;
+    }
+    record.id              = m_next_external_bridge_source_id ++;
+    record.generation      = generation;
+    record.layer_id        = int(m_layer->id());
+    record.print_region_id = region_id;
+    const uint64_t key = external_bridge_source_key(record.generation, uint32_t(region_id), record.id);
+    m_external_bridge_sources.emplace_back(std::move(record));
+    ++ m_external_bridge_stats.records_published;
+    return key;
+}
+
+// The regions of one layer are generated in parallel, so a record is only ever looked up in the
+// table of the region whose id the key carries. Nothing is resolved by position in any other table.
+static const LayerRegion *external_bridge_source_region_of(const Layer &layer, uint32_t print_region_id)
+{
+    for (const LayerRegion *region : layer.regions())
+        if (region != nullptr && region->region().print_region_id() == int(print_region_id))
+            return region;
+    return nullptr;
+}
+
+const ExternalBridgeSourceRecord *Layer::external_bridge_source(int layer_id, ExternalBridgeSourceKey key) const
+{
+    // The pair contract: a key resolved against a layer that did not publish it is a miss, even when
+    // a same-numbered slot happens to exist there.
+    if (layer_id != int(this->id()) || key == 0)
+        return nullptr;
+    const uint32_t generation = external_bridge_source_generation(key);
+    // A key of a previous generation of this very layer can never resolve, even if its slot number
+    // is still in range: ids restart at 1 on every pass.
+    if (generation == 0 || generation != m_external_bridge_generation)
+        return nullptr;
+    const uint32_t region_id = external_bridge_source_region(key);
+    const uint32_t local_id  = external_bridge_source_local_id(key);
+    if (local_id == 0)
+        return nullptr;
+    const LayerRegion *region = external_bridge_source_region_of(*this, region_id);
+    if (region == nullptr || size_t(local_id) > region->external_bridge_sources().size())
+        return nullptr;
+    // Records are only appended and ids only grow, so this is the last staleness guard.
+    const ExternalBridgeSourceRecord &record = region->external_bridge_sources()[size_t(local_id) - 1];
+    return record.id == local_id && record.generation == generation &&
+           record.layer_id == int(this->id()) && record.print_region_id == int(region_id) ? &record
+                                                                                          : nullptr;
+}
+
+ExternalBridgeSourceRecord *Layer::mutable_external_bridge_source(int layer_id, ExternalBridgeSourceKey key)
+{
+    // Reuse the const resolver, then drop const on the very record it just validated.
+    const ExternalBridgeSourceRecord *record =
+        static_cast<const Layer *>(this)->external_bridge_source(layer_id, key);
+    if (record == nullptr)
+        return nullptr;
+    const uint32_t region_id = external_bridge_source_region(key);
+    LayerRegion *region = nullptr;
+    for (LayerRegion *candidate : m_regions)
+        if (candidate != nullptr && candidate->region().print_region_id() == int(region_id)) {
+            region = candidate;
+            break;
+        }
+    if (region == nullptr)
+        return nullptr;
+    std::vector<ExternalBridgeSourceRecord> &records = region->mutable_external_bridge_sources();
+    const uint32_t local_id = external_bridge_source_local_id(key);
+    if (local_id == 0 || size_t(local_id) > records.size())
+        return nullptr;
+    return &records[size_t(local_id) - 1];
+}
+
+ExternalBridgeSourceStats Layer::external_bridge_source_stats() const
+{
+    ExternalBridgeSourceStats total;
+    for (const LayerRegion *region : m_regions) {
+        if (region == nullptr)
+            continue;
+        const ExternalBridgeSourceStats &stats = region->external_bridge_source_stats();
+        total.records_published += stats.records_published;
+        total.records_rejected  += stats.records_rejected;
+        total.seeds             += stats.seeds;
+        total.expanded          += stats.expanded;
+        total.grid_cells        += stats.grid_cells;
+        total.natives           += stats.natives;
+        total.ambiguous         += stats.ambiguous;
+        total.unknown           += stats.unknown;
+        total.overlap_native_only          += stats.overlap_native_only;
+        total.growth_accepted              += stats.growth_accepted;
+        total.growth_absent                += stats.growth_absent;
+        total.growth_rejected_ambiguous    += stats.growth_rejected_ambiguous;
+        total.wall_band_missing            += stats.wall_band_missing;
+        total.grid_area_missing            += stats.grid_area_missing;
+        total.paths_tagged                 += stats.paths_tagged;
+        total.paths_rejected               += stats.paths_rejected;
+    }
+    return total;
 }
 
 // merge all regions' slices to get islands
@@ -449,6 +581,9 @@ void Layer::make_perimeters()
     // ORCA: the seam provenance of a previous generation must not survive into this one, even if
     // this pass ends up producing no walls at all.
     this->clear_seam_wall_spans();
+    // ORCA: the same holds for the external bridge provenance: fill_surfaces and the records they
+    // refer to are rebuilt in this pass, so a key of the previous pass must not resolve.
+    this->clear_external_bridge_sources();
 
     const auto clear_generated_extrusions = [](LayerRegion *layer_region) {
         layer_region->perimeters.clear();

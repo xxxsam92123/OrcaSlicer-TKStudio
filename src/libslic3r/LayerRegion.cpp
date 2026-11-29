@@ -18,6 +18,8 @@
 #include "Surface.hpp"
 #include "BoundingBox.hpp"
 #include "ExternalBridgeGrid.hpp"
+#include "ExternalBridgeProvenance.hpp"
+#include "ExternalBridgeSourceKey.hpp"
 #include "SVG.hpp"
 #include "Algorithm/RegionExpansion.hpp"
 #include "libslic3r.h"
@@ -214,6 +216,153 @@ static ExPolygons fill_surfaces_extract_expolygons(Surfaces &surfaces, std::init
     return out;
 }
 
+// ORCA: generation-time external bridge provenance.
+//
+// A bridge surface and its provenance always travel together: the label of an input polygon is
+// produced by the very same pass that moves that polygon, so a label can never be re-attached to a
+// different polygon afterwards, and no label is ever derived from a vector position in an *output*.
+struct LabelledSurfaces
+{
+    Surfaces                             surfaces;
+    std::vector<ExternalBridgeSourceRef> refs;
+
+    bool has_provenance() const
+    {
+        for (const ExternalBridgeSourceRef &ref : this->refs)
+            if (ref.key != 0)
+                return true;
+        return false;
+    }
+};
+
+// Labelled twin of fill_surfaces_extract_expolygons(): identical predicate, identical iteration
+// order, identical thickness rule; it only also carries the per-surface label along.
+struct LabelledExpolygons
+{
+    ExPolygons                           expolygons;
+    std::vector<ExternalBridgeSourceRef> refs;
+    double                               thickness = -1.;
+
+    bool has_provenance() const
+    {
+        for (const ExternalBridgeSourceRef &ref : this->refs)
+            if (ref.key != 0)
+                return true;
+        return false;
+    }
+};
+
+static LabelledExpolygons fill_surfaces_extract_labelled(
+    Surfaces &surfaces, std::initializer_list<SurfaceType> surface_types)
+{
+    LabelledExpolygons out;
+    size_t cnt = 0;
+    for (const Surface &surface : surfaces)
+        if (std::find(surface_types.begin(), surface_types.end(), surface.surface_type) != surface_types.end()) {
+            ++cnt;
+            out.thickness = surface.thickness;
+        }
+    if (cnt == 0)
+        return out;
+
+    out.expolygons.reserve(cnt);
+    out.refs.reserve(cnt);
+    for (Surface &surface : surfaces)
+        if (std::find(surface_types.begin(), surface_types.end(), surface.surface_type) != surface_types.end()) {
+            out.expolygons.emplace_back(std::move(surface.expolygon));
+            out.refs.emplace_back(surface.external_bridge_source_ref());
+        }
+    return out;
+}
+
+// Publishes one record for a bridge surface that was just produced and returns the reference the
+// surface must carry. The state is decided from labelled inputs only (see
+// ExternalBridgeProvenance.hpp): the polygon sets handed in here were built from this stage's own
+// labelled inputs, so no output position, output count, area comparison or distance ever takes part.
+static ExternalBridgeSourceRef publish_bridge_record(
+    LayerRegion &owner, const ExternalBridgeSourceStage stage, const ExPolygon &geometry,
+    const std::vector<external_bridge_provenance::LabelledReach> &reach,
+    const ExternalBridgeSourceRef &lineage, const bool grid_member = false,
+    const unsigned short cell_x = 0xffffu, const unsigned short cell_y = 0xffffu)
+{
+    ExternalBridgeSourceRecord record;
+    record.stage       = stage;
+    record.grid_member = grid_member;
+    record.grid_cell_x = cell_x;
+    record.grid_cell_y = cell_y;
+    if (!reach.empty()) {
+        const ExternalBridgeClassification classification =
+            external_bridge_provenance::classify_output(geometry, reach);
+        record.state                = classification.state;
+        record.contributing_sources = classification.distinct_sources;
+        record.contributing_area    = classification.contributing_area;
+        record.unattributed_area    = classification.unattributed_area;
+        record.parent_key           = classification.single_key;
+    } else {
+        // No labelled contribution set to compare against: this is the native stage, which inherits
+        // the verdict of the record it descends from. The inheritance is never an upgrade -- a parent
+        // that is itself a refusal stays a refusal -- and a surface without a parent (an unlabelled
+        // input) becomes Unknown rather than None.
+        record.parent_key = lineage.key;
+        record.state      = lineage.key != 0 && lineage.state != ExternalBridgeSourceState::None
+            ? lineage.state
+            : ExternalBridgeSourceState::Unknown;
+        record.contributing_sources = lineage.key != 0 ? 1u : 0u;
+    }
+    // Only the seed and the native stage carry a footprint: the intermediate expanded/grid records
+    // would only duplicate the geometry the native stage records, and the consumer's attachment test
+    // is defined on the native footprint.
+    if (stage == ExternalBridgeSourceStage::Seed || stage == ExternalBridgeSourceStage::Native)
+        record.footprint = geometry;
+
+    const ExternalBridgeSourceState state = record.state;
+    const uint64_t key = owner.add_external_bridge_source(std::move(record));
+    ExternalBridgeSourceStats &stats = owner.external_bridge_source_stats();
+    switch (stage) {
+    case ExternalBridgeSourceStage::Seed:     ++stats.seeds;      break;
+    case ExternalBridgeSourceStage::Expanded: ++stats.expanded;   break;
+    case ExternalBridgeSourceStage::GridCell: ++stats.grid_cells; break;
+    case ExternalBridgeSourceStage::Native:   ++stats.natives;    break;
+    default: break;
+    }
+    if (state == ExternalBridgeSourceState::Ambiguous)
+        ++stats.ambiguous;
+    else if (state == ExternalBridgeSourceState::Unknown)
+        ++stats.unknown;
+    // The state travels even when the publication itself was refused: a surface whose source could
+    // not be published must read as a refusal (key 0, Unknown), never as "no provenance at all" and
+    // never as Single.
+    return key != 0 ? ExternalBridgeSourceRef{ key, state }
+                    : ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown };
+}
+
+// Builds the labelled reach of every source of a labelled boolean: the source polygon itself plus
+// every expansion the expansion algorithm itself attributed to that source (`src_id`). The result is
+// indexed by the algorithm's own source id, never by an output order.
+static std::vector<ExPolygons> build_source_reach(const ExPolygons &sources)
+{
+    std::vector<ExPolygons> reach(sources.size());
+    for (size_t i = 0; i < sources.size(); ++i)
+        reach[i] = ExPolygons{ sources[i] };
+    return reach;
+}
+
+static std::vector<external_bridge_provenance::LabelledReach> make_reach(
+    const std::vector<ExternalBridgeSourceRef> &refs, std::vector<ExPolygons> &reach, bool &certification_valid)
+{
+    std::vector<external_bridge_provenance::LabelledReach> labelled;
+    certification_valid = refs.size() == reach.size();
+    if (!certification_valid)
+        return labelled;
+    labelled.reserve(refs.size());
+    // Every input takes part, including the ones without a key. Dropping the unlabelled inputs here
+    // would make the "an unlabelled input contributed -> Unknown" rule unreachable and would certify
+    // a mixed group as Single; a key==0 entry stays in the set and refuses every output it touches.
+    for (size_t i = 0; i < refs.size(); ++i)
+        labelled.push_back({ refs[i], std::move(reach[i]) });
+    return labelled;
+}
+
 struct ExpansionZone
 {
     ExPolygons                           expolygons;
@@ -359,10 +508,13 @@ void detect_bridge_directions(
     }
 }
 
-Surfaces merge_bridges(
+LabelledSurfaces merge_bridges(
     std::vector<Bridge>& bridges,
     const std::vector<Algorithm::RegionExpansionEx>& bridge_expansions,
-    const float closing_radius
+    const float closing_radius,
+    const std::vector<ExternalBridgeSourceRef>& bridge_refs,
+    const std::vector<ExPolygons>& bridge_reach,
+    LayerRegion *provenance_owner
 ) {
     for (auto it = bridge_expansions.begin(); it != bridge_expansions.end(); ) {
         bridges[it->src_id].bridge_expansion_begin = it;
@@ -370,7 +522,18 @@ Surfaces merge_bridges(
         for (++ it; it != bridge_expansions.end() && it->src_id == src_id; ++ it) ;
     }
 
-    Surfaces result;
+    // ORCA: the contribution set of the merge stage is *every* labelled seed/reach of this
+    // layer/region (unlabelled inputs included), not just the union-find group an output came from.
+    // A neighbouring source whose reach survived the closing step may cover part of this output: that
+    // has to be seen as a second contribution (Ambiguous) instead of being claimed by the group's own
+    // source. The set is built once per merge, from labelled inputs only -- never from outputs.
+    std::vector<external_bridge_provenance::LabelledReach> source_reach_set;
+    const bool provenance_lockstep = bridge_refs.size() == bridge_reach.size();
+    if (provenance_owner != nullptr && provenance_lockstep)
+        for (size_t source = 0; source < bridge_refs.size(); ++source)
+            source_reach_set.push_back({ bridge_refs[source], bridge_reach[source] });
+
+    LabelledSurfaces result;
     for (uint32_t bridge_id = 0; bridge_id < uint32_t(bridges.size()); ++ bridge_id) {
         if (group_id(bridges, bridge_id) == bridge_id) {
             // Head of the group.
@@ -395,8 +558,20 @@ Surfaces merge_bridges(
             ExPolygons final = closing_ex(acc, closing_radius);
             // without safety offset, artifacts are generated (GH #2494)
             // union_safety_offset_ex(acc)
-            for (ExPolygon &ex : final)
-                result.emplace_back(templ, std::move(ex));
+            for (ExPolygon &ex : final) {
+                ExternalBridgeSourceRef ref;
+                if (provenance_owner != nullptr) {
+                    if (provenance_lockstep && !source_reach_set.empty())
+                        ref = publish_bridge_record(*provenance_owner, ExternalBridgeSourceStage::Expanded, ex,
+                                                    source_reach_set, ExternalBridgeSourceRef{});
+                    else
+                        ref = ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown };
+                }
+                Surface surface(templ, std::move(ex));
+                surface.set_external_bridge_source(ref);
+                result.refs.emplace_back(ref);
+                result.surfaces.emplace_back(std::move(surface));
+            }
         }
     }
     return result;
@@ -447,24 +622,41 @@ ExpansionResult expand_expolygons(
 // Extract bridging surfaces from "surfaces", expand them into "shells" using expansion_params,
 // detect bridges.
 // Trim "shells" by the expanded bridges.
-Surfaces expand_bridges_detect_orientations(
+LabelledSurfaces expand_bridges_detect_orientations(
     Surfaces &surfaces,
     std::vector<ExpansionZone>& expansion_zones,
     const float closing_radius,
-    const Polygons& other_regions_anchors
+    const Polygons& other_regions_anchors,
+    LayerRegion *provenance_owner = nullptr
 )
 {
+    LabelledSurfaces result;
 
-    double thickness;
-    ExPolygons bridge_expolygons = fill_surfaces_extract_expolygons(surfaces, {stBottomBridge}, thickness);
+    LabelledExpolygons labelled = fill_surfaces_extract_labelled(surfaces, {stBottomBridge});
+    ExPolygons bridge_expolygons = std::move(labelled.expolygons);
     if (bridge_expolygons.empty())
-        return {};
+        return result;
 
     // Calculate bridge anchors and their expansions in their respective shell region.
     ExpansionResult expansion_result{expand_expolygons(
         bridge_expolygons,
         expansion_zones
     )};
+
+    // ORCA: the reach of every source is built BEFORE the seeds are moved into the detector, out of
+    // labelled inputs only: the seed itself plus the expansions the algorithm attributed to it.
+    std::vector<ExPolygons> source_reach;
+    // Built whenever a provenance owner exists -- also when *no* input carries a key, because the
+    // unlabelled inputs are contributions too and their presence has to reach the classifier instead
+    // of being dropped here.
+    if (provenance_owner != nullptr) {
+        source_reach = build_source_reach(bridge_expolygons);
+        for (const Algorithm::RegionExpansionEx &expansion : expansion_result.expansions)
+            if (expansion.src_id < source_reach.size())
+                source_reach[expansion.src_id].emplace_back(expansion.expolygon);
+        for (ExPolygons &reach : source_reach)
+            reach = union_ex(reach);
+    }
 
     std::vector<Bridge> bridges{get_grouped_bridges(
         std::move(bridge_expolygons),
@@ -479,29 +671,41 @@ Surfaces expand_bridges_detect_orientations(
     std::sort(expansion_result.expansions.begin(), expansion_result.expansions.end(), [](auto &l, auto &r) {
         return l.src_id < r.src_id || (l.src_id == r.src_id && l.boundary_id < r.boundary_id);
     });
-    Surfaces out{merge_bridges(bridges, expansion_result.expansions, closing_radius)};
+    result = merge_bridges(bridges, expansion_result.expansions, closing_radius, labelled.refs,
+                           source_reach, provenance_owner);
 
-    // Clip by the expanded bridges.
+    // Clip by the expanded bridges. Geometry only: the label of this diff is never regenerated.
     for (ExpansionZone& expansion_zone : expansion_zones)
         if (expansion_zone.expanded_into)
-            expansion_zone.expolygons = diff_ex(expansion_zone.expolygons, out);
-    return out;
+            expansion_zone.expolygons = diff_ex(expansion_zone.expolygons, result.surfaces);
+    return result;
 }
 
-Surfaces expand_merge_surfaces(
+LabelledSurfaces expand_merge_surfaces(
     Surfaces &surfaces,
     SurfaceType surface_type,
     std::vector<ExpansionZone>& expansion_zones,
     const float closing_radius,
-    const double bridge_angle = -1
+    const double bridge_angle = -1,
+    LayerRegion *provenance_owner = nullptr
 )
 {
     using namespace Slic3r::Algorithm;
 
-    double thickness;
-    ExPolygons src = fill_surfaces_extract_expolygons(surfaces, {surface_type}, thickness);
+    LabelledSurfaces out;
+    LabelledExpolygons labelled = fill_surfaces_extract_labelled(surfaces, {surface_type});
+    // ORCA: an unlabelled input is a contribution as well (it makes the result Unknown), so tracking
+    // cannot be gated on "at least one input happens to carry a key".
+    const bool track_provenance = provenance_owner != nullptr;
+
+    ExPolygons src = std::move(labelled.expolygons);
     if (src.empty())
-        return {};
+        return out;
+
+    // ORCA: reaches are built from labelled inputs only, before the sources are moved into the merge.
+    std::vector<ExPolygons> source_reach;
+    if (track_provenance)
+        source_reach = build_source_reach(src);
 
     unsigned processed_expolygons_count = 0;
     std::vector<RegionExpansion> expansions;
@@ -512,6 +716,12 @@ Surfaces expand_merge_surfaces(
         for (RegionExpansion &expansion : zone_expansions)
             expansion.boundary_id += processed_expolygons_count;
 
+        // ORCA: every expansion carries the source id the algorithm itself assigned to it.
+        if (track_provenance)
+            for (const RegionExpansion &expansion : zone_expansions)
+                if (expansion.src_id < source_reach.size())
+                    source_reach[expansion.src_id].emplace_back(expansion.polygon);
+
         processed_expolygons_count += expansion_zone.expolygons.size();
         append(expansions, std::move(zone_expansions));
     }
@@ -521,23 +731,47 @@ Surfaces expand_merge_surfaces(
     // without the following closing operation, those regions will stay unfilled and cause small holes in the expanded surface.
     // look for narrow_ensure_vertical_wall_thickness_region_radius filter.
     expanded = closing_ex(expanded, closing_radius);
-    // Trim the zones by the expanded expolygons.
+    // Trim the zones by the expanded expolygons. Geometry only: no label is regenerated here.
     for (ExpansionZone& expansion_zone : expansion_zones)
         if (expansion_zone.expanded_into)
             expansion_zone.expolygons = diff_ex(expansion_zone.expolygons, expanded);
 
     Surface templ{ surface_type, {} };
     templ.bridge_angle = bridge_angle;
-    Surfaces out;
-    out.reserve(expanded.size());
-    for (auto &expoly : expanded)
-        out.emplace_back(templ, std::move(expoly));
+    out.surfaces.reserve(expanded.size());
+    out.refs.reserve(expanded.size());
+
+    std::vector<external_bridge_provenance::LabelledReach> reach;
+    bool reach_certification_valid = true;
+    if (track_provenance) {
+        for (ExPolygons &source : source_reach)
+            source = union_ex(source);
+        reach = make_reach(labelled.refs, source_reach, reach_certification_valid);
+    }
+
+    for (auto &expoly : expanded) {
+        ExternalBridgeSourceRef ref;
+        if (track_provenance) {
+            if (!reach_certification_valid)
+                ref = ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown };
+            else if (!reach.empty())
+                ref = publish_bridge_record(*provenance_owner, ExternalBridgeSourceStage::Expanded, expoly,
+                                            reach, ExternalBridgeSourceRef{});
+            else
+                ref = ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown };
+        }
+        Surface surface(templ, std::move(expoly));
+        surface.set_external_bridge_source(ref);
+        out.refs.emplace_back(ref);
+        out.surfaces.emplace_back(std::move(surface));
+    }
     return out;
 }
 
 static void apply_external_bridge_wall_overlap(Surfaces &bridges, const Polylines &perimeter_boundaries,
                                                   const PrintRegionConfig &region_config, const Flow &bridge_flow,
-                                                  const Flow &wall_flow)
+                                                  const Flow &wall_flow,
+                                                  LayerRegion *provenance_owner = nullptr)
 {
     // Match the internal bridge / inner-wall overlap semantics: the percentage
     // reduces the wall-center to infill-center inset once. Do not apply the
@@ -545,17 +779,70 @@ static void apply_external_bridge_wall_overlap(Surfaces &bridges, const Polyline
     const double overlap_base = wall_flow.spacing() + 0.5 * bridge_flow.spacing();
     const double external_overlap = region_config.external_bridge_infill_wall_overlap.get_abs_value(overlap_base);
     const double grid_overlap = region_config.external_bridge_grid_infill_wall_overlap.get_abs_value(overlap_base);
-    if (external_overlap <= 0. && grid_overlap <= 0.)
-        return;
+    // ORCA: the early return of the overlap stage stays an early *decision* -- but per bridge instead
+    // of for the whole function, so that the native record of every bridge exists even with 0%
+    // overlap. Nothing geometric happens in either form.
+    const bool overlap_disabled = external_overlap <= 0. && grid_overlap <= 0.;
 
     const float external_overlap_scaled = float(scale_(external_overlap));
     const float grid_overlap_scaled = float(scale_(grid_overlap));
     const float wall_radius = float(scale_(0.5 * wall_flow.width())) + external_overlap_scaled;
     const float grid_wall_radius = float(scale_(0.5 * wall_flow.width()));
     for (Surface &bridge : bridges) {
-        const bool is_grid_bridge = bool(bridge.external_bridge_grid_walls);
-        if (is_grid_bridge && !bridge.external_bridge_grid_area)
+        // ORCA: the native stage publishes a record of its own instead of overwriting the stage of
+        // the seed / expanded / grid cell record. The lineage therefore stays observable (Seed ->
+        // Expanded / GridCell -> Native) and `stats.natives` is a real count. The verdict is inherited
+        // from the parent and is never upgraded here: a surface that entered the stage without a
+        // parent (an unlabelled input) is published as Unknown, which is exactly the "an unlabelled
+        // input contributed" refusal. No wall is claimed -- `wall_span_key` stays 0 on purpose.
+        ExternalBridgeSourceRecord *record = nullptr;
+        if (provenance_owner != nullptr) {
+            const ExternalBridgeSourceRef parent = bridge.external_bridge_source_ref();
+            const ExternalBridgeSourceRef native_ref = publish_bridge_record(
+                *provenance_owner, ExternalBridgeSourceStage::Native, bridge.expolygon,
+                std::vector<external_bridge_provenance::LabelledReach>{}, parent,
+                bridge.external_bridge_grid_cell_x != 0xffffu,
+                bridge.external_bridge_grid_cell_x, bridge.external_bridge_grid_cell_y);
+            // The surface now points at its native record: that is the record that carries the
+            // footprint the fill generator receives and the overlap outcome.
+            bridge.set_external_bridge_source(native_ref);
+            if (native_ref.key != 0)
+                record = provenance_owner->layer()->mutable_external_bridge_source(
+                    provenance_owner->layer()->id(), native_ref.key);
+            if (record != nullptr) {
+                record->overlap_stage_entered = true;
+                record->native_area           = bridge.expolygon.area();
+                record->footprint_is_grown    = false;
+            }
+        }
+        // Every outcome below is recorded as data. None of them changes geometry, role, flow or order.
+        const auto stamp_outcome = [&](const ExternalBridgeOverlapOutcome outcome) {
+            if (record != nullptr)
+                record->overlap = outcome;
+            if (provenance_owner == nullptr)
+                return;
+            ExternalBridgeSourceStats &stats = provenance_owner->external_bridge_source_stats();
+            switch (outcome) {
+            case ExternalBridgeOverlapOutcome::NativeOnly:              ++stats.overlap_native_only; break;
+            case ExternalBridgeOverlapOutcome::GrowthAccepted:           ++stats.growth_accepted; break;
+            case ExternalBridgeOverlapOutcome::GrowthAbsent:             ++stats.growth_absent; break;
+            case ExternalBridgeOverlapOutcome::GrowthRejectedAmbiguous:  ++stats.growth_rejected_ambiguous; break;
+            case ExternalBridgeOverlapOutcome::WallBandMissing:          ++stats.wall_band_missing; break;
+            case ExternalBridgeOverlapOutcome::GridAreaMissing:          ++stats.grid_area_missing; break;
+            default: break;
+            }
+        };
+
+        if (overlap_disabled) {
+            stamp_outcome(ExternalBridgeOverlapOutcome::NativeOnly);
             continue;
+        }
+
+        const bool is_grid_bridge = bool(bridge.external_bridge_grid_walls);
+        if (is_grid_bridge && !bridge.external_bridge_grid_area) {
+            stamp_outcome(ExternalBridgeOverlapOutcome::GridAreaMissing);
+            continue;
+        }
 
         // Keep the ordinary overhang-wall seam for grid cells too, but limit it
         // to this cell. Grid walls are an additional, separate seam target.
@@ -568,8 +855,10 @@ static void apply_external_bridge_wall_overlap(Surfaces &bridges, const Polyline
                 grid_wall_radius)));
             wall_band = union_ex(wall_band);
         }
-        if (wall_band.empty())
+        if (wall_band.empty()) {
+            stamp_outcome(ExternalBridgeOverlapOutcome::WallBandMissing);
             continue;
+        }
 
         // Expand only the part of the bridge surface that is adjacent to an
         // overhang-wall center line. The fill generator therefore receives the
@@ -581,13 +870,43 @@ static void apply_external_bridge_wall_overlap(Surfaces &bridges, const Polyline
         // not add the requested overlap to their wall band a second time: the
         // bridge-side growth above is the complete seam overlap.
         const ExPolygons seam = intersection_ex(grown, wall_band);
-        if (seam.empty())
+        if (seam.empty()) {
+            stamp_outcome(ExternalBridgeOverlapOutcome::GrowthAbsent);
             continue;
+        }
         ExPolygons merged = union_ex(ExPolygons{ bridge.expolygon });
         append(merged, seam);
         merged = union_ex(merged);
-        if (merged.size() == 1)
+        if (record != nullptr) {
+            record->seam_area   = external_bridge_provenance::expolygons_area(seam);
+            record->merged_count = uint32_t(merged.size());
+            record->merged_area  = external_bridge_provenance::expolygons_area(merged);
+        }
+        if (merged.size() == 1) {
             bridge.expolygon = std::move(merged.front());
+            // Ordinary growth inherits the bridge's existing source only where the producer's
+            // seam accounts for the added material. Grid growth needs its own source proof.
+            if (record != nullptr) {
+                const ExPolygons growth = diff_ex(ExPolygons{ bridge.expolygon },
+                                                   ExPolygons{ record->footprint }, ApplySafetyOffset::No);
+                const double unproven_growth = external_bridge_provenance::expolygons_area(
+                    is_grid_bridge ? growth : diff_ex(growth, seam, ApplySafetyOffset::No));
+                record->footprint          = bridge.expolygon;
+                record->footprint_is_grown = true;
+                if (record->state == ExternalBridgeSourceState::Single &&
+                    (!std::isfinite(unproven_growth) || unproven_growth < 0.0 || unproven_growth > 0.0)) {
+                    record->state = ExternalBridgeSourceState::Unknown;
+                    bridge.set_external_bridge_source(
+                        ExternalBridgeSourceRef{ bridge.external_bridge_source_key,
+                                                 ExternalBridgeSourceState::Unknown });
+                    ++ provenance_owner->external_bridge_source_stats().unknown;
+                }
+            }
+            stamp_outcome(ExternalBridgeOverlapOutcome::GrowthAccepted);
+        } else {
+            // Geometry is left exactly as it was; no growth is certified and no wall key is granted.
+            stamp_outcome(ExternalBridgeOverlapOutcome::GrowthRejectedAmbiguous);
+        }
     }
 }
 
@@ -659,8 +978,35 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
         SurfaceCollection bridge_input;
         if (region_config.bottom_shell_layers.value > 0)
             for (const Surface &surface : this->slices.surfaces)
-                if (surface.surface_type == stBottomBridge)
-                    bridge_input.append(intersection_ex(ExPolygons{surface.expolygon}, this->external_bridge_fill_expolygons), surface);
+                if (surface.surface_type == stBottomBridge) {
+                    // ORCA: the clip is evaluated first, so a seed that the external bridge boundary
+                    // removes entirely publishes no record at all (no orphan seed, no inflated
+                    // `seeds` count). Same call, same order, same geometry as before.
+                    ExPolygons clipped = intersection_ex(ExPolygons{ surface.expolygon },
+                                                          this->external_bridge_fill_expolygons);
+                    if (clipped.empty())
+                        continue;
+                    // The seed record describes the original stBottomBridge slice, before the clip.
+                    // Every piece the clip produces inherits the key through Surface's own copy
+                    // constructor (Surface(other, expolygon)); no piece is ever matched back to its
+                    // parent by position in the output vector.
+                    ExternalBridgeSourceRecord seed;
+                    seed.stage     = ExternalBridgeSourceStage::Seed;
+                    seed.state     = ExternalBridgeSourceState::Single;
+                    seed.footprint = surface.expolygon;
+                    const uint64_t seed_key = this->add_external_bridge_source(std::move(seed));
+                    Surface templ = surface;
+                    if (seed_key != 0) {
+                        ++ this->external_bridge_source_stats().seeds;
+                        templ.set_external_bridge_source(
+                            ExternalBridgeSourceRef{ seed_key, ExternalBridgeSourceState::Single });
+                    } else {
+                        // Publication refused (exhausted id space): geometry is unchanged and no
+                        // provenance is claimed.
+                        templ.clear_external_bridge_source();
+                    }
+                    bridge_input.append(std::move(clipped), templ);
+                }
         std::vector<ExpansionZone> bridge_expansion_zones = expansion_zones;
         const ExPolygons bridge_seeds = to_expolygons(bridge_input.surfaces);
         for (ExpansionZone &zone : bridge_expansion_zones)
@@ -673,9 +1019,9 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
                 if (other != this)
                     polygons_append(other_regions_anchors, intersection(other->slices.surfaces, lower_layer->lslices));
 
-        bridges.surfaces = (custom_angle_deg > 0.0 && !relative_angle) ?
-            expand_merge_surfaces(bridge_input.surfaces, stBottomBridge, bridge_expansion_zones, closing_radius, custom_angle_rad + align_offset_rad) :
-            expand_bridges_detect_orientations(bridge_input.surfaces, bridge_expansion_zones, closing_radius, other_regions_anchors);
+        bridges.surfaces = ((custom_angle_deg > 0.0 && !relative_angle) ?
+            expand_merge_surfaces(bridge_input.surfaces, stBottomBridge, bridge_expansion_zones, closing_radius, custom_angle_rad + align_offset_rad, this) :
+            expand_bridges_detect_orientations(bridge_input.surfaces, bridge_expansion_zones, closing_radius, other_regions_anchors, this)).surfaces;
         if (custom_angle_deg > 0.0 && relative_angle) {
             for (Surface &bridge_surface : bridges.surfaces) {
                 if (bridge_surface.bridge_angle >= 0)
@@ -691,8 +1037,57 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
             grid_settings.cells_x = region_config.external_bridge_grid_cells_x;
             grid_settings.cells_y = region_config.external_bridge_grid_cells_y;
             grid_settings.angle_step_deg = region_config.external_bridge_grid_angle_step;
-            for (const Surface &bridge_surface : bridges.surfaces)
-                surfaces_append(split_bridges, split_external_bridge_surface(bridge_surface, grid_settings));
+            for (const Surface &bridge_surface : bridges.surfaces) {
+                Surfaces cells = split_external_bridge_surface(bridge_surface, grid_settings);
+                for (Surface &cell : cells) {
+                    // ORCA: the cell identity is the explicit (x, y) the grid generator used for this
+                    // cell, never the position of the cell in the split output. The parent key is
+                    // carried as lineage only: it is the surface this cell was cut from.
+                    if (cell.external_bridge_grid_cell_x == 0xffff ||
+                        cell.external_bridge_grid_cell_y == 0xffff) {
+                        // A split result without the generator's real cell identity cannot carry
+                        // the parent's certification. Keep the cell geometry, but refuse metadata.
+                        cell.set_external_bridge_source(
+                            ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown });
+                        continue;
+                    }
+                    const double child_outside_parent = external_bridge_provenance::expolygons_area(
+                        diff_ex(ExPolygons{ cell.expolygon }, ExPolygons{ bridge_surface.expolygon },
+                                ApplySafetyOffset::No));
+                    ExternalBridgeSourceRecord record;
+                    record.stage        = ExternalBridgeSourceStage::GridCell;
+                    record.grid_member  = true;
+                    record.grid_cell_x  = cell.external_bridge_grid_cell_x;
+                    record.grid_cell_y  = cell.external_bridge_grid_cell_y;
+                    record.parent_key   = cell.external_bridge_source_key;
+                    // The cell can only inherit the parent's verdict, and only a parent that exists:
+                    // an unlabelled parent makes the cell Unknown, never certifiable.
+                    record.state        = record.parent_key == 0 || !std::isfinite(child_outside_parent) ||
+                                           child_outside_parent > 0.0
+                        ? ExternalBridgeSourceState::Unknown
+                        : (cell.external_bridge_source_state == ExternalBridgeSourceState::None
+                               ? ExternalBridgeSourceState::Unknown
+                               : cell.external_bridge_source_state);
+                    record.contributing_sources = record.parent_key != 0 ? 1u : 0u;
+                    const ExternalBridgeSourceState state = record.state;
+                    const uint64_t key = this->add_external_bridge_source(std::move(record));
+                    if (key == 0) {
+                        // Refused: the cell keeps its real geometry and identity, but it cannot carry
+                        // the parent certification or fall back to a certifiable Single.
+                        cell.set_external_bridge_source(
+                            ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown });
+                        continue;
+                    }
+                    ExternalBridgeSourceStats &stats = this->external_bridge_source_stats();
+                    ++ stats.grid_cells;
+                    if (state == ExternalBridgeSourceState::Ambiguous)
+                        ++ stats.ambiguous;
+                    else if (state == ExternalBridgeSourceState::Unknown)
+                        ++ stats.unknown;
+                    cell.set_external_bridge_source(ExternalBridgeSourceRef{ key, state });
+                }
+                surfaces_append(split_bridges, std::move(cells));
+            }
             bridges.surfaces = std::move(split_bridges);
         }
         apply_external_bridge_wall_overlap(
@@ -700,7 +1095,8 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
             this->external_bridge_wall_boundary,
             region_config,
             this->bridging_flow(frInfill, this->layer()->object()->config().thick_bridges),
-            this->bridging_flow(frPerimeter, this->layer()->object()->config().thick_bridges));
+            this->bridging_flow(frPerimeter, this->layer()->object()->config().thick_bridges),
+            this);
         // Preserve the expansion algorithm's ownership transfer: areas assigned
         // to bridges must not remain in the ordinary top/solid/sparse zones.
         for (ExpansionZone &zone : expansion_zones)
@@ -724,10 +1120,10 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
     expansion_zones.pop_back();
 
     expansion_zones.at(0).parameters = RegionExpansionParameters::build(expansion_bottom, expansion_step, max_nr_expansion_steps);
-    Surfaces bottoms = expand_merge_surfaces(this->fill_surfaces.surfaces, stBottom, expansion_zones, closing_radius);
+    Surfaces bottoms = expand_merge_surfaces(this->fill_surfaces.surfaces, stBottom, expansion_zones, closing_radius).surfaces;
 
     expansion_zones.at(0).parameters = RegionExpansionParameters::build(expansion_top, expansion_step, max_nr_expansion_steps);
-    Surfaces tops = expand_merge_surfaces(this->fill_surfaces.surfaces, stTop, expansion_zones, closing_radius);
+    Surfaces tops = expand_merge_surfaces(this->fill_surfaces.surfaces, stTop, expansion_zones, closing_radius).surfaces;
 
     // turn too small internal regions into solid regions according to the user setting
     if (!this->layer()->object()->print()->config().spiral_mode && this->region().config().sparse_infill_density.value > 0) {

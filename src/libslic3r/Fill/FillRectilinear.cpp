@@ -23,6 +23,7 @@
 #include "../ExPolygon.hpp"
 #include "../Geometry.hpp"
 #include "../Surface.hpp"
+#include "../ExternalBridgeProvenance.hpp"
 #include "../ShortestPath.hpp"
 
 #include "libslic3r/BoundingBox.hpp"
@@ -4151,6 +4152,10 @@ void FillLockedZag::fill_surface_extrusion(const Surface *surface, const FillPar
             for (size_t i = idx; i < eec->entities.size(); i++)
                 eec->entities[i]->set_reverse();
         }
+        // ORCA: the LockedZag override builds its own entities, so it has to run the same tag helper
+        // as the base implementation. Only metadata of the entities created above is written.
+        external_bridge_provenance::tag_generated_paths(
+            eec->entities, idx, params.extrusion_role, surface->external_bridge_source_ref());
     }
 }
 
