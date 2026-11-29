@@ -1,9 +1,12 @@
 #include "ExternalBridgeSeams.hpp"
+#include "ExternalBridgeSeamCoverage.hpp"
 
+#include "libslic3r/ArcFitter.hpp"
 #include "libslic3r/Circle.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/ExternalBridgeSourceKey.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -20,6 +23,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -416,11 +420,6 @@ struct ExternalBridgeSeams::Impl
             // Unknown or ambiguous region ownership: never borrow another region.
             return false;
         Region &region = m_regions[map_it->second.front()];
-        if (! region.built)
-            this->build_region(region, *m_layer.regions()[region.layer_region_index]);
-        if (! region.active)
-            return false;
-
         const double wall_half = 0.5 * mm2scaled(double(wall.width));
         // A key that ended up on a path whose width the generator never recorded for this span is
         // not this span (e.g. a later rewrite that changed the flow).
@@ -473,6 +472,14 @@ struct ExternalBridgeSeams::Impl
             return false;
         const int side_sign = (record->side == SeamWallSide::Left ? 1 : -1) * travel_sign;
 
+        if (!is_arc)
+            return this->linear_contact(print_region_id, wall.wall_span_key, pa, pb, wall_half, side_sign);
+
+        if (!region.built)
+            this->build_region(region, *m_layer.regions()[region.layer_region_index]);
+        if (!region.active)
+            return false;
+
         const size_t none = std::numeric_limits<size_t>::max();
         bool   any_wall          = false;
         bool   all_walls_covered = true;
@@ -495,13 +502,9 @@ struct ExternalBridgeSeams::Impl
             const double lo   = std::min(sa, sb);
             const double hi   = std::max(sa, sb);
             const double span = hi - lo;
-            if (is_arc) {
-                const double tol = std::max(mm2scaled(0.05), 0.05 * move_length);
-                if (std::abs(span - move_length) > tol)
-                    continue;
-            } else if (std::abs(span - chord) > mm2scaled(0.01)) {
+            const double tol = std::max(mm2scaled(0.05), 0.05 * move_length);
+            if (std::abs(span - move_length) > tol)
                 continue;
-            }
 
             // The move lies on this wall. It is certified only if the whole of it is covered by the
             // certificate of exactly one local bridge face.
@@ -542,6 +545,351 @@ struct ExternalBridgeSeams::Impl
     }
 
 private:
+    struct LinearBead {
+        seam_coverage::Line line;
+        Box bounds;
+        ExternalBridgeSourceKey source_key;
+        int source_region;
+    };
+
+    struct LinearWall {
+        static constexpr double edge_rounding = 2.;
+        seam_coverage::Line line;
+        Box bounds;
+        uint64_t span_key;
+        int print_region_id;
+        bool overhang;
+        bool linear;
+        const ExtrusionPath *original;
+        size_t edge_end;
+
+        P2 start() const { return {line.start.x, line.start.y}; }
+        P2 end() const { return {line.end.x, line.end.y}; }
+
+        bool contains_edge(const P2 &a, const P2 &b) const
+        {
+            // Splitting and clipping can truncate both coordinates by one scaled unit.
+            P2 closest;
+            return point_seg_distance(a, start(), end(), closest) <= edge_rounding &&
+                   point_seg_distance(b, start(), end(), closest) <= edge_rounding;
+        }
+
+        bool forms_end_joint_with(const LinearWall &other) const
+        {
+            if (original != other.original)
+                return false;
+            const LinearWall &first  = edge_end < other.edge_end ? *this : other;
+            const LinearWall &second = edge_end < other.edge_end ? other : *this;
+            if (first.edge_end + 1 != second.edge_end)
+                return false;
+            const P2 joint = first.end();
+            // The outgoing centreline stays behind the end plane of the other edge. Its bead
+            // can intersect that edge's strip only within one half-width of the shared end.
+            // This is the joint of one continuous wall. A foldback or another path is a blocker.
+            return (first.start() - joint).dot(second.end() - joint) <= 0.;
+        }
+    };
+
+    struct ArcBlocker {
+        Box bounds;
+        P2 center, start, end; // start and end radial vectors on the commanded circle
+        double radius;
+        double reach;
+        double sign;
+        double sweep;
+        const ExtrusionPath *original; // wall paths only; bridge arcs cannot own a wall joint
+        size_t first, last;
+
+        double offset(const P2 &radial) const
+        {
+            const double cross = start.x() * radial.y() - start.y() * radial.x();
+            const double delta = std::atan2(sign * cross, start.dot(radial));
+            return delta < 0. ? delta + 2. * PI : delta;
+        }
+
+        bool sweeps(const P2 &radial) const
+        {
+            constexpr double slack = 16. * std::numeric_limits<double>::epsilon();
+            const double angle = offset(radial);
+            return angle <= sweep + slack || angle >= 2. * PI - slack;
+        }
+
+        bool may_touch(const Box &wall_bounds, const P2 &a, const P2 &b, const P2 &axis,
+                       const P2 &normal, double wall_half) const
+        {
+            const double padding = reach + numerical_slack();
+            const double margin = wall_half + padding;
+            if (!box_near(wall_bounds, bounds, margin))
+                return false;
+            // The farthest point of a segment from the centre is an endpoint. A wall deep inside
+            // the arc's box can still be safely inside the empty inner disk.
+            if (std::max((a - center).norm(), (b - center).norm()) < radius - margin)
+                return false;
+            P2 closest;
+            if (point_seg_distance(center, a, b, closest) > radius + margin)
+                return false;
+
+            // In the wall's frame, expand its material half-strip by the full error/width bound.
+            // This rectangle contains the round dilation. The arc hits it if an endpoint is in it
+            // or one of the circle's intersections with its four sides lies on the commanded sweep.
+            const P2 relative = center - a;
+            const P2 center_local(relative.dot(axis), relative.dot(normal));
+            const P2 low = P2(-padding, -padding) - center_local;
+            const P2 high = P2((b - a).norm() + padding, wall_half + padding) - center_local;
+            const auto inside = [&](const P2 &radial) {
+                const double x = radial.dot(axis), y = radial.dot(normal);
+                return low.x() <= x && x <= high.x() && low.y() <= y && y <= high.y();
+            };
+            if (inside(start) || inside(end))
+                return true;
+            for (int dim = 0; dim < 2; ++dim) {
+                const int other = 1 - dim;
+                for (int side = 0; side < 2; ++side) {
+                    const double fixed = side == 0 ? low[dim] : high[dim];
+                    if (std::abs(fixed) > radius)
+                        continue;
+                    const double root = std::sqrt((radius - std::abs(fixed)) * (radius + std::abs(fixed)));
+                    for (int branch = -1; branch <= 1; branch += 2) {
+                        P2 radial;
+                        radial[dim] = fixed;
+                        radial[other] = branch * root;
+                        if (low[other] <= radial[other] && radial[other] <= high[other] &&
+                            sweeps(axis * radial.x() + normal * radial.y()))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Prove that just this original span can join the unique original G1 edge. Return the
+        // immediately incident fallback chord, which still has to pass the straight-joint check.
+        size_t end_joint_chord(const LinearWall &self, const P2 &a, const P2 &b) const
+        {
+            if (original == nullptr || original != self.original || !self.linear || sweep == 2. * PI)
+                return 0;
+            const bool follows = first == self.edge_end;
+            if (!follows && last != self.edge_end - 1)
+                return 0;
+            const P2 joint = follows ? self.end() : self.start();
+            P2 closest;
+            if (point_seg_distance(joint, a, b, closest) > reach + LinearWall::edge_rounding)
+                return 0;
+            const P2 away = (joint - (follows ? self.start() : self.end())).normalized();
+            const double origin = (center - joint).dot(away);
+            double low = origin + std::min(start.dot(away), end.dot(away));
+            if (sweeps(-away))
+                low = std::min(low, origin - radius);
+            // All nominal centres lie on the exterior side of the original end plane.
+            // Dilation by reach can therefore touch only the slab within reach of that plane.
+            // This proof uses the original edge, independent of the query's clipping or direction.
+            return low >= -numerical_slack() ? (follows ? first + 1 : last) : 0;
+        }
+
+        double numerical_slack() const
+        {
+            return 32. * std::numeric_limits<double>::epsilon() * radius;
+        }
+    };
+
+    static std::optional<ArcBlocker> arc_blocker(const ArcSegment &arc, double half_width,
+                                                const ExtrusionPath *original, size_t first, size_t last)
+    {
+        if (!arc.is_valid() || (arc.direction != ArcDirection::Arc_Dir_CCW &&
+                                arc.direction != ArcDirection::Arc_Dir_CW))
+            return std::nullopt;
+        const P2 center = to_p2(arc.center);
+        const P2 start = to_p2(arc.start_point) - center;
+        const P2 end = to_p2(arc.end_point) - center;
+        const double radius = start.norm(), end_radius = end.norm();
+        if (!(radius > 0.) || !(end_radius > 0.))
+            return std::nullopt;
+
+        // The writer uses endpoints, I/J and direction. Circle's recovery can flip direction
+        // without recomputing angle_radians. Work in the commanded direction across angle zero.
+        const double sign = arc.direction == ArcDirection::Arc_Dir_CCW ? 1. : -1.;
+        // XYZ and I/J round to at least three decimals. 0.003 mm bounds the vector error
+        // even for end - (start + I/J). If rounding can change the wrap, allow a full turn.
+        const double rounding = mm2scaled(0.003);
+        const double angle_error = 2. * std::asin(std::min(1., rounding / std::min(radius, end_radius)));
+
+        // Endpoint radius mismatch, command rounding, and the writer's 0.005 mm chord
+        // deviation for machine mappings that approximate arcs with G1.
+        const double reach = half_width + std::abs(radius - end_radius) + rounding +
+                             radius * angle_error + mm2scaled(0.005);
+        ArcBlocker blocker{{}, center, start, end * (radius / end_radius), radius, reach, sign, 0., original, first, last};
+        const double sweep = blocker.offset(end);
+        blocker.sweep = std::min(sweep, 2. * PI - sweep) <= angle_error ? 2. * PI : sweep;
+        blocker.bounds.add(center + blocker.start);
+        blocker.bounds.add(center + blocker.end);
+        if (blocker.sweeps(P2(1., 0.)))  blocker.bounds.add(center + P2(radius, 0.));
+        if (blocker.sweeps(P2(0., 1.)))  blocker.bounds.add(center + P2(0., radius));
+        if (blocker.sweeps(P2(-1., 0.))) blocker.bounds.add(center + P2(-radius, 0.));
+        if (blocker.sweeps(P2(0., -1.))) blocker.bounds.add(center + P2(0., -radius));
+        return blocker;
+    }
+
+    template<class Edge>
+    void index_motion_spans(const ExtrusionPath &path, double half_width, bool wall_path, Edge add_edge) const
+    {
+        const Polyline3 &polyline = path.polyline;
+        if (polyline.points.size() < 2 && polyline.fitting_result.empty())
+            return;
+        const auto edges = [&](size_t first, size_t last, bool linear) {
+            for (size_t i = first + 1; i <= last; ++i) {
+                const P2 a = to_p2(polyline.points[i - 1].to_point());
+                const P2 b = to_p2(polyline.points[i].to_point());
+                if (a == b)
+                    continue;
+                Box bounds;
+                bounds.add(a);
+                bounds.add(b);
+                add_edge(seam_coverage::Line{{a.x(), a.y()}, {b.x(), b.y()}, half_width}, bounds, linear, i);
+            }
+        };
+        if (polyline.fitting_result.empty()) {
+            edges(0, polyline.points.size() - 1, true);
+            return;
+        }
+        size_t previous_end = 0;
+        for (const PathFittingData &span : polyline.fitting_result) {
+            const size_t first = span.start_point_index, last = span.end_point_index;
+            if (first != previous_end || last <= first || last >= polyline.points.size()) {
+                m_linear_indeterminate = true;
+                return;
+            }
+            const bool linear = span.path_type == EMovePathType::Linear_move;
+            if (!linear) {
+                const auto blocker = arc_blocker(span.arc_data, half_width, wall_path ? &path : nullptr, first, last);
+                if ((span.path_type != EMovePathType::Arc_move_cw && span.path_type != EMovePathType::Arc_move_ccw) ||
+                    span.arc_data.start_point != polyline.points[first].to_point() ||
+                    span.arc_data.end_point != polyline.points[last].to_point() || !blocker) {
+                    m_linear_indeterminate = true;
+                    return;
+                }
+                m_arc_blockers.push_back(*blocker);
+            }
+            // Disabled fitting or segmented extrusion can use the original chords. Keep them
+            // as local blockers, but only a Linear_move span can support bridge coverage.
+            edges(first, last, linear);
+            previous_end = last;
+        }
+        if (previous_end != polyline.points.size() - 1)
+            m_linear_indeterminate = true;
+    }
+
+    void build_linear_index() const
+    {
+        m_linear_built = true;
+        for (const LayerRegion *region : m_layer.regions()) {
+            if (region == nullptr)
+                continue;
+            for_each_path(region->perimeters, [&](const ExtrusionPath &path, int) {
+                if (!is_perimeter(path.role()) || path.is_force_no_extrusion() ||
+                    !(path.mm3_per_mm > 0.) || !std::isfinite(path.mm3_per_mm) ||
+                    !(path.width > 0.f) || !std::isfinite(path.width))
+                    return;
+                const double half_width = 0.5 * mm2scaled(path.width);
+                index_motion_spans(path, half_width, true, [&](const seam_coverage::Line &line, const Box &bounds, bool linear, size_t i) {
+                    m_linear_walls.push_back({line, bounds, path.wall_span_key, region->region().print_region_id(),
+                                              path.role() == erOverhangPerimeter, linear, &path, i});
+                });
+            });
+            for_each_path(region->fills, [&](const ExtrusionPath &path, int) {
+                if (path.role() != erBridgeInfill || path.is_force_no_extrusion() ||
+                    !(path.mm3_per_mm > 0.) || !std::isfinite(path.mm3_per_mm) ||
+                    !(path.width > 0.f) || !std::isfinite(path.width))
+                    return;
+                const ExternalBridgeSourceRecord *source =
+                    m_layer.external_bridge_source(int(m_layer.id()), path.bridge_source_key);
+                const bool known_source = source != nullptr && source->state == ExternalBridgeSourceState::Single &&
+                                          source->stage == ExternalBridgeSourceStage::Native;
+                const double half_width = 0.5 * mm2scaled(path.width);
+                m_linear_max_half = std::max(m_linear_max_half, half_width);
+                index_motion_spans(path, half_width, false, [&](const seam_coverage::Line &line, const Box &bounds, bool linear, size_t) {
+                    const bool provides_coverage = known_source && linear && !path.z_contoured;
+                    m_linear_beads.push_back({line, bounds, provides_coverage ? path.bridge_source_key : 0,
+                                              provides_coverage ? source->print_region_id : -1});
+                });
+            });
+        }
+        std::sort(m_linear_beads.begin(), m_linear_beads.end(), [](const LinearBead &a, const LinearBead &b) {
+            return a.bounds.x0 < b.bounds.x0;
+        });
+    }
+
+    bool linear_contact(size_t print_region_id, uint64_t span_key, const P2 &a, const P2 &b,
+                        double wall_half, int side_sign) const
+    {
+        if (!m_linear_built)
+            this->build_linear_index();
+        if (m_linear_indeterminate)
+            return false;
+        const P2 direction = (b - a).normalized();
+        const seam_coverage::Point normal{-direction.y() * side_sign, direction.x() * side_sign};
+        const seam_coverage::Line wall{{a.x(), a.y()}, {b.x(), b.y()}, wall_half};
+        Box bounds;
+        bounds.add(a);
+        bounds.add(b);
+        const double right = bounds.x1 + wall_half + m_linear_max_half;
+        ExternalBridgeSourceKey key = 0;
+        std::vector<seam_coverage::Interval> intervals;
+        for (const LinearBead &bead : m_linear_beads) {
+            if (bead.bounds.x0 > right)
+                break;
+            if (!box_near(bounds, bead.bounds, wall_half + bead.line.half_width))
+                continue;
+            const std::optional<seam_coverage::Interval> covered = seam_coverage::project_contact(wall, normal, bead.line);
+            if (!covered)
+                continue;
+            // Ownership cannot be inferred from the bead that covers the most wall. A different
+            // region or a bead without a unique generation record can be a competing source.
+            if (bead.source_key == 0 || bead.source_region != int(print_region_id) ||
+                (key != 0 && key != bead.source_key))
+                return false;
+            key = bead.source_key;
+            intervals.push_back(*covered);
+        }
+        if (!seam_coverage::fully_covered(std::move(intervals)))
+            return false;
+        // The emitted path may be a reversed or clipped copy. Find one original edge by key
+        // and geometry. Even coincident edges from different paths or regions count separately.
+        const LinearWall *self = nullptr;
+        for (const LinearWall &edge : m_linear_walls) {
+            if (edge.span_key != span_key || !box_near(bounds, edge.bounds, LinearWall::edge_rounding) ||
+                !edge.contains_edge(a, b))
+                continue;
+            if (self != nullptr || edge.print_region_id != int(print_region_id) || !edge.overhang ||
+                edge.line.half_width != wall_half)
+                return false;
+            self = &edge;
+        }
+        if (self == nullptr)
+            return false;
+
+        size_t previous_joint_chord = 0, next_joint_chord = 0;
+        const P2 material_normal(normal.x, normal.y);
+        for (const ArcBlocker &arc : m_arc_blockers) {
+            if (!arc.may_touch(bounds, a, b, direction, material_normal, wall_half))
+                continue;
+            const size_t joint_chord = arc.end_joint_chord(*self, a, b);
+            if (joint_chord == 0)
+                return false;
+            (joint_chord < self->edge_end ? previous_joint_chord : next_joint_chord) = joint_chord;
+        }
+
+        for (const LinearWall &blocker : m_linear_walls) {
+            if (&blocker == self || !box_near(bounds, blocker.bounds, wall_half + blocker.line.half_width))
+                continue;
+            const bool arc_joint_chord = blocker.edge_end == previous_joint_chord || blocker.edge_end == next_joint_chord;
+            const bool end_joint = self->linear && (blocker.linear || arc_joint_chord) && self->forms_end_joint_with(blocker);
+            if (const auto overlap = seam_coverage::project_contact(wall, normal, blocker.line);
+                overlap && overlap->start < overlap->end && !end_joint)
+                return false;
+        }
+        return true;
+    }
+
     void build_region(Region &region, const LayerRegion &lr) const
     {
         region.built = true;
@@ -1026,6 +1374,12 @@ private:
     }
 
     const Layer &m_layer;
+    mutable std::vector<LinearBead> m_linear_beads;
+    mutable std::vector<LinearWall> m_linear_walls;
+    mutable std::vector<ArcBlocker> m_arc_blockers;
+    mutable bool m_linear_built = false;
+    mutable bool m_linear_indeterminate = false;
+    mutable double m_linear_max_half = 0.;
     bool         m_active = false;
     mutable std::vector<Region> m_regions;
     std::map<int, std::vector<size_t>> m_region_by_print_id;
