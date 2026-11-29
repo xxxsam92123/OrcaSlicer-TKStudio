@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <fstream>
+#include <iomanip>
 #include "libslic3r/ArcFitter.hpp"
 #include "libslic3r/Circle.hpp"
 #include "libslic3r/Point.hpp"
@@ -1792,7 +1794,7 @@ struct NativeSeamLayer
 // Slice `step` and read the bridged layer's whole native commands out of the G-code. The bridged
 // layer is the one that both bridges and writes overhang walls; a second one would make the
 // readings ambiguous.
-static NativeSeamLayer step_seam_fans(const TriangleMesh &step, const DynamicPrintConfig &config)
+static NativeSeamLayer step_seam_fans(const TriangleMesh &step, const DynamicPrintConfig &config, int explicit_value)
 {
     Print print;
     Model model;
@@ -1802,6 +1804,13 @@ static NativeSeamLayer step_seam_fans(const TriangleMesh &step, const DynamicPri
     const std::string sliced = gcode(print, nullptr);
     REQUIRE(! sliced.empty());
 
+    if (const char *dir = std::getenv("ORCA_DIAG_BRIDGE_DIR")) {
+        const std::string path = std::string(dir) + "/stair-" + std::to_string(explicit_value) + ".gcode";
+        std::ofstream file(path, std::ios::binary);
+        file << sliced;
+        file.close();
+        if (!file) WARN("could not write " << path);
+    }
     const NativeGCode native = read_native_gcode(sliced);
     // Whole motions only: an arc would have to be compared along its sweep, and this fixture has
     // arc fitting off, so it must not emit one.
@@ -1880,7 +1889,7 @@ TEST_CASE("Ordinary overhang walls touching an external bridge use its fan speed
     set_external_bridge_fan_speed(config, explicit_value);
 
     const int                expected = explicit_value >= 0 ? explicit_value : overhang_fan_percent;
-    const NativeSeamLayer    seam     = step_seam_fans(step, config);
+    const NativeSeamLayer    seam     = step_seam_fans(step, config, explicit_value);
     const NativeLayerReading measured = judge_layer(seam.layer, seam.centre, expected);
     const SeamWindowFans    &windows  = measured.windows;
 
@@ -1894,14 +1903,34 @@ TEST_CASE("Ordinary overhang walls touching an external bridge use its fan speed
                    << (windows.seam_widths.empty() ? 0. : windows.seam_widths.front()) << " mm, bridge width "
                    << (windows.bridge_widths.empty() ? 0. : windows.bridge_widths.front()) << " mm");
     INFO("layer commands " << seam.layer.moves.size() << ", frozen " << array_count(layer5_commands));
-    for (const std::string &window : windows.unaddressed)
-        INFO("window not addressed by exactly one native command: " << window);
-    for (const SignatureMismatch &mismatch : measured.signature)
-        INFO(describe_command(seam.layer, mismatch.row) << ": " << signature_field_name(mismatch.field)
-                                                         << " differs");
-    for (const FanViolation &violation : measured.fan)
-        INFO(describe_command(seam.layer, violation.row) << ": expected " << violation.wanted << "%, emitted "
-                                                         << violation.emitted << "%");
+    std::ostringstream detail;
+    detail << std::setprecision(17) << "0-based native row; endpoints relative to centre "
+           << seam.centre.x() << ',' << seam.centre.y() << '\n';
+    for (const auto &name : windows.unaddressed) detail << "unaddressed: " << name << '\n';
+    for (const auto &window : seam_windows)
+        if (window.kind == SeamKind::Partial)
+            detail << window.name << " row=" << find_window_move(seam.layer, seam.centre, window) << '\n';
+    for (size_t row = 0; row < std::max(seam.layer.moves.size(), array_count(layer5_commands)); ++row) {
+        detail << "row=" << row;
+        for (const auto &m : measured.signature)
+            if (m.row == row) detail << " mismatch=" << signature_field_name(m.field);
+        const auto describe = [&](const char *label, NativeRole role, double width,
+                                  const Vec2d &from, const Vec2d &to, double e, int fan) {
+            detail << " | " << label << ' ' << native_role_name(role) << " w=" << width << " ("
+                   << from.x() << ',' << from.y() << " )->(" << to.x() << ',' << to.y()
+                   << ") dE=" << e << " fan=" << fan << '%';
+        };
+        if (row < seam.layer.moves.size()) {
+            const auto &m = seam.layer.moves[row];
+            describe("actual", m.role, m.width, m.from - seam.centre, m.to - seam.centre, m.e, m.fan);
+        }
+        if (row < array_count(layer5_commands)) {
+            const auto &k = layer5_commands[row];
+            describe("expected", k.role, k.width, k.from, k.to, k.e, expected_fan(k.fan, expected));
+        }
+        detail << '\n';
+    }
+    INFO(detail.str());
 
     // The whole layer, command by command, as frozen: role, 0.4/0.45 width, both endpoints, delta E
     // and order. A split, reordered, reshaped or re-extruded command fails here, so no fan reading

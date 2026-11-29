@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -828,6 +830,22 @@ private:
         const P2 direction = (b - a).normalized();
         const seam_coverage::Point normal{-direction.y() * side_sign, direction.x() * side_sign};
         const seam_coverage::Line wall{{a.x(), a.y()}, {b.x(), b.y()}, wall_half};
+        // Diagnostic-only: the synthetic fixture has two horizontal short walls moving away from centre.
+        const double dx = (b.x() - a.x()) * SCALING_FACTOR;
+        bool trace = false;
+        if (std::getenv("ORCA_DIAG_BRIDGE_TRACE") && m_layer.id() == 5 &&
+            std::abs((b.y() - a.y()) * SCALING_FACTOR) < 0.01 && std::abs(dx) > 3.70 && std::abs(dx) < 3.74) {
+            double lo = a.x(), hi = a.x();
+            for (const LinearWall &edge : m_linear_walls) {
+                lo = std::min(lo, edge.bounds.x0);
+                hi = std::max(hi, edge.bounds.x1);
+            }
+            trace = (a.x() + b.x() - lo - hi) * dx > 0.;
+        }
+        if (trace)
+            std::fprintf(stderr, "[bridge-diag] partial span=%llu region=%zu from=(%.17g,%.17g) to=(%.17g,%.17g) half=%.17g normal=(%.17g,%.17g) scaled-xy\n",
+                         static_cast<unsigned long long>(span_key), print_region_id, a.x(), a.y(), b.x(), b.y(), wall_half, normal.x, normal.y);
+        const auto note = [trace](const char *result) { if (trace) std::fprintf(stderr, "[bridge-diag] result=%s\n", result); };
         Box bounds;
         bounds.add(a);
         bounds.add(b);
@@ -840,18 +858,28 @@ private:
             if (!box_near(bounds, bead.bounds, wall_half + bead.line.half_width))
                 continue;
             const std::optional<seam_coverage::Interval> covered = seam_coverage::project_contact(wall, normal, bead.line);
+            if (trace)
+                std::fprintf(stderr, "[bridge-diag] bead key=%llu region=%d from=(%.17g,%.17g) to=(%.17g,%.17g) half=%.17g contact=%d t=%.17g,%.17g inclusive=%d,%d\n",
+                             static_cast<unsigned long long>(bead.source_key), bead.source_region,
+                             bead.line.start.x, bead.line.start.y, bead.line.end.x, bead.line.end.y, bead.line.half_width,
+                             int(bool(covered)), covered ? covered->start : 0., covered ? covered->end : 0.,
+                             int(covered && covered->includes_start), int(covered && covered->includes_end));
             if (!covered)
                 continue;
             // Ownership cannot be inferred from the bead that covers the most wall. A different
             // region or a bead without a unique generation record can be a competing source.
             if (bead.source_key == 0 || bead.source_region != int(print_region_id) ||
-                (key != 0 && key != bead.source_key))
-                return false;
+                (key != 0 && key != bead.source_key)) {
+note("source-mismatch");
+return false;
+}
             key = bead.source_key;
             intervals.push_back(*covered);
         }
-        if (!seam_coverage::fully_covered(std::move(intervals)))
-            return false;
+        if (!seam_coverage::fully_covered(std::move(intervals))) {
+note("material-gap");
+return false;
+}
         // The emitted path may be a reversed or clipped copy. Find one original edge by key
         // and geometry. Even coincident edges from different paths or regions count separately.
         const LinearWall *self = nullptr;
@@ -860,12 +888,16 @@ private:
                 !edge.contains_edge(a, b))
                 continue;
             if (self != nullptr || edge.print_region_id != int(print_region_id) || !edge.overhang ||
-                edge.line.half_width != wall_half)
-                return false;
+                edge.line.half_width != wall_half) {
+note("original-edge-ambiguous");
+return false;
+}
             self = &edge;
         }
-        if (self == nullptr)
-            return false;
+        if (self == nullptr) {
+note("no-original-edge");
+return false;
+}
 
         size_t previous_joint_chord = 0, next_joint_chord = 0;
         const P2 material_normal(normal.x, normal.y);
@@ -873,8 +905,10 @@ private:
             if (!arc.may_touch(bounds, a, b, direction, material_normal, wall_half))
                 continue;
             const size_t joint_chord = arc.end_joint_chord(*self, a, b);
-            if (joint_chord == 0)
-                return false;
+            if (joint_chord == 0) {
+note("arc-blocker");
+return false;
+}
             (joint_chord < self->edge_end ? previous_joint_chord : next_joint_chord) = joint_chord;
         }
 
@@ -883,10 +917,17 @@ private:
                 continue;
             const bool arc_joint_chord = blocker.edge_end == previous_joint_chord || blocker.edge_end == next_joint_chord;
             const bool end_joint = self->linear && (blocker.linear || arc_joint_chord) && self->forms_end_joint_with(blocker);
-            if (const auto overlap = seam_coverage::project_contact(wall, normal, blocker.line);
-                overlap && overlap->start < overlap->end && !end_joint)
+            const auto overlap = seam_coverage::project_contact(wall, normal, blocker.line);
+            if (trace)
+                std::fprintf(stderr, "[bridge-diag] wall span=%llu region=%d self_edge=%zu other_edge=%zu end_joint=%d contact=%d t=%.17g,%.17g\n",
+                             static_cast<unsigned long long>(blocker.span_key), blocker.print_region_id, self->edge_end, blocker.edge_end,
+                             int(end_joint), int(bool(overlap)), overlap ? overlap->start : 0., overlap ? overlap->end : 0.);
+            if (overlap && overlap->start < overlap->end && !end_joint) {
+                note("wall-blocker");
                 return false;
+            }
         }
+        note("accepted");
         return true;
     }
 
