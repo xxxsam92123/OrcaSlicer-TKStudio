@@ -22,6 +22,7 @@
 #include "../Point.hpp"
 #include "../PrintConfig.hpp"
 #include "../Surface.hpp"
+#include "../ExternalBridgeProvenance.hpp"
 #include "../libslic3r.h"
 #include "../VariableWidth.hpp"
 
@@ -226,6 +227,12 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
             for (size_t i = idx; i < eec->entities.size(); i++)
                 eec->entities[i]->set_reverse();
         }
+
+        // ORCA: tag only the entities this very call generated -- before the gap fill is appended, so
+        // a gap path can never inherit a bridge source -- and only when the surface carries a
+        // certifiable single source. Geometry, role, flow and order are untouched.
+        external_bridge_provenance::tag_generated_paths(
+            eec->entities, idx, params.extrusion_role, surface->external_bridge_source_ref());
 
         // Orca: run gap fill
         this->_create_gap_fill(surface, params, eec);

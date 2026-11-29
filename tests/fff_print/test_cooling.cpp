@@ -11,12 +11,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include "libslic3r/ArcFitter.hpp"
+#include "libslic3r/Circle.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/ExternalBridgeSourceKey.hpp"
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/CoolingBuffer.hpp"
+#include "libslic3r/GCode/ExternalBridgeSeams.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Model.hpp"
@@ -35,6 +40,224 @@
 
 using namespace Slic3r;
 using namespace Slic3r::Test;
+
+TEST_CASE("Linear bridge seam coverage accounts for each fitted motion and each wall edge",
+          "[Cooling][ExternalBridgeSeamMotion][Regression]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "enable_arc_fitting", "enabled" },
+        { "enable_overhang_bridge_fan", true },
+        { "external_bridge_fan_speed", 30 },
+    });
+    Print print;
+    Model model;
+    init_print({cube(20.)}, print, model, config);
+    Layer &layer = *print.get_object(0)->add_layer(1, 0.2, 0.4, 0.3);
+    LayerRegion &region = *layer.add_region(&print.get_print_region(0));
+    layer.clear_seam_wall_spans();
+    layer.clear_external_bridge_sources();
+
+    const Point a = Point::new_scale(-1., 0.);
+    const Point b = Point::new_scale(1., 0.);
+    SeamWallSpan span;
+    span.print_region_id = 0;
+    span.side = SeamWallSide::Left;
+    span.min_half_width = span.max_half_width = scale_(0.20);
+    span.line = Polyline(a, b);
+    ExtrusionPath wall(erOverhangPerimeter, 0.08, 0.40f, 0.20f);
+    wall.polyline.points = {Point3::new_scale(-1., 0., 0.), Point3::new_scale(1., 0., 0.)};
+    wall.wall_span_key = layer.add_seam_wall_span(std::move(span));
+    REQUIRE(wall.wall_span_key != 0);
+    region.perimeters.append(wall);
+
+    ExternalBridgeSourceRecord source;
+    source.state = ExternalBridgeSourceState::Single;
+    source.stage = ExternalBridgeSourceStage::Native;
+    ExtrusionPath bead(erBridgeInfill, 0.08, 0.40f, 0.20f);
+    bead.bridge_source_key = region.add_external_bridge_source(std::move(source));
+    REQUIRE(bead.bridge_source_key != 0);
+    bead.polyline.points = {Point3::new_scale(-2., 0.15, 0.), Point3::new_scale(2., 0.15, 0.)};
+    region.fills.append(bead);
+    REQUIRE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+
+    SECTION("A wall arc dips into the material band between its original vertices") {
+        ExtrusionPath blocker(erPerimeter, 0.02, 0.12f, 0.20f);
+        const double y = 5.25 - std::sqrt(25. - 0.6 * 0.6);
+        blocker.polyline.points = {Point3::new_scale(-3., 1.25, 0.), Point3::new_scale(-0.6, y, 0.),
+                                   Point3::new_scale(0.6, y, 0.), Point3::new_scale(3., 1.25, 0.)};
+        blocker.polyline.fitting_result = {{0, 3, EMovePathType::Arc_move_ccw,
+            ArcSegment(Point::new_scale(0., 5.25), scale_(5.), Point::new_scale(-3., 1.25),
+                       Point::new_scale(3., 1.25), ArcDirection::Arc_Dir_CCW)}};
+        region.perimeters.append(blocker);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("Another wall edge carrying the same span key blocks the seam") {
+        ExtrusionPath blocker = wall;
+        blocker.polyline.points = bead.polyline.points;
+        region.perimeters.append(blocker);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("Coincident same-key ownership is ambiguous even for the original wall") {
+        const auto &original = static_cast<const ExtrusionPath &>(*region.perimeters.entities.front());
+        region.perimeters.append(wall);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, original, a, b));
+    }
+    SECTION("A reversed and clipped copy still matches its original edge") {
+        wall.reverse();
+        wall.clip_end(scale_(0.25));
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, wall.first_point(), wall.last_point()));
+    }
+    SECTION("A continuous corner joint does not hide a wall edge returning into the seam") {
+        wall.polyline.points.push_back(Point3::new_scale(1., 1., 0.));
+        region.perimeters.clear();
+        region.perimeters.append(wall);
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+
+        wall.polyline.points.push_back(Point3::new_scale(2., 0.15, 0.));
+        wall.polyline.points.push_back(Point3::new_scale(-2., 0.15, 0.));
+        region.perimeters.clear();
+        region.perimeters.append(wall);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("A connected edge from another path is still a blocker") {
+        ExtrusionPath blocker = wall;
+        blocker.polyline.points = {Point3::new_scale(1., 0., 0.), Point3::new_scale(1., 1., 0.)};
+        region.perimeters.append(blocker);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("A quarter arc whose box contains the wall stays clear of its material band") {
+        ExtrusionPath arc = bead;
+        arc.polyline.points = {Point3::new_scale(10., 0., 0.), Point3::new_scale(0., 10., 0.)};
+        arc.polyline.fitting_result = {{0, 1, EMovePathType::Arc_move_ccw,
+            ArcSegment(Point(0, 0), scale_(10.), Point::new_scale(10., 0.), Point::new_scale(0., 10.),
+                       ArcDirection::Arc_Dir_CCW)}};
+        region.fills.append(arc);
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("The linear edges of a mixed bridge path can provide full coverage") {
+        bead.polyline.points.insert(bead.polyline.points.begin() + 1, Point3::new_scale(0., 0.15, 0.));
+        bead.polyline.points.push_back(Point3::new_scale(12., -9.85, 0.));
+        bead.polyline.fitting_result = {{0, 2, EMovePathType::Linear_move, {}},
+            {2, 3, EMovePathType::Arc_move_ccw,
+             ArcSegment(Point::new_scale(12., 0.15), scale_(10.), Point::new_scale(2., 0.15),
+                        Point::new_scale(12., -9.85), ArcDirection::Arc_Dir_CCW)}};
+        region.fills.clear();
+        region.fills.append(bead);
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("The commanded direction determines which half of a circle can block the wall") {
+        ExtrusionPath arc = bead;
+        arc.polyline.points = {Point3::new_scale(-10., 10.15, 0.), Point3::new_scale(10., 10.15, 0.)};
+        ArcSegment motion(Point::new_scale(0., 10.15), scale_(10.), Point::new_scale(-10., 10.15),
+                          Point::new_scale(10., 10.15), ArcDirection::Arc_Dir_CW);
+        // The fitter can flip the direction while retaining its original angle magnitude.
+        motion.angle_radians = -0.01;
+        arc.polyline.fitting_result = {{0, 1, EMovePathType::Arc_move_cw, motion}};
+        region.fills.append(arc);
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+
+        arc.polyline.fitting_result.front().path_type = EMovePathType::Arc_move_ccw;
+        arc.polyline.fitting_result.front().arc_data.direction = ArcDirection::Arc_Dir_CCW;
+        region.fills.clear();
+        region.fills.append(bead);
+        region.fills.append(arc);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("The original chords of a bridge arc can veto coverage but cannot provide it") {
+        ExtrusionPath arc = bead;
+        arc.polyline.fitting_result = {{0, 1, EMovePathType::Arc_move_ccw,
+            ArcSegment(Point::new_scale(0., 0.15), scale_(2.), Point::new_scale(-2., 0.15),
+                       Point::new_scale(2., 0.15), ArcDirection::Arc_Dir_CCW)}};
+        region.fills.append(arc);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+        region.fills.clear();
+        region.fills.append(arc);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("Only the swept part of a circle can block a fully covered G1") {
+        const double c = -std::sqrt(50.);
+        const Point center = Point::new_scale(c, c);
+        const Point3 start = Point3::new_scale(c + 6., c + 8., 0.);
+        const Point3 end = Point3::new_scale(c + 8., c + 6., 0.);
+        const auto contains_with_arc = [&](const Points3 &points, bool ccw, const Point &lo, const Point &hi, float width = 0.40f) {
+            ExtrusionPath arc = bead;
+            arc.width = width;
+            arc.polyline.points = points;
+            arc.polyline.fitting_result = {{0, points.size() - 1,
+                ccw ? EMovePathType::Arc_move_ccw : EMovePathType::Arc_move_cw,
+                ArcSegment(center, scale_(10.), points.front().to_point(), points.back().to_point(),
+                           ccw ? ArcDirection::Arc_Dir_CCW : ArcDirection::Arc_Dir_CW)}};
+            region.fills.clear();
+            region.fills.append(bead);
+            region.fills.append(arc);
+            return ExternalBridgeSeams(layer).contains(0, wall, lo, hi);
+        };
+        // The long arc leaves the NE sector empty. The short arc reaches the wall near (0, 0).
+        Points3 long_arc{start, Point3::new_scale(c, c + 10., 0.), Point3::new_scale(c - 10., c, 0.),
+                         Point3::new_scale(c, c - 10., 0.), Point3::new_scale(c + 10., c, 0.), end};
+        CHECK(contains_with_arc(long_arc, true, a, b));
+        std::reverse(long_arc.begin(), long_arc.end());
+        CHECK(contains_with_arc(long_arc, false, a, b));
+        CHECK_FALSE(contains_with_arc({start, end}, false, a, b));
+        // Here only the short arc reaches the wall; its original chord passes below it.
+        CHECK_FALSE(contains_with_arc({start, end}, false, Point::new_scale(0., 0.), Point::new_scale(0.04, 0.), 0.10f));
+    }
+    SECTION("A sweep that could wrap after quantization still blocks at the far side of the circle") {
+        ExtrusionPath arc = bead;
+        arc.polyline.points = {Point3::new_scale(0., -2., 0.), Point3::new_scale(0.001, -2., 0.)};
+        arc.polyline.fitting_result = {{0, 1, EMovePathType::Arc_move_ccw,
+            ArcSegment(Point::new_scale(0., -1.), scale_(1.), arc.first_point(), arc.last_point(), ArcDirection::Arc_Dir_CCW)}};
+        region.fills.append(arc);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+    SECTION("Only an outward adjacent arc can share a G1 wall joint") {
+        const Point center = Point::new_scale(1., -1.);
+        const Point3 end = Point3::new_scale(2., -1., 0.);
+        wall.polyline.points.push_back(end);
+        wall.polyline.fitting_result = {{0, 1, EMovePathType::Linear_move, {}},
+            {1, 2, EMovePathType::Arc_move_cw, ArcSegment(center, scale_(1.), b, end.to_point(), ArcDirection::Arc_Dir_CW)}};
+        region.perimeters.clear();
+        region.perimeters.append(wall);
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, b, Point::new_scale(-0.5, 0.)));
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, a, Point::new_scale(0., 0.)));
+
+        ExtrusionPath reversed = wall;
+        reversed.reverse();
+        region.perimeters.clear();
+        region.perimeters.append(reversed);
+        CHECK(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+
+        // The fitted arc stays exterior, but a non-incident original chord re-enters the band.
+        ExtrusionPath fallback = wall;
+        fallback.polyline.points.insert(fallback.polyline.points.begin() + 2,
+                                        {Point3::new_scale(1.04, -0.01, 0.), Point3::new_scale(0.98, 0.02, 0.)});
+        fallback.polyline.fitting_result.back().end_point_index = 4;
+        region.perimeters.clear();
+        region.perimeters.append(fallback);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+
+        // The opposite sweep initially turns back over the G1, even though its chord exits.
+        wall.polyline.fitting_result.back() = {1, 2, EMovePathType::Arc_move_ccw,
+            ArcSegment(center, scale_(1.), b, end.to_point(), ArcDirection::Arc_Dir_CCW)};
+        region.perimeters.clear();
+        region.perimeters.append(wall);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+
+        // A distinct path with the same key and outward arc cannot claim the joint.
+        ExtrusionPath separate_arc = wall;
+        separate_arc.polyline.points.erase(separate_arc.polyline.points.begin());
+        separate_arc.polyline.fitting_result = {{0, 1, EMovePathType::Arc_move_cw,
+            ArcSegment(center, scale_(1.), b, end.to_point(), ArcDirection::Arc_Dir_CW)}};
+        wall.polyline.points.pop_back();
+        wall.polyline.fitting_result.clear();
+        region.perimeters.clear();
+        region.perimeters.append(wall);
+        region.perimeters.append(separate_arc);
+        CHECK_FALSE(ExternalBridgeSeams(layer).contains(0, wall, a, b));
+    }
+}
 
 // The fan is held off for the first close_fan_the_first_x_layers layers, so an explicit
 // fan-off command is emitted.

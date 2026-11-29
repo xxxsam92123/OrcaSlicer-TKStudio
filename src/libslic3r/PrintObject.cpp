@@ -2535,6 +2535,14 @@ void PrintObject::process_external_surfaces()
 	    BOOST_LOG_TRIVIAL(debug) << "Collecting surfaces covered with extrusions in parallel - end";
 	}
 
+    // ORCA: this pass rebuilds every layer's external bridge fill surfaces, so the provenance of a
+    // previous pass must neither resolve nor be re-counted. The generation bump has to happen here,
+    // outside the region-parallel loop below: the regions of one layer each write their own record
+    // table, but the generation lives on the shared Layer.
+    for (Layer *layer : m_layers)
+        if (layer != nullptr)
+            layer->clear_external_bridge_sources();
+
     BOOST_LOG_TRIVIAL(debug) << "Processing external surfaces in parallel - start";
     // The regions of a layer only write their own fill surfaces here, and a layer cut through a fine relief takes far
     // longer than the others, so the regions run next to each other instead of one after another, each still over all
