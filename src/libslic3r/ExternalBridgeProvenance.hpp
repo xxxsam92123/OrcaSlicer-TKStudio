@@ -19,9 +19,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
+#include "BoundingBox.hpp"
+#include "ExPolygon.hpp"
 #include "ExternalBridgeSourceKey.hpp"
 #include "ClipperUtils.hpp"
 #include "Layer.hpp"
