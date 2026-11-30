@@ -1480,7 +1480,7 @@ public:
     {
         if (m_armed)
             // Pairs with the acquire loads of used_filaments_for_normalize() and
-            // object_count_for_normalize(). Not an exchange: apply() is the only place that clears
+            // num_object_instances_for_normalize(). Not an exchange: apply() is the only place that clears
             // this flag, and it is the call unwinding here.
             m_released.store(true, std::memory_order_release);
     }
@@ -1529,9 +1529,14 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // Orca: used_filaments and objects() still describe the previous model. The check after the
     // region update normalizes this copy again by the current ones.
     DynamicPrintConfig unnormalized_config = new_full_config;
-    // Not this->objects().size() directly: a released print has no PrintObject left to count and
-    // the release recorded how many it had. See object_count_for_normalize().
-    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2((int)this->object_count_for_normalize(), (int)used_filaments.size());
+    // Upstream #17918: normalize_fdm_2() derives the prime-tower decisions from the printable
+    // instance count, not the object count - print-by-object copies of one multicolor object kept
+    // a tower Prepare no longer shows. Not num_object_instances() alone, though: a released print
+    // has no PrintObject left to count, and reading the live list while a release may be
+    // running would race it - the state is checked first, and the release recorded the same
+    // printable-instance unit the live count uses. See num_object_instances_for_normalize().
+    int object_count = (int)this->num_object_instances_for_normalize();
+    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(object_count, (int)used_filaments.size());
     if (changed_keys.size() > 0) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got changed_keys, size=%1%")%changed_keys.size();
         for (int i = 0; i < changed_keys.size(); i++)
@@ -2501,8 +2506,11 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // Step 4 rebuilt this print's objects, so both inputs are derived from them again - apply()
     // consumed the release flag before the rebuild. Read through the accessors anyway, as the
     // first pass above does: this is the normalization whose config a later release records.
+    // Same printable-instance unit as the first pass (upstream #17918), through the same
+    // state-checked accessor.
     int new_used_filaments = (int)this->used_filaments_for_normalize().size();
-    t_config_option_keys new_changed_keys = unnormalized_config.normalize_fdm_2((int)this->object_count_for_normalize(), new_used_filaments);
+    int new_object_count = (int)this->num_object_instances_for_normalize();
+    t_config_option_keys new_changed_keys = unnormalized_config.normalize_fdm_2(new_object_count, new_used_filaments);
     // Compare both passes with what was applied above, so a key disabled there can be enabled again.
     append(new_changed_keys, changed_keys);
     new_changed_keys.erase(std::remove_if(new_changed_keys.begin(), new_changed_keys.end(), [&](const std::string &key) {

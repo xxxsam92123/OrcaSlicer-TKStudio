@@ -3199,6 +3199,14 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
     // applied below.
     for (const std::string &key : projectless_compat_keys)
         keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
+    // A process preset's compatible list is only stored in a project as print_compatible_printers
+    // and only when not empty (upstream #17833), so a project that names a process without storing
+    // a list must not apply the default/parent-filled list over the local process either. `found`
+    // here is still the by-name match - it is only reassigned further down.
+    if (m_type == Preset::TYPE_PRINT && found && !combined_config.has("compatible_printers"))
+        keys.erase(std::remove_if(keys.begin(), keys.end(),
+                                  [](const std::string &key) { return key == "compatible_printers" || key == "compatible_prints"; }),
+                   keys.end());
     std::string                 &inherits = Preset::inherits(cfg);
 
 
