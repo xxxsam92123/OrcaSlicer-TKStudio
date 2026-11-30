@@ -3774,6 +3774,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     m_last_layer_accumulated_mass = 0.0;
     m_is_role_based_fan_on.fill(false);
     m_role_based_fan_marker_layer.fill(-1);
+    // ORCA: tiered overhang fan speed. No tier marker is open on a fresh print.
+    m_overhang_tier_fan_open = 0;
+    m_overhang_tier_fan_layer = -1;
 
     m_fan_mover.reset();
     m_ordering_cache.clear();
@@ -9650,6 +9653,24 @@ static bool overhang_fan_active(float overlap, int overhang_fan_threshold, Extru
     return overlap_threshold >= 0.f && overlap <= overlap_threshold;
 }
 
+// ORCA: tiered overhang fan speed. The tier of one extrusion point, from the same overlap brackets the
+// overhang thresholds sit on (overhang_fan_overlap_threshold above): the mildest walls a threshold can
+// activate form tier 1_4 and the most severe tier 4_4. 0 means outside every bracket - the walls are
+// either not cooled at all or, under the "0%" threshold, cooled by the plain overhang fan speed the
+// tier keys never override.
+static int overhang_fan_tier(float overlap)
+{
+    if (overlap <= 0.25f)
+        return 4;
+    if (overlap <= 0.5f)
+        return 3;
+    if (overlap <= 0.75f)
+        return 2;
+    if (overlap <= 0.9f)
+        return 1;
+    return 0;
+}
+
 Vec3d GCode::path_slicing_point(const ExtrusionPath &path) const
 {
     return {unscale<double>(path.first_point().x()), unscale<double>(path.first_point().y()),
@@ -10223,6 +10244,10 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     // A uniform fan state can be represented by the normal path-wide marker. Only a
     // transition within the path requires point-by-point emission.
     bool path_overhang_fan_active = false;
+    // ORCA: tiered overhang fan speed. True when the filament printing this path set at least one tier
+    // key, so the overhang markers name their overlap bracket and the paths get cut at tier changes.
+    // False keeps every marker and every cut exactly what the plain flow wrote.
+    bool tiered_overhang_fan = false;
     std::vector<ProcessedPoint> new_points {};
 
     const bool need_overhang_detection = NOZZLE_CONFIG(enable_overhang_speed) ||
@@ -10312,6 +10337,37 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                                                                                                       const ProcessedPoint &current) {
                         return (previous.overlap <= fan_overlap_threshold) != (current.overlap <= fan_overlap_threshold);
                     }) != new_points.end();
+            }
+
+            // ORCA: Tiered overhang fan speed. Where the activated walls step from one overlap bracket into
+            // the next, the fan speed can step with them, so the path has to be cut at tier changes the way
+            // it is cut at activation changes above. Bridges keep their fill uncut: their fan is the external
+            // bridge channel's whenever that channel is set, and its overlap stays at the deepest tier
+            // otherwise, so a tier split of a bridge would only carve the move up without changing any fan
+            // command. Only a filament that set at least one tier key pays for the extra cuts; everywhere
+            // else the predicate never fires and the extrusion moves stay byte for byte what they were.
+            // The tier keys answer to the logical filament id, the same column the cooling buffer reads
+            // them at, not to the variant-expanded column FILAMENT_CONFIG goes through.
+            const unsigned int tier_filament_id = m_writer.filament()->id();
+            tiered_overhang_fan = FILAMENT_CONFIG(enable_overhang_bridge_fan) && m_enable_cooling_markers &&
+                (m_config.overhang_fan_speed_1_4.get_at(tier_filament_id) >= 0 ||
+                 m_config.overhang_fan_speed_2_4.get_at(tier_filament_id) >= 0 ||
+                 m_config.overhang_fan_speed_3_4.get_at(tier_filament_id) >= 0 ||
+                 m_config.overhang_fan_speed_4_4.get_at(tier_filament_id) >= 0);
+            if (tiered_overhang_fan && path.role() != erBridgeInfill) {
+                requires_segmented_extrusion = requires_segmented_extrusion ||
+                    std::adjacent_find(new_points.begin(), new_points.end(),
+                        [fan_overlap_threshold](const ProcessedPoint &previous, const ProcessedPoint &current) {
+                            // Outside the per-point activation (bridges and overhang perimeters sit under
+                            // no overlap threshold) every point counts as activated, the way the path-wide
+                            // activation treats those roles.
+                            const bool previous_active =
+                                fan_overlap_threshold >= 0.f ? previous.overlap <= fan_overlap_threshold : true;
+                            const bool current_active =
+                                fan_overlap_threshold >= 0.f ? current.overlap <= fan_overlap_threshold : true;
+                            return previous_active && current_active &&
+                                   overhang_fan_tier(previous.overlap) != overhang_fan_tier(current.overlap);
+                        }) != new_points.end();
             }
     }
 
@@ -10508,6 +10564,47 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                                      ironing_fan_speed >= 0 && path.role() == erIroning);
     };
 
+    // ORCA: Tiered overhang fan speed. The overhang marker, either as the plain role marker the base
+    // flow always wrote or as a `_OVERHANG_<tier>` variant naming the overlap bracket the walls of this
+    // path sit in. Tier markers only exist on a filament that set at least one tier key; everywhere
+    // else this wrapper is exactly the plain call it replaces, byte for byte. A tier region is its own
+    // marker text, so it is closed before another tier (or the plain marker) takes the channel over,
+    // and the plain region a previous filament may have left open is closed before a tier one opens.
+    auto append_overhang_fan_marker = [this, &gcode, &append_role_based_fan_marker, tiered_overhang_fan](bool fan_on, int tier) {
+        // A tier region left open has to close before the channel changes hands, whatever this path
+        // would otherwise emit - also on a path this filament does not speak in tier markers on, such
+        // as a fill the overhang detection never ran on, so the bracket speed never rides a feature it
+        // does not belong to. A print that never set a tier key never opens one, so this never fires.
+        if (m_overhang_tier_fan_open != 0 &&
+            (! tiered_overhang_fan || ! fan_on || tier != m_overhang_tier_fan_open)) {
+            gcode += ";_OVERHANG_";
+            gcode += std::to_string(m_overhang_tier_fan_open);
+            gcode += "_4_FAN_END\n";
+            m_overhang_tier_fan_open  = 0;
+            m_overhang_tier_fan_layer = -1;
+        }
+        if (! tiered_overhang_fan) {
+            append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, fan_on);
+            return;
+        }
+        if (fan_on && tier >= 1) {
+            // Hand the plain channel back first: this filament speaks in tier markers from here on,
+            // and a plain region left open by a previous filament must not survive the handover.
+            append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, false);
+            if (m_overhang_tier_fan_open != tier || m_overhang_tier_fan_layer != m_layer_index) {
+                gcode += ";_OVERHANG_";
+                gcode += std::to_string(tier);
+                gcode += "_4_FAN_START\n";
+                m_overhang_tier_fan_open  = tier;
+                m_overhang_tier_fan_layer = m_layer_index;
+            }
+        } else {
+            // Either the walls are not cooled at this point, or their overlap sits outside every tier
+            // bracket: the plain marker keeps the overhang channel exactly as it always did.
+            append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, fan_on);
+        }
+    };
+
     // ORCA: An explicit per-filament external bridge fan speed takes erBridgeInfill over on its own, at any
     // value from 0 up, while -1 (the default) leaves the bridge on the overhang fan speed resolved
     // downstream. The value and the forced-cooling switch it answers to are both per-filament, so they are
@@ -10658,7 +10755,11 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                     append_role_based_fan_marker(erBridgeInfill, "_EXTERNAL_BRIDGE"sv, true);
 
                 if (enable_overhang_bridge_fan) {
-                    append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, path_overhang_fan_active);
+                    // ORCA: tiered overhang fan speed: name the overlap bracket the walls of this path sit
+                    // in when this filament speaks in tier markers. A path the overhang detection never ran
+                    // on has no overlap to bracket, so it keeps the plain marker.
+                    append_overhang_fan_marker(path_overhang_fan_active,
+                                               new_points.empty() ? 0 : overhang_fan_tier(new_points.front().overlap));
 
                     // ORCA: Add support for separate internal bridge fan speed control
                     append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv, path.role() == erInternalBridgeInfill);
@@ -10848,7 +10949,11 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
 
                 if (enable_overhang_bridge_fan) {
                     cur_fan_enabled = overhang_fan_active(processed_point.overlap, overhang_fan_threshold, path.role());
-                    append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, pre_fan_enabled && cur_fan_enabled);
+                    // ORCA: tiered overhang fan speed: the marker names the bracket the walls of this move
+                    // sit in when this filament speaks in tier markers, so a tier change inside a live
+                    // region closes one marker and opens the next.
+                    append_overhang_fan_marker(pre_fan_enabled && cur_fan_enabled,
+                                               overhang_fan_tier(processed_point.overlap));
                     pre_fan_enabled = cur_fan_enabled;
 
                     // ORCA: Add support for separate internal bridge fan speed control

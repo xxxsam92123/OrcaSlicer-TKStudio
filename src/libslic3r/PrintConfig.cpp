@@ -1669,6 +1669,68 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionInts { -1 });
 
+    // ORCA: Tiered overhang fan speeds. Each key answers one overlap bracket of the overhang cooling
+    // activation, the same brackets the overhang thresholds use, so the fan can rise step by step as
+    // the walls get less supported instead of jumping at the single activation threshold. -1 (the
+    // default) leaves the walls of that bracket on the overhang fan speed resolved above, so profiles
+    // without the keys print unchanged.
+    def = this->add("overhang_fan_speed_1_4", coInts);
+    def->label = L("Overhangs fan speed (10% - 25%)");
+    // TRN: "-1", "0" and the percentages are literal values, not wording to translate.
+    def->tooltip = L("Use this part cooling fan speed for walls whose overhang is between 10% and 25% of "
+                     "the line width, the mildest bracket the overhang cooling covers.\n\n"
+                     "Set to -1 (the default) to keep cooling those walls at the overhang fan speed.\n\n"
+                     "The value is used as it is: a value below the regular fan speed reaches the walls, "
+                     "and 0 prints them with the part cooling fan off. While the fan ramps up to 'Full fan "
+                     "speed at layer' the value is ramped with it, but 0 stays 0.");
+    def->sidetext = "%";
+    def->min = -1;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInts { -1 });
+
+    def = this->add("overhang_fan_speed_2_4", coInts);
+    def->label = L("Overhangs fan speed (25% - 50%)");
+    def->tooltip = L("Use this part cooling fan speed for walls whose overhang is between 25% and 50% of "
+                     "the line width.\n\n"
+                     "Set to -1 (the default) to keep cooling those walls at the overhang fan speed.\n\n"
+                     "The value is used as it is: a value below the regular fan speed reaches the walls, "
+                     "and 0 prints them with the part cooling fan off. While the fan ramps up to 'Full fan "
+                     "speed at layer' the value is ramped with it, but 0 stays 0.");
+    def->sidetext = "%";
+    def->min = -1;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInts { -1 });
+
+    def = this->add("overhang_fan_speed_3_4", coInts);
+    def->label = L("Overhangs fan speed (50% - 75%)");
+    def->tooltip = L("Use this part cooling fan speed for walls whose overhang is between 50% and 75% of "
+                     "the line width.\n\n"
+                     "Set to -1 (the default) to keep cooling those walls at the overhang fan speed.\n\n"
+                     "The value is used as it is: a value below the regular fan speed reaches the walls, "
+                     "and 0 prints them with the part cooling fan off. While the fan ramps up to 'Full fan "
+                     "speed at layer' the value is ramped with it, but 0 stays 0.");
+    def->sidetext = "%";
+    def->min = -1;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInts { -1 });
+
+    def = this->add("overhang_fan_speed_4_4", coInts);
+    def->label = L("Overhangs fan speed (75% - 100%)");
+    def->tooltip = L("Use this part cooling fan speed for walls whose overhang is more than 75% of the "
+                     "line width, the most severe bracket the overhang cooling covers.\n\n"
+                     "Set to -1 (the default) to keep cooling those walls at the overhang fan speed.\n\n"
+                     "The value is used as it is: a value below the regular fan speed reaches the walls, "
+                     "and 0 prints them with the part cooling fan off. While the fan ramps up to 'Full fan "
+                     "speed at layer' the value is ramped with it, but 0 stays 0.");
+    def->sidetext = "%";
+    def->min = -1;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInts { -1 });
+
     def = this->add("overhang_fan_threshold", coEnums);
     def->label = L("Overhang cooling activation threshold");
     // xgettext:no-c-format, no-boost-format

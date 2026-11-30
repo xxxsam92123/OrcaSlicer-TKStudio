@@ -133,6 +133,10 @@ struct CoolingLine
     }
 
     size_t  type;
+    // ORCA: tiered overhang fan speed. For a TYPE_OVERHANG_FAN_START line: 0 for the plain
+    // `_OVERHANG` marker, 1..4 for the `_OVERHANG_<tier>` variants naming the overlap bracket.
+    // Everything else carries 0.
+    unsigned int overhang_tier = 0;
     // Start of this line at the G-code snippet.
     size_t  line_start;
     // End of this line at the G-code snippet.
@@ -801,8 +805,33 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             }
         } else if (boost::starts_with(sline, ";_OVERHANG_FAN_START")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
+            line.overhang_tier = 0; // ORCA: tiered overhang fan speed: the plain marker cools by the overhang fan speed.
         } else if (boost::starts_with(sline, ";_OVERHANG_FAN_END")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
+        } else if (boost::starts_with(sline, ";_OVERHANG_1_4_FAN_END")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
+            line.overhang_tier = 1;
+        } else if (boost::starts_with(sline, ";_OVERHANG_2_4_FAN_END")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
+            line.overhang_tier = 2;
+        } else if (boost::starts_with(sline, ";_OVERHANG_3_4_FAN_END")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
+            line.overhang_tier = 3;
+        } else if (boost::starts_with(sline, ";_OVERHANG_4_4_FAN_END")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
+            line.overhang_tier = 4;
+        } else if (boost::starts_with(sline, ";_OVERHANG_1_4_FAN_START")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
+            line.overhang_tier = 1;
+        } else if (boost::starts_with(sline, ";_OVERHANG_2_4_FAN_START")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
+            line.overhang_tier = 2;
+        } else if (boost::starts_with(sline, ";_OVERHANG_3_4_FAN_START")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
+            line.overhang_tier = 3;
+        } else if (boost::starts_with(sline, ";_OVERHANG_4_4_FAN_START")) { // ORCA: tiered overhang fan speed
+            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
+            line.overhang_tier = 4;
         } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START;
         } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END")) { // ORCA: Add support for separate internal bridge fan speed control
@@ -1129,6 +1158,10 @@ std::string CoolingBuffer::apply_layer_cooldown(
     bool internal_bridge_role_gated = false;
     bool external_bridge_fan_control = false;
     int  external_bridge_fan_speed   = 0;
+    // ORCA: tiered overhang fan speed, one value per overlap bracket of the overhang cooling activation,
+    // in tier order 1_4..4_4. -1 (the default) leaves the bracket on the overhang fan speed; every other
+    // value from 0 up is used as it is, the way an external bridge fan speed is.
+    int  tier_fan_speed[4]           = { -1, -1, -1, -1 };
     bool internal_bridge_fan_control= false; // ORCA: Add support for separate internal bridge fan speed control
     int  internal_bridge_fan_speed   = 0; // ORCA: Add support for separate internal bridge fan speed control
     bool supp_interface_fan_control= false;
@@ -1139,6 +1172,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
         &overhang_fan_control, &overhang_fan_speed,
         &overhang_bridge_fan_enabled, &overhang_role_gated, &internal_bridge_role_gated,
         &external_bridge_fan_control, &external_bridge_fan_speed,
+        &tier_fan_speed, // ORCA: tiered overhang fan speed
         &internal_bridge_fan_control, &internal_bridge_fan_speed,
         &supp_interface_fan_control, &supp_interface_fan_speed,
         &ironing_fan_control, &ironing_fan_speed
@@ -1180,6 +1214,10 @@ std::string CoolingBuffer::apply_layer_cooldown(
             // ORCA: the layer 0 override is the fan speed of the whole layer, external bridges included.
             external_bridge_fan_speed   = initial_layer_fan_speed;
             external_bridge_fan_control = false;
+            // ORCA: tiered overhang fan speed. The override covers every wall of the layer, so the tier
+            // markers are inert here and their keys stand down for the layer.
+            for (int &tier_speed : tier_fan_speed)
+                tier_speed = -1;
             internal_bridge_fan_speed   = initial_layer_fan_speed;
             internal_bridge_fan_control = false;
             supp_interface_fan_speed    = initial_layer_fan_speed;
@@ -1208,6 +1246,12 @@ std::string CoolingBuffer::apply_layer_cooldown(
             // ORCA: an explicit external bridge fan speed is a real value, 0 and below the layer fan included.
             external_bridge_fan_speed   = EXTRUDER_CONFIG(external_bridge_fan_speed);
             external_bridge_fan_control = external_bridge_fan_speed >= 0 && overhang_bridge_fan_enabled;
+            // ORCA: tiered overhang fan speed. Read in tier order 1_4..4_4; -1 leaves the bracket on the
+            // overhang fan speed above.
+            tier_fan_speed[0] = EXTRUDER_CONFIG(overhang_fan_speed_1_4);
+            tier_fan_speed[1] = EXTRUDER_CONFIG(overhang_fan_speed_2_4);
+            tier_fan_speed[2] = EXTRUDER_CONFIG(overhang_fan_speed_3_4);
+            tier_fan_speed[3] = EXTRUDER_CONFIG(overhang_fan_speed_4_4);
             if (int(layer_id) >= close_fan_the_first_x_layers && int(layer_id) + 1 < full_fan_speed_layer) {
                 if (has_initial_layer_override && close_fan_the_first_x_layers == 0 && full_fan_speed_layer > 1) {
                     // ORCA: Option-B anchored ramp. When the first-layer override is configured and there's
@@ -1226,6 +1270,11 @@ std::string CoolingBuffer::apply_layer_cooldown(
                     // cooling, not "unset", so the anchor must not lift it off zero.
                     if (external_bridge_fan_speed > 0)
                         external_bridge_fan_speed = std::clamp(int(anchor + t * (float(external_bridge_fan_speed) - anchor) + 0.5f), 0, 255);
+                    // ORCA: tiered overhang fan speed. Every real tier value rides the same anchored curve,
+                    // and 0 stays 0 the way an external bridge's does.
+                    for (int &tier_speed : tier_fan_speed)
+                        if (tier_speed > 0)
+                            tier_speed = std::clamp(int(anchor + t * (float(tier_speed) - anchor) + 0.5f), 0, 255);
                 } else {
                     // Ramp up the fan speed from close_fan_the_first_x_layers to full_fan_speed_layer.
                     float factor = float(int(layer_id + 1) - close_fan_the_first_x_layers) / float(full_fan_speed_layer - close_fan_the_first_x_layers);
@@ -1234,16 +1283,25 @@ std::string CoolingBuffer::apply_layer_cooldown(
                     // ORCA: same ramp as the overhang fan speed, except that 0 stays 0.
                     if (external_bridge_fan_speed > 0)
                         external_bridge_fan_speed = std::clamp(int(float(external_bridge_fan_speed) * factor + 0.5f), 0, 255);
+                    // ORCA: tiered overhang fan speed. Same ramp, 0 stays 0.
+                    for (int &tier_speed : tier_fan_speed)
+                        if (tier_speed > 0)
+                            tier_speed = std::clamp(int(float(tier_speed) * factor + 0.5f), 0, 255);
                 }
             }
             supp_interface_fan_speed = EXTRUDER_CONFIG(support_material_interface_fan_speed);
             supp_interface_fan_control = supp_interface_fan_speed >= 0;
 
             overhang_fan_control = overhang_fan_speed > fan_speed_new;
+            // ORCA: tiered overhang fan speed. A filament that set a tier key cools overhang walls itself
+            // even when the plain overhang speed would not win the layer fan: its tier values are used as
+            // they are, so a bridge takeover must not silence them either.
+            const bool overhang_tier_configured =
+                tier_fan_speed[0] >= 0 || tier_fan_speed[1] >= 0 || tier_fan_speed[2] >= 0 || tier_fan_speed[3] >= 0;
             // The same role, also answering to this filament's "force cooling for overhangs and bridges"
             // switch. Only used in a layer an external bridge has been taken over in: everywhere else the
             // rules stay exactly what they have always been.
-            overhang_role_gated = overhang_bridge_fan_enabled && overhang_fan_control;
+            overhang_role_gated = overhang_bridge_fan_enabled && (overhang_fan_control || overhang_tier_configured);
             
             // ORCA: Add support for separate internal bridge fan speed control
             internal_bridge_fan_speed   = EXTRUDER_CONFIG(internal_bridge_fan_speed);
@@ -1267,6 +1325,10 @@ std::string CoolingBuffer::apply_layer_cooldown(
             additional_fan_speed_new = 0;
             external_bridge_fan_control = false;
             external_bridge_fan_speed   = 0;
+            // ORCA: tiered overhang fan speed. The fan is off for these layers, so a real tier value has
+            // to resolve to off too: 0 keeps the "used as it is" semantics without lighting the fan.
+            for (int &tier_speed : tier_fan_speed)
+                tier_speed = 0;
             supp_interface_fan_control = false; 
             supp_interface_fan_speed   = 0;
             internal_bridge_fan_control = false; // ORCA: Add support for separate internal bridge fan speed control
@@ -1311,6 +1373,11 @@ std::string CoolingBuffer::apply_layer_cooldown(
     // Belt printers: a band still open from the previous layer has to take the fan back from
     // the layer-level speed issued just above.
     bool need_set_fan = m_belt_band_active;
+    // ORCA: tiered overhang fan speed. The overlap bracket the open overhang request speaks for: 0 for
+    // the plain `_OVERHANG` marker, 1..4 for the `_OVERHANG_<tier>` variants. The bracket rides the
+    // overhang request, so it lives and dies with it and survives a tool change the same way the
+    // request itself does; the speed it asks for is resolved per filament at the flush below.
+    int overhang_tier_request = 0;
     // Whether an explicit external bridge fan speed took a bridge over anywhere in this layer. Only then
     // does a tool change resolve a role instead of writing the base speed, so a print that never uses the
     // new key keeps the tool change behaviour it had.
@@ -1348,10 +1415,14 @@ std::string CoolingBuffer::apply_layer_cooldown(
             set_fan(external_bridge_fan_speed);
         } else if ((! layer_external_bridge_used || overhang_role_gated) &&
                    fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]){
+            // ORCA: tiered overhang fan speed. The request names the bracket the open walls sit in; a
+            // tier key that is a real value takes the fan for those walls, and -1 keeps the overhang fan
+            // speed exactly what it always was.
+            const int tier_speed = overhang_tier_request != 0 ? tier_fan_speed[overhang_tier_request - 1] : -1;
             // Once the layer is under the feature, a request opened by the previous filament outlives a
             // tool change only while this filament still cools overhangs itself; otherwise the layer fan
             // is the right answer for it.
-            set_fan(overhang_fan_speed);
+            set_fan(tier_speed >= 0 ? tier_speed : overhang_fan_speed);
         } else if ((! layer_external_bridge_used || internal_bridge_role_gated) &&
                    fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START]){ // ORCA: Add support for separate internal bridge fan speed control
             set_fan(internal_bridge_fan_speed);
@@ -1372,7 +1443,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
         need_set_fan = false;
     };
 
-    for (const CoolingLine *line : lines) {
+    for (size_t line_index = 0; line_index < lines.size(); ++ line_index) {
+        const CoolingLine *line = lines[line_index];
         const char *line_start  = gcode.c_str() + line->line_start;
         const char *line_end    = gcode.c_str() + line->line_end;
         // ORCA: Until this layer's first external bridge takeover the overhang and internal bridge roles
@@ -1452,9 +1524,20 @@ std::string CoolingBuffer::apply_layer_cooldown(
             }
             new_gcode.append(line_start, line_end - line_start);
         } else if (line->type & CoolingLine::TYPE_OVERHANG_FAN_START) {
-            if (overhang_starts && !fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]) {
+            // ORCA: tiered overhang fan speed. The marker names the overlap bracket it opens. A bracket
+            // whose key is a real value starts even when the plain overhang speed would not win the layer
+            // fan - the tier value is used as it is, the way an external bridge fan is - while a plain
+            // marker, or one whose key is -1, keeps the rules the overhang channel always had.
+            const int  tier       = int(line->overhang_tier);
+            const int  tier_speed = tier != 0 ? tier_fan_speed[tier - 1] : -1;
+            const bool starts     = tier_speed >= 0 ?
+                (layer_external_bridge_used ? overhang_role_gated : overhang_bridge_fan_enabled) :
+                overhang_starts;
+            if (starts && (! fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START] ||
+                           overhang_tier_request != tier)) {
                 need_set_fan = true;
                 fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START] = true;
+                overhang_tier_request = tier;
            }
         } else if (line->type & CoolingLine::TYPE_OVERHANG_FAN_END) {
             // The marker closes the region the generator opened. Once the layer is under the feature it
@@ -1465,7 +1548,26 @@ std::string CoolingBuffer::apply_layer_cooldown(
                 fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]) {
                 fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START] = false;
             }
-            need_set_fan = true;
+            // ORCA: tiered overhang fan speed. No bracket is open once its region is.
+            overhang_tier_request = 0;
+            // A tier change closes its bracket and opens the next: when the very next line opens the
+            // overhang channel on another bracket again, the fan steps straight from the closed
+            // bracket's speed to the opened one and never dips to the layer fan in between. The gate
+            // below is the same one that start will be judged by, and it cannot change across two
+            // adjacent comment lines. Everywhere else (the last bracket of the layer included) the
+            // close hands the fan back to the layer speed exactly as it always did.
+            bool next_tier_start = false;
+            if (line_index + 1 < lines.size()) {
+                const CoolingLine *next_line = lines[line_index + 1];
+                if ((next_line->type & CoolingLine::TYPE_OVERHANG_FAN_START) && next_line->overhang_tier != 0) {
+                    const int next_tier_speed = tier_fan_speed[next_line->overhang_tier - 1];
+                    next_tier_start = next_tier_speed >= 0 ?
+                        (layer_external_bridge_used ? overhang_role_gated : overhang_bridge_fan_enabled) :
+                        overhang_starts;
+                }
+            }
+            if (! next_tier_start)
+                need_set_fan = true;
         } else if (line->type & CoolingLine::TYPE_EXTERNAL_BRIDGE_FAN_START) { // ORCA: separate external bridge fan speed
             if (external_bridge_fan_control && !fan_speed_change_requests[CoolingLine::TYPE_EXTERNAL_BRIDGE_FAN_START]) {
                 need_set_fan = true;
