@@ -119,6 +119,13 @@ std::optional<Surfaces> split_for_grid(const Surface &surface, const BoundingBox
                     Surface split_surface(surface, std::move(expolygon));
                     split_surface.bridge_angle = cell_angle;
                     split_surface.external_bridge_grid = true;
+                    // ORCA: observability only. The cell carries the very (x, y) this generator used,
+                    // so a downstream cell identity never has to be recovered from the position of
+                    // the cell in the returned vector, from its count or from its geometry.
+                    if (x >= 0 && y >= 0 && x < 0xffff && y < 0xffff) {
+                        split_surface.external_bridge_grid_cell_x = (unsigned short) x;
+                        split_surface.external_bridge_grid_cell_y = (unsigned short) y;
+                    }
                     result.emplace_back(std::move(split_surface));
                 }
         }

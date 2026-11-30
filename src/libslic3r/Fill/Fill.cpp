@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <assert.h>
+#include <cstdint>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -31,6 +32,8 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "ExtrusionEntity.hpp"
 #include "Fill.hpp"
+#include "ExternalBridgeProvenance.hpp"
+#include "ExternalBridgeSourceKey.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "libslic3r/Fill/FillBase.hpp"
 #include "FillAdaptive.hpp"
@@ -445,6 +448,11 @@ struct SurfaceFill {
     // BBS
     std::vector<size_t> region_id_group;
     ExPolygons          no_overlap_expolygons;
+    // ORCA: external bridge provenance of this fill's inputs, in lock step with `expolygons`
+    // (pushed by the very same statements that push the polygon, so the two cannot drift apart).
+    // Deliberately NOT part of SurfaceFillParams: adding it to the comparison/sort key would
+    // change the grouping and therefore the fill order, which this revision must not do.
+    std::vector<ExternalBridgeSourceRef> expolygon_sources;
 };
 
 
@@ -1199,11 +1207,13 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	        			fill.surface = surface;
             		    fill.surface.bridge_angle = params->bridge_angle;
 	        			fill.expolygons.emplace_back(std::move(fill.surface.expolygon));
+						fill.expolygon_sources.emplace_back(surface.external_bridge_source_ref());
 						//BBS
 						fill.region_id_group.push_back(region_id);
 						fill.no_overlap_expolygons = layerm.fill_no_overlap_expolygons;
 					} else {
 						fill.expolygons.emplace_back(surface.expolygon);
+						fill.expolygon_sources.emplace_back(surface.external_bridge_source_ref());
 						//BBS
 						auto t = find(fill.region_id_group.begin(), fill.region_id_group.end(), region_id);
 						if (t == fill.region_id_group.end()) {
@@ -1219,7 +1229,27 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
         Polygons all_polygons;
 		for (SurfaceFill &fill : surface_fills)
 			if (! fill.expolygons.empty()) {
-                if (fill.params.preserve_bridge_grid) {
+			    // ORCA: the labelled inputs of this fill are captured before the geometry is moved
+			    // away, so the provenance of the result can be decided from labelled inputs only. The
+			    // geometry below is untouched; this copy only feeds the label algebra.
+			    // ORCA: tracking a fill is only worthwhile when at least one of its inputs actually
+			    // carries a key. Otherwise every sparse / solid / top fill would deep-copy its
+			    // expolygons and run a label algebra whose only possible outcome is a refusal.
+			    const bool provenance_lockstep =
+			        fill.expolygon_sources.size() == fill.expolygons.size();
+			    if (!provenance_lockstep)
+			        fill.expolygon_sources.assign(fill.expolygons.size(),
+			            ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown });
+			    const bool fill_track_provenance = provenance_lockstep && std::any_of(
+			        fill.expolygon_sources.begin(), fill.expolygon_sources.end(),
+			        [](const ExternalBridgeSourceRef &ref) { return ref.key != 0; });
+			    ExPolygons fill_provenance_inputs;
+			    std::vector<ExternalBridgeSourceRef> fill_provenance_refs;
+			    if (fill_track_provenance && ! fill.params.preserve_bridge_grid) {
+			        fill_provenance_inputs = fill.expolygons;
+			        fill_provenance_refs   = fill.expolygon_sources;
+			    }
+				if (fill.params.preserve_bridge_grid) {
 					// Grid cells already have disjoint boundaries. Safety-unioning them
 					// here can merge adjacent cells and erase their angle clusters.
 					append(all_polygons, to_polygons(fill.expolygons));
@@ -1231,6 +1261,16 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 				    // Bridges are processed first (see SurfaceFill::operator<())
 		            fill.expolygons = all_polygons.empty() ? union_safety_offset_ex(polys) : diff_ex(polys, all_polygons, ApplySafetyOffset::Yes);
 					append(all_polygons, std::move(polys));
+					// ORCA: re-label the outputs of that boolean from its labelled inputs. A key is kept
+					// only when exactly one input source contributed; anything mixing inputs is a refusal.
+					if (fill_track_provenance)
+					    fill.expolygon_sources = external_bridge_provenance::relabel_outputs(
+					        fill.expolygons, fill_provenance_inputs, fill_provenance_refs);
+					else
+					    // A missing or already-drifted label vector cannot be repaired by position.
+					    // Keep the boolean geometry, but reject the whole output batch.
+					    fill.expolygon_sources.assign(fill.expolygons.size(),
+					        ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown });
 				} else if (&fill != &surface_fills.back())
 					append(all_polygons, to_polygons(fill.expolygons));
 	        }
@@ -1312,9 +1352,17 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 				surface_fills.back().surface.surface_type = stInternalSolid;
 				surface_fills.back().surface.thickness = layer.height;
 				surface_fills.back().expolygons = std::move(extensions);
+				// ORCA: the polygon vector was just replaced, so its label vector is rebuilt with it.
+				// Keeping the two vectors in lock-step is what stops `expoly_idx` from reading a label
+				// that belonged to a different polygon; a solid infill carries no bridge source.
+				surface_fills.back().expolygon_sources.assign(surface_fills.back().expolygons.size(),
+				                                              ExternalBridgeSourceRef{});
 	        } else {
 	        	append(extensions, std::move(internal_solid_fill->expolygons));
 	        	internal_solid_fill->expolygons = union_ex(extensions);
+			// ORCA: same lock-step rule as above.
+			internal_solid_fill->expolygon_sources.assign(internal_solid_fill->expolygons.size(),
+			                                              ExternalBridgeSourceRef{});
 	        }
 		}
     }
@@ -1349,8 +1397,12 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 surface_fills.back().no_overlap_expolygons = surface_fills[i].no_overlap_expolygons;
 			    // BBS: move the narrow expolygons to new surface_fills.back();
 			    surface_fills.back().expolygons = std::move(narrow_infill);
+			    surface_fills.back().expolygon_sources.assign(surface_fills.back().expolygons.size(),
+			                                                  ExternalBridgeSourceRef{});
 			    // BBS: delete the narrow expolygons from old surface_fills
                 surface_fills[i].expolygons = std::move(normal_infill);
+                surface_fills[i].expolygon_sources.assign(surface_fills[i].expolygons.size(),
+                                                          ExternalBridgeSourceRef{});
 			}
 		}
 	}
@@ -1668,7 +1720,13 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         }
 		if (surface_fill.params.pattern == ipGrid)
 			params.can_reverse = false;
-		for (ExPolygon& expoly : surface_fill.expolygons) {
+		#ifndef NDEBUG
+		// The label vector is rebuilt together with `expolygons` at every place that replaces it,
+		// so an index into one is an index into the other. A debug build checks instead of trusting.
+		assert(surface_fill.expolygons.size() == surface_fill.expolygon_sources.size());
+		#endif
+		for (size_t expoly_idx = 0; expoly_idx < surface_fill.expolygons.size(); ++ expoly_idx) {
+		    ExPolygon& expoly = surface_fill.expolygons[expoly_idx];
 
             // Orca: Reuse the body box and octree used for bridge anchoring, resetting them for each surface.
             const int body = infill_body(*this, surface_fill, expoly);
@@ -1708,10 +1766,37 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
 			// Spacing is modified by the filler to indicate adjustments. Reset it for each expolygon.
 			f->spacing = surface_fill.params.spacing;
 			surface_fill.surface.expolygon = std::move(expoly);
+			// ORCA: the provenance of *this* polygon, taken from the lock-step vector that was built
+			// with `expolygons`. A missing entry is a refusal, never a guess: the fill is still
+			// generated exactly as before, it just carries no source key.
+			const ExternalBridgeSourceRef expoly_provenance =
+			    expoly_idx < surface_fill.expolygon_sources.size()
+			        ? surface_fill.expolygon_sources[expoly_idx]
+			        : ExternalBridgeSourceRef{};
+			surface_fill.surface.set_external_bridge_source(expoly_provenance);
+            // ORCA: only the entities this very call appends can carry its source, and only a
+            // certifiable source can tag anything -- so the scan is bounded to [first_entity, end)
+            // and skipped entirely for a refusal. No full-region rescan per expolygon.
+            const size_t first_entity = m_regions[surface_fill.region_id]->fills.entities.size();
             // make fill
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
 				m_regions[surface_fill.region_id]->fills.entities);
+            // ORCA: record what actually got certified, so a bridge fill that ran without a usable
+            // source is visible as data instead of looking like a tagged one. A bridge role that
+            // produced no tagged path is a refusal, counted as such.
+            if (external_bridge_provenance::is_external_bridge_role(params.extrusion_role)) {
+                ExternalBridgeSourceStats &provenance_stats =
+                    m_regions[surface_fill.region_id]->external_bridge_source_stats();
+                const uint32_t tagged = expoly_provenance.certifiable()
+                    ? external_bridge_provenance::count_bridge_tagged_paths(
+                          m_regions[surface_fill.region_id]->fills.entities, first_entity)
+                    : 0u;
+                if (tagged > 0)
+                    provenance_stats.paths_tagged += tagged;
+                else
+                    ++ provenance_stats.paths_rejected;
+            }
 		}
     }
 

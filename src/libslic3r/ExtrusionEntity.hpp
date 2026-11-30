@@ -196,6 +196,18 @@ public:
     // copy/move/split/reverse so that a downstream consumer can refuse a move it cannot certify.
     // The layer id and the print region are validated separately against the record.
     uint64_t wall_span_key = 0;
+    // ORCA: observational external-bridge *fill* source provenance. Zero means "no provenance".
+    // A non-zero value is only half of the lookup contract: it resolves through
+    // Layer::external_bridge_source(layer_id, key) on the layer that published it, and a lookup on
+    // any other layer must miss (the key alone does not identify a layer). It is a different
+    // namespace from
+    // `wall_span_key` above: the wall key describes a wall span, this key describes the single
+    // external bridge surface this path was filled from, and neither ever overwrites the other.
+    // Metadata only: it never changes geometry, roles, flow, overlap or ordering, and it is
+    // preserved verbatim across copy/move/split/reverse so that a consumer can refuse a move it
+    // cannot certify. Only paths whose surface carried a *single* proved source are tagged;
+    // ambiguous, unknown and non-bridge paths stay at 0.
+    uint64_t bridge_source_key = 0;
 
     ExtrusionPath() : mm3_per_mm(-1), width(-1), height(-1), m_role(erNone), m_no_extrusion(false) {}
     ExtrusionPath(ExtrusionRole role) : mm3_per_mm(-1), width(-1), height(-1), m_role(role), m_no_extrusion(false) {}
@@ -211,6 +223,7 @@ public:
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
         , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -225,6 +238,7 @@ public:
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
         , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -239,6 +253,7 @@ public:
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
         , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -253,6 +268,7 @@ public:
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
         , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -268,6 +284,7 @@ public:
         this->smooth_speed = rhs.smooth_speed;
         this->z_contoured = rhs.z_contoured;
         this->wall_span_key = rhs.wall_span_key;
+        this->bridge_source_key = rhs.bridge_source_key;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
         this->polyline = rhs.polyline;
@@ -283,6 +300,7 @@ public:
         this->smooth_speed = rhs.smooth_speed;
         this->z_contoured = rhs.z_contoured;
         this->wall_span_key = rhs.wall_span_key;
+        this->bridge_source_key = rhs.bridge_source_key;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
         this->polyline = std::move(rhs.polyline);

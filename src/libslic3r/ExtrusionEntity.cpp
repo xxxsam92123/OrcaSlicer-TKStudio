@@ -305,6 +305,10 @@ void ExtrusionLoop::split_at(const Point &point, bool prefer_non_overhang, const
     // onto the canonical span and refuses whatever it cannot certify, so one key on two halves
     // is never a claim about the whole original span.
     p1.wall_span_key = p2.wall_span_key = path.wall_span_key;
+    // ORCA: the external bridge fill source key has the same problem and the same rule: both halves
+    // are fresh paths, so the key is handed over explicitly and both halves keep it. A consumer
+    // still refuses any half it cannot certify against the recorded native footprint.
+    p1.bridge_source_key = p2.bridge_source_key = path.bridge_source_key;
     path.polyline.split_at(p, &p1.polyline, &p2.polyline);
 
     if (this->paths.size() == 1) {

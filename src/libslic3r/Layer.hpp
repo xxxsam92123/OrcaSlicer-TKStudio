@@ -16,6 +16,7 @@
 #include <string>
 #include <functional>
 #include "ExPolygon.hpp"
+#include "ExternalBridgeSourceKey.hpp"
 
 namespace Slic3r { class ExtrusionLoop; }
 namespace Slic3r { class ExtrusionMultiPath; }
@@ -43,6 +44,89 @@ namespace FillLightning {
 
 namespace sla {
     class IndexedMesh;
+};
+
+// ORCA: generation-time external bridge provenance (observational only).
+//
+// One record per bridge surface, published by the code that actually produced that surface and
+// mutated along the pipeline of the very same generation. It is never read by a geometric decision:
+// it exists so that a consumer can certify a bridge deposit from *recorded* facts (which source
+// contributed, which stage, which grid cell, what the native footprint was, which overlap outcome
+// the wall stage took) instead of reconstructing a source from the final geometry, an output count,
+// a distance or an emission order.
+//
+// A record never claims a wall: `wall_span_key` is only set when a wall span association already
+// exists at generation time. For external bridges no such association exists at this point, so it
+// stays 0 and the wall identity has to come from the wall path itself (see the handoff document).
+struct ExternalBridgeSourceRecord
+{
+    // Slot number inside (layer generation, print region). 1-based, never 0 in a published record.
+    uint32_t                  id = 0;
+    // Owning Layer's external-bridge generation. Together with id and the region it forms
+    // ExternalBridgeSourceKey, so a key of a previous pass of the same layer cannot alias.
+    uint32_t                  generation = 0;
+    int                       layer_id = -1;
+    // PrintRegion::print_region_id() of the single region that published this record.
+    int                       print_region_id = -1;
+    ExternalBridgeSourceState state = ExternalBridgeSourceState::None;
+    ExternalBridgeSourceStage stage = ExternalBridgeSourceStage::None;
+
+    // Lineage: seed -> expanded -> grid cell -> native -> (growth). 0 for a seed.
+    ExternalBridgeSourceKey   parent_key = 0;
+    // Set only for a grid cell, from the explicit (x, y) the grid generator used. 0xffff = not a cell.
+    bool                      grid_member = false;
+    unsigned short            grid_cell_x = 0xffff;
+    unsigned short            grid_cell_y = 0xffff;
+
+    // External bridge wall overlap stage, as decided by the existing geometric code.
+    ExternalBridgeOverlapOutcome overlap = ExternalBridgeOverlapOutcome::NotEvaluated;
+    bool                      overlap_stage_entered = false;
+    double                    native_area = 0.0;
+    double                    seam_area   = 0.0;
+    double                    merged_area = 0.0;
+    uint32_t                  merged_count = 0;
+    // Only ever set from an association that already existed at generation time. Never derived from
+    // a nearest-wall search, from an intersection with a generated deposit or from an output order.
+    uint64_t                  wall_span_key = 0;
+
+    // Labelled-input contribution audit: computed by intersecting the produced geometry with
+    // polygon sets built from labelled inputs only.
+    uint32_t                  contributing_sources = 0;
+    double                    contributing_area = 0.0;
+    double                    unattributed_area = 0.0;
+
+    // The geometry of the stage this record describes:
+    //   Seed      -- the original stBottomBridge slice, before it was clipped to the bridge boundary;
+    //   GridCell  -- empty (the cell geometry is the one the native stage records);
+    //   Native    -- the native footprint handed to the wall overlap stage, i.e. the shape the fill
+    //                generator actually received;
+    //   and, when the overlap stage wrote a grown extent back, the merged footprint with
+    //   `footprint_is_grown` set. It is a copy of the geometry the algorithms produced, never a
+    //   re-derivation of it.
+    ExPolygon                 footprint;
+    bool                      footprint_is_grown = false;
+};
+
+// ORCA: auditable counters for the external bridge provenance of one generation. Every one of them
+// is a *miss* on the positive side: nothing here can widen a match.
+struct ExternalBridgeSourceStats
+{
+    uint32_t records_published = 0;
+    uint32_t records_rejected  = 0;   // overflow / unusable id space
+    uint32_t seeds             = 0;
+    uint32_t expanded          = 0;
+    uint32_t grid_cells        = 0;
+    uint32_t natives           = 0;
+    uint32_t ambiguous         = 0;   // surfaces published as Ambiguous
+    uint32_t unknown           = 0;   // surfaces published as Unknown
+    uint32_t overlap_native_only = 0;
+    uint32_t growth_accepted = 0;
+    uint32_t growth_absent   = 0;
+    uint32_t growth_rejected_ambiguous = 0;
+    uint32_t wall_band_missing = 0;
+    uint32_t grid_area_missing = 0;
+    uint32_t paths_tagged   = 0;      // bridge paths that received a certifiable source key
+    uint32_t paths_rejected = 0;      // bridge paths deliberately left at key 0
 };
 
 class LayerRegion
@@ -82,6 +166,21 @@ public:
     // Center lines of the innermost overhang perimeters, used to localize
     // external bridge/infill overlap to the bridge-wall seam.
     Polylines                   external_bridge_wall_boundary;
+
+    // ORCA: external bridge generation-time provenance (observational only).
+    // One table per (layer, region): the regions of one layer are processed in parallel, so a shared
+    // layer-wide vector would need a lock and a slot allocator. The key carries the region id, so a
+    // record can only ever be resolved inside the table of the region that published it.
+    uint64_t                        add_external_bridge_source(ExternalBridgeSourceRecord record);
+    void                            clear_external_bridge_sources();
+    const std::vector<ExternalBridgeSourceRecord>& external_bridge_sources() const
+        { return m_external_bridge_sources; }
+    // Producer-side access, same generation only: the pipeline stages of this region stamp the
+    // record they just published (native / growth), they never touch another region's table.
+    std::vector<ExternalBridgeSourceRecord>& mutable_external_bridge_sources()
+        { return m_external_bridge_sources; }
+    ExternalBridgeSourceStats&       external_bridge_source_stats()       { return m_external_bridge_stats; }
+    const ExternalBridgeSourceStats& external_bridge_source_stats() const { return m_external_bridge_stats; }
 
     // collection of expolygons representing the bridged areas (thus not
     // needing support material)
@@ -141,6 +240,11 @@ protected:
 private:
     Layer             *m_layer;
     const PrintRegion *m_region;
+    // ORCA: observational external bridge provenance of this region, rebuilt with the layer's
+    // perimeter pass. Exclusively written by this region's own process_external_surfaces run.
+    std::vector<ExternalBridgeSourceRecord> m_external_bridge_sources;
+    ExternalBridgeSourceStats               m_external_bridge_stats;
+    uint32_t                                m_next_external_bridge_source_id = 1;
 };
 
 // ORCA: Observational external-bridge-seam provenance.
@@ -163,16 +267,20 @@ struct SeamWallSpan
     // Slot number inside (layer, generation). 1-based, never 0 in a published record, unique for
     // the whole generation because ids are handed out across all regions of one pass.
     uint32_t     id = 0;
-    // The Layer::make_perimeters() generation that published this record. Together with `id` it
-    // forms ExtrusionPath::wall_span_key, so a key from a previous pass of the same layer cannot
-    // alias a freshly published record even though ids restart at 1.
+    // The external-bridge generation of the owning Layer that published this record. Together with
+    // `id` and the region it forms ExternalBridgeSourceKey (it has nothing to do with
+    // ExtrusionPath::wall_span_key), so a key from a previous pass of the same layer cannot alias a
+    // freshly published record even though ids restart at 1.
     uint32_t     generation = 0;
-    // Owning Layer::id(). Validated by the consumer, so a key that leaked from another layer
-    // (shared geometry, cached layer, stale pointer) cannot certify anything here.
+    // Owning Layer::id(). It is the other half of the lookup contract: a key is only meaningful
+    // together with the layer that published it, because the same (generation, region, slot) triple
+    // exists on many layers at once. A resolver must be handed both halves and must miss on a
+    // mismatch; a bare key proves nothing on its own.
     int          layer_id = -1;
-    // PrintRegion::print_region_id() of the region that generated and later emits these paths.
-    // Validated by the consumer against the region it is currently emitting, so a path can only be
-    // certified inside the region that owns it.
+    // PrintRegion::print_region_id() of the region that published this record. It identifies the
+    // record table the key resolves in -- NOT the region that later emits the paths: `group_fills`
+    // merges the same fill parameters across regions, so a tagged path can be emitted by a region
+    // other than this one. A consumer must not require key.region == its own emission region.
     int          print_region_id = -1;
     int          inset_idx = -1;
     // `(loop.loop_role() & elrHole) == 0` of the source ring.
@@ -274,6 +382,25 @@ public:
     const std::vector<SeamWallSpan>& seam_wall_spans() const { return m_seam_wall_spans; }
     SeamProvenanceStats&       seam_provenance_stats() { return m_seam_stats; }
     const SeamProvenanceStats& seam_provenance_stats() const { return m_seam_stats; }
+
+    // ORCA: external bridge generation-time provenance (observational only).
+    // Cleared and rebuilt with the perimeter pass; the generation bump invalidates every key of the
+    // previous pass. Records live in the LayerRegion that published them (the regions of a layer run
+    // in parallel), so a lookup validates generation, layer, region and slot before it returns.
+    void                            clear_external_bridge_sources();
+    uint32_t                        external_bridge_generation() const { return m_external_bridge_generation; }
+    // The lookup contract is the pair (layer_id, source_key). A key does not identify a layer (the
+    // same generation/region/slot triple exists on many layers), so a resolver that is not
+    // layer-qualified could hit a same-numbered slot of another layer; `layer_id` must be this
+    // Layer's id() and any other value is a miss (see ExternalBridgeSourceLookup in
+    // ExternalBridgeSourceKey.hpp).
+    // Null also for key 0, for a record of a previous generation, for a foreign region and for a
+    // stale slot. The returned pointer is valid until the next clear.
+    const ExternalBridgeSourceRecord *external_bridge_source(int layer_id, ExternalBridgeSourceKey key) const;
+    // Producer-side access: same pair contract, same generation.
+    ExternalBridgeSourceRecord       *mutable_external_bridge_source(int layer_id, ExternalBridgeSourceKey key);
+    // Sum of the per-region counters.
+    ExternalBridgeSourceStats         external_bridge_source_stats() const;
     // Test whether whether there are any slices assigned to this layer.
     bool                    empty() const;
     void                    make_slices();
@@ -391,6 +518,8 @@ private:
     uint32_t                    m_seam_wall_generation  = 0;
     uint32_t                    m_next_seam_wall_span_id = 1;
     uint32_t                    m_next_seam_wall_id      = 1;
+    // ORCA: external bridge provenance generation of this layer.
+    uint32_t                    m_external_bridge_generation = 0;
 };
 
 enum SupportInnerType {

@@ -23,6 +23,7 @@
 #include "../ExPolygon.hpp"
 #include "../Geometry.hpp"
 #include "../Surface.hpp"
+#include "../ExternalBridgeProvenance.hpp"
 #include "../ShortestPath.hpp"
 
 #include "libslic3r/BoundingBox.hpp"
@@ -2436,7 +2437,13 @@ static std::vector<MonotonicRegionLink> chain_monotonic_regions(
             // Pick randomly the first from the queue at random orientation.
             //FIXME picking the 1st monotonic region should likely be done based on accumulated pheromone level as well,
             // but the inefficiency caused by the random pick of the 1st monotonic region is likely insignificant.
-            int first_idx = std::uniform_int_distribution<>(0, int(queue.size()) - 1)(rng);
+            // Keep the orientation draw in sync when there is only one possible start.
+            // Standard libraries disagree on whether a singleton distribution consumes a draw.
+            int first_idx = 0;
+            if (queue.size() == 1)
+                rng.discard(1);
+            else
+                first_idx = std::uniform_int_distribution<>(0, int(queue.size()) - 1)(rng);
             path.emplace_back(MonotonicRegionLink{ queue[first_idx], rng() > rng.max() / 2 });
             *(queue.begin() + first_idx) = std::move(queue.back());
             queue.pop_back();
@@ -4151,6 +4158,10 @@ void FillLockedZag::fill_surface_extrusion(const Surface *surface, const FillPar
             for (size_t i = idx; i < eec->entities.size(); i++)
                 eec->entities[i]->set_reverse();
         }
+        // ORCA: the LockedZag override builds its own entities, so it has to run the same tag helper
+        // as the base implementation. Only metadata of the entities created above is written.
+        external_bridge_provenance::tag_generated_paths(
+            eec->entities, idx, params.extrusion_role, surface->external_bridge_source_ref());
     }
 }
 
