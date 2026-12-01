@@ -59,11 +59,18 @@ jobs:
           New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value "$env:RUNNER_TEMP\crash-dumps" -Force | Out-Null
           New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 2 -Force | Out-Null
           New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 5 -Force | Out-Null
-      - name: Unpackage and Run Unit Tests
+      - name: Unpack test artifact
+        timeout-minutes: 20
+        shell: bash
+        run: tar -xf build_tests.tar
+      - name: Restore Windows test workspace path
+        if: runner.os == 'Windows' && !vars.SELF_HOSTED
+        shell: pwsh
+        run: ./scripts/restore_test_workspace.ps1
+      - name: Run Unit Tests
         timeout-minutes: 20
         shell: bash
         run: |
-          tar -xf build_tests.tar
           # Every platform builds with a multi-config generator (build_linux.sh uses Ninja
           # Multi-Config), so ctest needs the config: without it, plain add_test() tests
           # lose their labels and report "Not Run".
