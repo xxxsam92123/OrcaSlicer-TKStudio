@@ -206,7 +206,8 @@ jobs:
     if: ${{ !cancelled() && needs.build_macos_arch.result == 'success' && !inputs.build-deps-only && github.event_name != 'pull_request' && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
     uses: ./.github/workflows/build_orca.yml
     with:
-      os: ${{ vars.SELF_HOSTED && 'orca-macos-arm64' || 'macos-15' }}
+      # Combining existing slices doesn't need Apple Silicon; use the Intel queue on forks.
+      os: ${{ vars.SELF_HOSTED && 'orca-macos-arm64' || (github.repository == 'OrcaSlicer/OrcaSlicer' && 'macos-15' || 'macos-15-intel') }}
       arch: universal
       macos-combine-only: true
     secrets: inherit
