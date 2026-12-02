@@ -56,13 +56,13 @@ jobs:
           CPP
           for mode in default explicit-sdk explicit-sdk-and-ignore; do
             echo "::group::$mode"
-            args=()
+            sdk_arg=
             ignore='/opt/local:/usr/local:/opt/homebrew'
-            if [[ "$mode" != default ]]; then args+=(-DCMAKE_OSX_SYSROOT="$sdk"); fi
+            if [[ "$mode" != default ]]; then sdk_arg="$sdk"; fi
             if [[ "$mode" == explicit-sdk-and-ignore ]]; then ignore='/opt/local;/usr/local;/opt/homebrew'; fi
             cmake -S orca-png-consumer -B "probe-$mode" -G Ninja \
               -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 -DCMAKE_IGNORE_PREFIX_PATH="$ignore" "${args[@]}"
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 -DCMAKE_IGNORE_PREFIX_PATH="$ignore" -DCMAKE_OSX_SYSROOT="$sdk_arg"
             if cmake --build "probe-$mode" --verbose && "probe-$mode/png_probe"; then
               echo "PNG_PROBE $mode PASS"
             else
