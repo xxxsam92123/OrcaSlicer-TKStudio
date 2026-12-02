@@ -227,6 +227,13 @@ jobs:
         env:
           ORCA_TESTS_BUILD_ONLY: ${{ inputs.arch == 'arm64' && '1' || '' }}
         run: |
+          if [[ "${{ inputs.os }}" == 'macos-15-intel' ]]; then
+            # Without an explicit SDK, Clang searches Homebrew's /usr/local/include
+            # before the bundled headers and picks an incompatible, unprefixed png.h.
+            SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+            test -d "$SDKROOT"
+            export SDKROOT
+          fi
           ./build_release_macos.sh -s -n -x ${{ !vars.SELF_HOSTED && '-j 3' || '' }} -a ${{ inputs.arch }} -t 10.15 ${{ inputs.arch == 'arm64' && '-T' || '' }}
 
       - name: Pack unit tests mac
