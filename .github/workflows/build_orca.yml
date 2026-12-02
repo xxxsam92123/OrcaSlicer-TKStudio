@@ -69,6 +69,10 @@ jobs:
         shell: bash
         run: |
           leg="${{ runner.os }}-${{ inputs.arch || 'amd64' }}${{ runner.os == 'Windows' && format('-{0}', inputs.compiler) || '' }}"
+          # Use a disjoint prefix so neither Intel nor the cross-build can restore the other's cache.
+          if [[ "${{ inputs.os }}" == 'macos-15-intel' ]]; then
+            leg="macOS-intel-${{ inputs.arch }}"
+          fi
           # The cache pool is a fixed 10 GB for the whole repository, shared
           # with the deps and flatpak-builder caches, and it evicts by LRU.
           # Uncapped, the eight ccache legs wrote 9.29 GB in one run and pushed

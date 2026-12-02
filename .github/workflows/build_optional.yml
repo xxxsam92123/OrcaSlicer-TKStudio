@@ -135,7 +135,8 @@ jobs:
       cancel-in-progress: true
     uses: ./.github/workflows/build_check_cache.yml
     with:
-      os: ${{ vars.SELF_HOSTED && 'orca-macos-arm64' || 'macos-15' }}
+      # Match build_all.yml's x86_64 runner and deps cache namespace.
+      os: ${{ vars.SELF_HOSTED && 'orca-macos-arm64' || (github.repository == 'xxxsam92123/OrcaSlicer-TKStudio' && 'macos-15-intel' || 'macos-15') }}
       arch: ${{ matrix.arch }}
     secrets: inherit
 
