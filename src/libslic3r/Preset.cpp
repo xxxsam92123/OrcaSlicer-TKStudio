@@ -8,6 +8,7 @@
 #include <boost/algorithm/string/erase.hpp>
 #include <boost/algorithm/string/case_conv.hpp>
 #include <cassert>
+#include <memory>
 #include <string>
 #include <cstddef>
 #include <iterator>

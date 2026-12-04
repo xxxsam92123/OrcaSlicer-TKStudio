@@ -5,6 +5,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include "test_helpers.hpp"
 #include "test_utils.hpp"
 
@@ -13,6 +14,8 @@
 #include <array>
 #include <cmath>
 #include <fstream>
+#include <initializer_list>
+#include <ios>
 #include <iterator>
 #include <cstddef>
 #include <cstdlib>
@@ -36,6 +39,7 @@
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Layer.hpp"
+#include "libslic3r/Line.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Surface.hpp"
 #include <map>

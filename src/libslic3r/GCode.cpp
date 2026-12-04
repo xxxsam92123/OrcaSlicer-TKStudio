@@ -36,6 +36,7 @@
 #include "GCode.hpp"
 #include "GCode/NativeOverhangFan.hpp"
 #include "GCode/MachineKinematics.hpp"
+#include <Eigen/Core>
 #include <Eigen/LU>
 #include <cstdio>
 #include "Exception.hpp"
