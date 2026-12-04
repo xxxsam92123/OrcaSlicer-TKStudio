@@ -29,6 +29,7 @@
 #include "Config.hpp"
 #include "Exception.hpp"
 #include "Preset.hpp"
+#include "OverhangFanMigration.hpp"
 #include "PresetBundle.hpp"
 #include "AppConfig.hpp"
 #include "LocalesUtils.hpp"
@@ -846,6 +847,8 @@ bool Preset::save(DynamicPrintConfig* parent_config)
                     opt_dst->set(opt_src);
             }
         }
+        if (overhang_fan_source)
+            overhang_fan_source->preserve_explicit_bands(config, temp_config);
         to_save = &temp_config;
     } else if (!filament_id.empty() && inherits().empty()) {
         temp_config = config;
@@ -1633,6 +1636,7 @@ static std::vector<std::string> s_Preset_filament_options {/*"filament_colour", 
     //BBS:temperature_vitrification
     "temperature_vitrification", "reduce_fan_stop_start_freq","dont_slow_down_outer_wall", "slow_down_for_layer_cooling", "fan_min_speed",
     "fan_max_speed", "enable_overhang_bridge_fan", "overhang_fan_speed", "external_bridge_fan_speed", "overhang_fan_speed_1_4", "overhang_fan_speed_2_4", "overhang_fan_speed_3_4", "overhang_fan_speed_4_4", "overhang_fan_threshold", "close_fan_the_first_x_layers", "close_additional_fan_first_x_layers", "first_x_layer_fan_speed", "full_fan_speed_layer", "initial_layer_fan_speed", "additional_fan_full_speed_layer", "fan_cooling_layer_time", "slow_down_layer_time", "slow_down_min_speed",
+    "overhang_fan_speed_1_5", "overhang_fan_speed_2_5", "overhang_fan_speed_3_5", "overhang_fan_speed_4_5", "overhang_fan_speed_5_5",
     "filament_start_gcode", "filament_end_gcode", "filament_change_extrusion_role_gcode",
     //exhaust fan control
     "activate_air_filtration","activate_air_filtration_during_print","activate_air_filtration_on_completion","during_print_exhaust_fan_speed","complete_print_exhaust_fan_speed",
@@ -1996,6 +2000,10 @@ PresetCollection::UserPresetLoad PresetCollection::resolve_user_preset(
         }
         preset.version = *version;
 
+        // Capture only the decoded file, before defaults or variant padding.
+        const OverhangFanSource own_fan_source = m_type == Preset::TYPE_FILAMENT ?
+            OverhangFanSource::read(config) : OverhangFanSource{};
+
         if (key_values.find(BBL_JSON_KEY_FILAMENT_ID) != key_values.end())
             preset.filament_id = key_values[BBL_JSON_KEY_FILAMENT_ID];
         if (key_values.find(BBL_JSON_KEY_DESCRIPTION) != key_values.end())
@@ -2043,6 +2051,16 @@ PresetCollection::UserPresetLoad PresetCollection::resolve_user_preset(
             extend_default_config_length(preset.config, true, default_preset.config);
         }
 
+        if (m_type == Preset::TYPE_FILAMENT) {
+            OverhangFanSource fan_source;
+            if (inherit_preset && inherit_preset->overhang_fan_source)
+                fan_source = *inherit_preset->overhang_fan_source;
+            fan_source.overlay(own_fan_source);
+            if (!fan_source.empty()) {
+                preset.overhang_fan_source = std::make_shared<OverhangFanSource>(std::move(fan_source));
+                preset.overhang_fan_source->materialize(preset.config);
+            }
+        }
         Preset::normalize(preset.config);
         // Report configuration fields, which are misplaced into a wrong group.
         std::string incorrect_keys = Preset::remove_invalid_keys(preset.config, default_preset.config);
@@ -2286,6 +2304,8 @@ Preset* PresetCollection::get_preset_differed_for_save(Preset& preset)
             }
         }
 
+        if (preset.overhang_fan_source)
+            preset.overhang_fan_source->preserve_explicit_bands(preset.config, temp_config);
         new_preset->config = temp_config;
     }
     else if (inherits.empty()) {
@@ -2333,6 +2353,12 @@ int PresetCollection::get_differed_values_to_update(Preset& preset, std::map<std
             ConfigOption *opt_src = preset.config.option(option);
             if (opt_src)
                 key_values[option] = opt_src->serialize();
+        }
+
+        if (preset.overhang_fan_source) {
+            preset.overhang_fan_source->preserve_explicit_bands(preset.config, temp_config);
+            for (auto it = temp_config.cbegin(); it != temp_config.cend(); ++it)
+                key_values.try_emplace(it->first, it->second->serialize());
         }
 
         // Orca: force-emit nullable filament override keys whenever they hold a nil ("off")
@@ -2428,6 +2454,12 @@ void PresetCollection::load_project_embedded_presets(std::vector<Preset*>& proje
                 inherit_preset = this->find_preset2(inherits_value, true);
                 Preset::normalize_inherits(config, inherit_preset);
             }
+            OverhangFanSource fan_source;
+            if (m_type == Preset::TYPE_FILAMENT) {
+                if (inherit_preset && inherit_preset->overhang_fan_source)
+                    fan_source = *inherit_preset->overhang_fan_source;
+                fan_source.overlay(OverhangFanSource::read(config));
+            }
             const Preset& default_preset = this->default_preset_for(config);
             if (inherit_preset) {
                 preset->config = inherit_preset->config;
@@ -2458,7 +2490,10 @@ void PresetCollection::load_project_embedded_presets(std::vector<Preset*>& proje
                 BOOST_LOG_TRIVIAL(error) << boost::format("can not find parent for config %1%!")%preset->file;
                 continue;
             }
-            //preset->config.apply(std::move(config));
+            if (!fan_source.empty()) {
+                fan_source.materialize(preset->config);
+                preset->overhang_fan_source = std::make_shared<OverhangFanSource>(std::move(fan_source));
+            }
             Preset::normalize(preset->config);
             // Report configuration fields, which are misplaced into a wrong group.
             std::string incorrect_keys = Preset::remove_invalid_keys(preset->config, default_preset.config);
@@ -2846,6 +2881,16 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
                         cloud_config.set_key_value(key, inherit_preset->config.option(key)->clone());
         }
 
+        std::shared_ptr<const OverhangFanSource> fan_source;
+        if (m_type == Preset::TYPE_FILAMENT) {
+            OverhangFanSource merged;
+            if (inherit_preset && inherit_preset->overhang_fan_source)
+                merged = *inherit_preset->overhang_fan_source;
+            merged.overlay(OverhangFanSource::read(cloud_config));
+            if (!merged.empty())
+                fan_source = std::make_shared<OverhangFanSource>(std::move(merged));
+        }
+
         extend_default_config_length(cloud_config, false, {});
 
         if (inherit_preset)
@@ -2854,6 +2899,8 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
             new_config.apply(std::move(cloud_config));
             extend_default_config_length(new_config, true, default_preset.config);
         }
+        if (fan_source)
+            fan_source->materialize(new_config);
         Preset::normalize(new_config);
         // Report configuration fields, which are misplaced into a wrong group.
         std::string incorrect_keys = Preset::remove_invalid_keys(new_config, default_preset.config);
@@ -2871,7 +2918,10 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
                 // to prevent a false "dirty" indication (orange highlight) after a silent cloud sync
                 m_edited_preset.config = new_config;
             }
+            if (iter->name == m_edited_preset.name)
+                m_edited_preset.overhang_fan_source = fan_source;
             iter->config = new_config;
+            iter->overhang_fan_source = std::move(fan_source);
             iter->updated_time = cloud_update_time;
             iter->sync_info    = "save";
             iter->version      = cloud_version.value();
@@ -2894,6 +2944,7 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
             preset.loaded = true;
             preset.bundle_id = load_origin.bundle_id;
             preset.config = new_config;
+            preset.overhang_fan_source = std::move(fan_source);
             preset.updated_time = cloud_update_time;
             preset.sync_info   = "save";
             preset.version      = cloud_version.value();
@@ -3146,6 +3197,14 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
     // is: that is exactly how a list the user changed in the Dependencies tab was dropped again on load.
     const bool project_owns_compat = m_type == Preset::TYPE_FILAMENT &&
         (different_settings_list.count("compatible_printers") != 0 || different_settings_list.count("compatible_prints") != 0);
+    const bool from_project = boost::algorithm::iends_with(name, ".3mf") || is_gcode_file(name);
+    unsigned int project_fan_bands = 0;
+    if (from_project && m_type == Preset::TYPE_FILAMENT)
+        for (std::size_t i = 0; i < OverhangFanSource::bands.size(); ++i) {
+            const char* key = OverhangFanSource::bands[i];
+            if (different_settings_list.count(key) && combined_config.has(key))
+                project_fan_bands |= 1u << i;
+        }
 
     //add different settings check logic, replace the old system preset's default value with new system preset's default values
     std::deque<Preset>::iterator it       = this->find_preset_internal(original_name);
@@ -3225,7 +3284,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         // Some filament profile has been selected and modified already.
         // Check whether this profile is equal to the modified edited profile.
         const Preset &edited = this->get_edited_preset();
-        if (! project_owns_compat && (edited.name == original_name || edited.name == inherits) && profile_print_params_same(edited.config, cfg)) {
+        if (! project_owns_compat && project_fan_bands == 0 && (edited.name == original_name || edited.name == inherits) && profile_print_params_same(edited.config, cfg)) {
             // Just point to that already selected and edited profile.
             //BBS: add config related logs
             BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" Just point to that already selected and edited profile %1%")%edited.name;
@@ -3240,7 +3299,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         it = this->find_preset_renamed(original_name);
         found = it != m_presets.end();
     }*/
-    if (found && ! project_owns_compat && profile_print_params_same(it->config, cfg)) {
+    if (found && ! project_owns_compat && project_fan_bands == 0 && profile_print_params_same(it->config, cfg)) {
         // The preset exists and it matches the values stored inside config. (A project that carries this
         // filament's compatibility lists is not a match: see project_owns_compat above.)
         if (select == LoadAndSelect::Always)
@@ -3264,7 +3323,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         if (it == m_presets.end() || it->name != inherits)
             it = this->find_preset_renamed(inherits);
         found = it != m_presets.end();
-        if (found && ! project_owns_compat && profile_print_params_same(it->config, cfg)) {
+        if (found && ! project_owns_compat && project_fan_bands == 0 && profile_print_params_same(it->config, cfg)) {
             // The system preset exists and it matches the values stored inside config. (A project that
             // carries this filament's compatibility lists is not a match: see project_owns_compat above.)
             if (select == LoadAndSelect::Always)
@@ -3284,13 +3343,14 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
     if (found) {
         //BBS: only select preset for always
         //if (select != LoadAndSelect::Never) {
-        if (select == LoadAndSelect::Always) {
+        if (select == LoadAndSelect::Always && (project_fan_bands == 0 || !profile_print_params_same(it->config, cfg))) {
             // Select the existing preset and override it with new values, so that
             // the differences will be shown in the preset editor against the referenced profile.
             this->select_preset(it - m_presets.begin());
             // The source config may contain keys from many possible preset types. Just copy those that relate to this preset.
             //this->get_edited_preset().config.apply_only(combined_config, keys, true);
             this->get_edited_preset().config.apply_only(cfg, keys, true);
+            this->get_edited_preset().project_overhang_fan_bands = project_fan_bands;
             this->update_dirty();
             update_saved_preset_from_current_preset();
             assert(this->get_edited_preset().is_dirty);
@@ -3310,6 +3370,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         if (it->is_project_embedded) {
             //update the properties back to the preset
             it->config.apply_only(cfg, keys, true);
+            it->project_overhang_fan_bands = project_fan_bands;
             it->is_dirty = false;
 
             return std::make_pair(&(*it), false);
@@ -3317,7 +3378,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         if (inherits.empty()) {
             // Update the "inherits" field.
             // There is a profile with the same name already loaded. Should we update the "inherits" field?
-            inherits = it->vendor ? it->name : it->inherits();
+            inherits = (it->vendor || (project_fan_bands != 0 && it->is_system)) ? it->name : it->inherits();
         }
     }
 
@@ -3358,7 +3419,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         if (it == m_presets.end() || it->name != new_name)
             // Unique profile name. Insert a new profile.
             break;
-        if (profile_print_params_same(it->config, cfg)) {
+        if (it->project_overhang_fan_bands == project_fan_bands && profile_print_params_same(it->config, cfg)) {
             // Deliberately not gated on project_owns_compat like the reuse checks above: only a preset whose
             // generated name ("<preset>(<file>)") was created for this very project can match here, so its
             // lists already are this project's. Reusing it keeps loading a project idempotent.
@@ -3374,7 +3435,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
     //BBS: add project embedded preset logic
     // A G-code's settings are shown like a project's, so a preset made from them lives with the project
     // rather than in the user's library.
-    bool from_project = boost::algorithm::iends_with(name, ".3mf") || is_gcode_file(name);
+
     if (m_type == Preset::TYPE_PRINT)
         cfg.option<ConfigOptionString >("print_settings_id", true)->value  = new_name;
     else if (m_type == Preset::TYPE_FILAMENT)
@@ -3383,6 +3444,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         cfg.option<ConfigOptionString>("printer_settings_id", true)->value = new_name;
     Preset &preset = this->load_preset(path, new_name, std::move(cfg), select == LoadAndSelect::Always);
     preset.is_external = true;
+    preset.project_overhang_fan_bands = project_fan_bands;
     preset.version = file_version;
     if (!filament_id.empty())
         preset.filament_id = filament_id;
@@ -3407,8 +3469,10 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         //we can not reach here
         preset.save(nullptr);
     }
-    if (&this->get_selected_preset() == &preset)
+    if (&this->get_selected_preset() == &preset) {
         this->get_edited_preset().is_external = true;
+        this->get_edited_preset().project_overhang_fan_bands = project_fan_bands;
+    }
 
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(", type %1% added a preset, name %2%, path %3%, is_system %4%, is_default %5% is_external %6%")%Preset::get_type_string(m_type) %preset.name %preset.file %preset.is_system %preset.is_default %preset.is_external;

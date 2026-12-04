@@ -60,6 +60,8 @@ CoolingBuffer::CoolingBuffer(GCode &gcodegen) : m_config(gcodegen.config()), m_g
 void CoolingBuffer::reset(const Vec3d &position)
 {
     m_belt_band_active = false;
+    m_relative_e_distances = m_config.use_relative_e_distances.value;
+    m_absolute_e = 0.;
     // BBS: add I and J axis to store center of arc
     m_current_pos.assign(7, 0.f);
     m_current_pos[0] = float(position.x());
@@ -116,6 +118,8 @@ struct CoolingLine
         // A G1/G2/G3 that deposits material, or the speed owner of a block of deposits. Used to place
         // the motion-local fan boundaries; it does not change how the line itself is emitted.
         TYPE_DEPOSIT                     = 1 << 28,
+        TYPE_WALL_FAN_START              = 1 << 29,
+        TYPE_WALL_FAN_END                = 1 << 30,
     };
 
     CoolingLine(unsigned int type, size_t  line_start, size_t  line_end) :
@@ -133,10 +137,12 @@ struct CoolingLine
     }
 
     size_t  type;
-    // ORCA: tiered overhang fan speed. For a TYPE_OVERHANG_FAN_START line: 0 for the plain
-    // `_OVERHANG` marker, 1..4 for the `_OVERHANG_<tier>` variants naming the overlap bracket.
-    // Everything else carries 0.
+    // 0 for a plain bridge request, 1..4 for a legacy bridge tier, or 1..5 for a wall tier.
     unsigned int overhang_tier = 0;
+    // Logical filament parsed once, shared by the timing and fan-emission passes.
+    unsigned int extruder_id = 0;
+    // Unlike TYPE_DEPOSIT, excludes speed owners and E-only recovery moves.
+    bool deposits_material = false;
     // Start of this line at the G-code snippet.
     size_t  line_start;
     // End of this line at the G-code snippet.
@@ -553,7 +559,7 @@ void CoolingBuffer::remember_motion_settings(const std::string &gcode)
 std::string CoolingBuffer::timer_setup(unsigned int extruder, const std::vector<float> &position) const
 {
     std::string setup = "T" + std::to_string(extruder) + '\n';
-    setup += m_config.use_relative_e_distances.value ? "M83\n" : "M82\n";
+    setup += m_relative_e_distances ? "M83\n" : "M82\n";
     std::vector<const std::pair<size_t, std::string> *> settings;
     for (const auto &[kind, setting] : m_motion_settings)
         settings.emplace_back(&setting);
@@ -562,7 +568,42 @@ std::string CoolingBuffer::timer_setup(unsigned int extruder, const std::vector<
         (setup += setting->second) += '\n';
     return setup + "G92 X" + float_to_string_decimal_point(position[0]) + " Y" + float_to_string_decimal_point(position[1]) + " Z" +
            float_to_string_decimal_point(position[2]) + " E" +
-           float_to_string_decimal_point(m_config.use_relative_e_distances.value ? 0. : position[3]) + '\n';
+           float_to_string_decimal_point(m_relative_e_distances ? 0. : position[3]) + '\n';
+}
+
+// Parse the logical filament, never the physical nozzle (H) of a Bambu change.
+// Leave the original command untouched; the parsed ID is only cooling metadata.
+static bool cooling_toolchange(std::string_view line, std::string_view prefix, unsigned int &filament)
+{
+    const auto parse_id = [&](std::string_view word) {
+        const auto result = std::from_chars(word.data(), word.data() + word.size(), filament);
+        return result.ec == std::errc{} && result.ptr == word.data() + word.size();
+    };
+    if (boost::starts_with(line, prefix)) {
+        const size_t end = line.find_first_of(" \t\r;", prefix.size());
+        return parse_id(line.substr(prefix.size(), end == std::string_view::npos ? end : end - prefix.size()));
+    }
+    if (!boost::starts_with(line, "M1020 ") && !boost::starts_with(line, "M1020\t"))
+        return false;
+    line.remove_prefix(6);
+    bool found = false;
+    while (!line.empty()) {
+        const size_t start = line.find_first_not_of(" \t\r");
+        if (start == std::string_view::npos || line[start] == ';')
+            break;
+        line.remove_prefix(start);
+        const size_t end = line.find_first_of(" \t\r;");
+        const std::string_view word = line.substr(0, end);
+        if (word.front() == 'S') {
+            if (found || !parse_id(word.substr(1)))
+                return false;
+            found = true;
+        }
+        if (end == std::string_view::npos)
+            break;
+        line.remove_prefix(end);
+    }
+    return found;
 }
 
 // Parse the layer G-code for the moves, which could be adjusted.
@@ -592,6 +633,8 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
     size_t            active_speed_modifier = size_t(-1);
     // ORCA: whether the fan will still be on the motion-local seam when the next folded move prints.
     bool              seam_anchor_open = false;
+    bool              wall_fan_region = false;
+    bool              fan_resume_pending = false;
 
     // Orca: Whether we had our first extrusion in this layer.
     bool layer_had_extrusion = false;
@@ -625,10 +668,15 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
         if (line.type) {
             // G0, G1 or G92
             // Parse the G-code line.
-            if (m_config.use_relative_e_distances.value)
+            if (m_relative_e_distances)
                 // Reset extruder accumulator before the copy, so a line without an E word does not repeat the last one.
-                current_pos[3] = 0.f;
+                current_pos[3] = (line.type & CoolingLine::TYPE_G92) ? float(m_absolute_e) : 0.f;
             std::vector<float> new_pos(current_pos);
+            if (line.type & (CoolingLine::TYPE_G2 | CoolingLine::TYPE_G3)) {
+                // I/J are move-local offsets, including an omitted (zero) offset.
+                new_pos[5] = current_pos[0];
+                new_pos[6] = current_pos[1];
+            }
             const char *c = sline.data() + 3;
             for (;;) {
                 // Skip whitespaces.
@@ -718,6 +766,8 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                 } else {
                     dxy2 = dif[0] * dif[0] + dif[1] * dif[1];
                 }
+                line.deposits_material = dif[3] > 0.f && dxy2 > 0.f &&
+                    (line.type & (CoolingLine::TYPE_G1 | CoolingLine::TYPE_G2 | CoolingLine::TYPE_G3)) != 0;
                 float dxyz2 = dxy2 + dif[2] * dif[2];
                 if (dxyz2 > 0.f) {
                     // Movement in xyz, calculate time from the xyz Euclidian distance.
@@ -766,72 +816,68 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                         if (line.type & CoolingLine::TYPE_EXTERNAL_BRIDGE_SEAM_FAN)
                             anchor |= CoolingLine::TYPE_EXTERNAL_BRIDGE_SEAM_FAN | CoolingLine::TYPE_DEPOSIT;
                         adjustment->lines.emplace_back(anchor, line.line_start, line.line_end);
+                        adjustment->lines.back().deposits_material = line.deposits_material;
                         seam_anchor_open = (line.type & CoolingLine::TYPE_EXTERNAL_BRIDGE_SEAM_FAN) != 0;
-                    } else if (seam_anchor_open && (line.type & CoolingLine::TYPE_DEPOSIT)) {
+                    } else if ((seam_anchor_open && (line.type & CoolingLine::TYPE_DEPOSIT)) ||
+                               ((wall_fan_region || fan_resume_pending) && line.deposits_material)) {
                         // Empty stand-in at the start of the deposit: the text stays where it is, only the
                         // fan boundary moves in front of it.
                         adjustment->lines.emplace_back(size_t(CoolingLine::TYPE_EXTERNAL_BRIDGE_SEAM_ANCHOR |
                                                               CoolingLine::TYPE_DEPOSIT),
                                                        line.line_start, line.line_start);
+                        adjustment->lines.back().deposits_material = line.deposits_material;
                         seam_anchor_open = false;
                     }
                     // Don't store this line.
                     line.type = 0;
                 }
             }
+            // Keep a separate absolute accumulator for M83 -> M82 switches. Relative
+            // deltas remain unaccumulated floats above, so tiny deposits do not disappear
+            // as the print grows. G92 resets the logical coordinate in either mode.
+            if (m_relative_e_distances && !(line.type & CoolingLine::TYPE_G92))
+                m_absolute_e += new_pos[3];
+            else
+                m_absolute_e = new_pos[3];
             current_pos = std::move(new_pos);
+        } else if (sline == "M82" || sline == "M83" || boost::starts_with(sline, "M82 ") ||
+                   boost::starts_with(sline, "M83 ")) {
+            m_relative_e_distances = sline[2] == '3';
+            if (!m_relative_e_distances)
+                current_pos[3] = float(m_absolute_e);
         } else if (boost::starts_with(sline, ";_EXTRUDE_END")) {
             line.type = CoolingLine::TYPE_EXTRUDE_END;
             active_speed_modifier = size_t(-1);
-        } else if (boost::starts_with(sline, m_toolchange_prefix)) {
-            unsigned int new_extruder = 0;
-            auto ret = std::from_chars(sline.data() + m_toolchange_prefix.size(), sline.data() + sline.size(), new_extruder);
-            if (std::errc::invalid_argument != ret.ec) {
-                // Only change extruder in case the number is meaningful. User could provide an out-of-range index through custom gcodes -
-                // those shall be ignored.
-                if (new_extruder < map_extruder_to_per_extruder_adjustment.size()) {
-                    if (new_extruder != current_extruder) {
-                        // Switch the tool.
-                        line.type        = CoolingLine::TYPE_SET_TOOL;
-                        current_extruder = new_extruder;
-                        adjustment       = &per_extruder_adjustments[map_extruder_to_per_extruder_adjustment[current_extruder]];
-                        changed_filament |= ! layer_had_extrusion;
-                    }
-                } else {
-                    // Only log the error in case of MM printer. Single extruder printers likely ignore any T anyway.
-                    if (map_extruder_to_per_extruder_adjustment.size() > 1)
-                        BOOST_LOG_TRIVIAL(error) << "CoolingBuffer encountered an invalid toolchange, maybe from a custom gcode: " << sline;
+        } else if (cooling_toolchange(sline, m_toolchange_prefix, line.extruder_id)) {
+            const unsigned int new_extruder = line.extruder_id;
+            // Custom G-code may name an absent filament. Never index it into the adjustment map.
+            if (std::find(m_extruder_ids.begin(), m_extruder_ids.end(), new_extruder) != m_extruder_ids.end()) {
+                if (new_extruder != current_extruder) {
+                    line.type        = CoolingLine::TYPE_SET_TOOL;
+                    current_extruder = new_extruder;
+                    adjustment       = &per_extruder_adjustments[map_extruder_to_per_extruder_adjustment[current_extruder]];
+                    changed_filament |= ! layer_had_extrusion;
                 }
+            } else if (m_extruder_ids.size() > 1) {
+                BOOST_LOG_TRIVIAL(error) << "CoolingBuffer encountered an invalid toolchange, maybe from a custom gcode: " << sline;
             }
         } else if (boost::starts_with(sline, ";_OVERHANG_FAN_START")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
             line.overhang_tier = 0; // ORCA: tiered overhang fan speed: the plain marker cools by the overhang fan speed.
         } else if (boost::starts_with(sline, ";_OVERHANG_FAN_END")) {
             line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
-        } else if (boost::starts_with(sline, ";_OVERHANG_1_4_FAN_END")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
-            line.overhang_tier = 1;
-        } else if (boost::starts_with(sline, ";_OVERHANG_2_4_FAN_END")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
-            line.overhang_tier = 2;
-        } else if (boost::starts_with(sline, ";_OVERHANG_3_4_FAN_END")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
-            line.overhang_tier = 3;
-        } else if (boost::starts_with(sline, ";_OVERHANG_4_4_FAN_END")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
-            line.overhang_tier = 4;
-        } else if (boost::starts_with(sline, ";_OVERHANG_1_4_FAN_START")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
-            line.overhang_tier = 1;
-        } else if (boost::starts_with(sline, ";_OVERHANG_2_4_FAN_START")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
-            line.overhang_tier = 2;
-        } else if (boost::starts_with(sline, ";_OVERHANG_3_4_FAN_START")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
-            line.overhang_tier = 3;
-        } else if (boost::starts_with(sline, ";_OVERHANG_4_4_FAN_START")) { // ORCA: tiered overhang fan speed
-            line.type = CoolingLine::TYPE_OVERHANG_FAN_START;
-            line.overhang_tier = 4;
+        } else if (boost::starts_with(sline, ";_OVERHANG_") && sline.size() > 12 &&
+                   sline[11] >= '1' && sline[11] <= '5') {
+            const std::string_view suffix = std::string_view(sline).substr(12);
+            if (boost::starts_with(suffix, "_5_FAN_START") || boost::starts_with(suffix, "_5_FAN_END")) {
+                line.type = suffix[7] == 'S' ? CoolingLine::TYPE_WALL_FAN_START : CoolingLine::TYPE_WALL_FAN_END;
+                line.overhang_tier = sline[11] - '0';
+                wall_fan_region = (line.type & CoolingLine::TYPE_WALL_FAN_START) != 0;
+            } else if (sline[11] <= '4' &&
+                       (boost::starts_with(suffix, "_4_FAN_START") || boost::starts_with(suffix, "_4_FAN_END"))) {
+                line.type = suffix[7] == 'S' ? CoolingLine::TYPE_OVERHANG_FAN_START : CoolingLine::TYPE_OVERHANG_FAN_END;
+                line.overhang_tier = sline[11] - '0';
+            }
         } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START;
         } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END")) { // ORCA: Add support for separate internal bridge fan speed control
@@ -862,8 +908,11 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                 (pos_P > 0) ? atof_decimal_point(sline.c_str() + pos_P + 1) * 0.001 : 0.);
         } else if (boost::starts_with(sline, ";_FORCE_RESUME_FAN_SPEED")) {
             line.type = CoolingLine::TYPE_FORCE_RESUME_FAN;
+            fan_resume_pending = true;
         }
 
+        if (line.deposits_material)
+            fan_resume_pending = false;
         if (line.type != 0) {
             // ORCA: a stored boundary line is seen by the emission, so it closes the seam run itself; a
             // stored travel does not, so the flag has to survive it. The marked line reopens the run.
@@ -1161,7 +1210,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
     // ORCA: tiered overhang fan speed, one value per overlap bracket of the overhang cooling activation,
     // in tier order 1_4..4_4. -1 (the default) leaves the bracket on the overhang fan speed; every other
     // value from 0 up is used as it is, the way an external bridge fan speed is.
-    int  tier_fan_speed[4]           = { -1, -1, -1, -1 };
+    int tier_fan_speed[4] = { -1, -1, -1, -1 };
+    int wall_fan_speeds[5] = { -1, -1, -1, -1, -1 };
     bool internal_bridge_fan_control= false; // ORCA: Add support for separate internal bridge fan speed control
     int  internal_bridge_fan_speed   = 0; // ORCA: Add support for separate internal bridge fan speed control
     bool supp_interface_fan_control= false;
@@ -1172,7 +1222,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
         &overhang_fan_control, &overhang_fan_speed,
         &overhang_bridge_fan_enabled, &overhang_role_gated, &internal_bridge_role_gated,
         &external_bridge_fan_control, &external_bridge_fan_speed,
-        &tier_fan_speed, // ORCA: tiered overhang fan speed
+        &tier_fan_speed, &wall_fan_speeds,
         &internal_bridge_fan_control, &internal_bridge_fan_speed,
         &supp_interface_fan_control, &supp_interface_fan_speed,
         &ironing_fan_control, &ironing_fan_speed
@@ -1186,6 +1236,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
         int additional_fan_speed_new = m_config.additional_cooling_fan_speed.get_at(config_index);
         int close_fan_the_first_x_layers = EXTRUDER_CONFIG(close_fan_the_first_x_layers);
         overhang_bridge_fan_enabled = EXTRUDER_CONFIG(enable_overhang_bridge_fan);
+        for (int &speed : wall_fan_speeds)
+            speed = -1;
         // Is the fan speed ramp enabled?
         int full_fan_speed_layer = EXTRUDER_CONFIG(full_fan_speed_layer);
         // ORCA: explicit per-filament first-layer override (-1 = disabled, 0-100 = forced PWM percent on layer 0).
@@ -1252,6 +1304,11 @@ std::string CoolingBuffer::apply_layer_cooldown(
             tier_fan_speed[1] = EXTRUDER_CONFIG(overhang_fan_speed_2_4);
             tier_fan_speed[2] = EXTRUDER_CONFIG(overhang_fan_speed_3_4);
             tier_fan_speed[3] = EXTRUDER_CONFIG(overhang_fan_speed_4_4);
+            wall_fan_speeds[0] = EXTRUDER_CONFIG(overhang_fan_speed_1_5);
+            wall_fan_speeds[1] = EXTRUDER_CONFIG(overhang_fan_speed_2_5);
+            wall_fan_speeds[2] = EXTRUDER_CONFIG(overhang_fan_speed_3_5);
+            wall_fan_speeds[3] = EXTRUDER_CONFIG(overhang_fan_speed_4_5);
+            wall_fan_speeds[4] = EXTRUDER_CONFIG(overhang_fan_speed_5_5);
             if (int(layer_id) >= close_fan_the_first_x_layers && int(layer_id) + 1 < full_fan_speed_layer) {
                 if (has_initial_layer_override && close_fan_the_first_x_layers == 0 && full_fan_speed_layer > 1) {
                     // ORCA: Option-B anchored ramp. When the first-layer override is configured and there's
@@ -1275,6 +1332,9 @@ std::string CoolingBuffer::apply_layer_cooldown(
                     for (int &tier_speed : tier_fan_speed)
                         if (tier_speed > 0)
                             tier_speed = std::clamp(int(anchor + t * (float(tier_speed) - anchor) + 0.5f), 0, 255);
+                    for (int &tier_speed : wall_fan_speeds)
+                        if (tier_speed > 0)
+                            tier_speed = std::clamp(int(anchor + t * (float(tier_speed) - anchor) + 0.5f), 0, 255);
                 } else {
                     // Ramp up the fan speed from close_fan_the_first_x_layers to full_fan_speed_layer.
                     float factor = float(int(layer_id + 1) - close_fan_the_first_x_layers) / float(full_fan_speed_layer - close_fan_the_first_x_layers);
@@ -1285,6 +1345,9 @@ std::string CoolingBuffer::apply_layer_cooldown(
                         external_bridge_fan_speed = std::clamp(int(float(external_bridge_fan_speed) * factor + 0.5f), 0, 255);
                     // ORCA: tiered overhang fan speed. Same ramp, 0 stays 0.
                     for (int &tier_speed : tier_fan_speed)
+                        if (tier_speed > 0)
+                            tier_speed = std::clamp(int(float(tier_speed) * factor + 0.5f), 0, 255);
+                    for (int &tier_speed : wall_fan_speeds)
                         if (tier_speed > 0)
                             tier_speed = std::clamp(int(float(tier_speed) * factor + 0.5f), 0, 255);
                 }
@@ -1378,6 +1441,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
     // overhang request, so it lives and dies with it and survives a tool change the same way the
     // request itself does; the speed it asks for is resolved per filament at the flush below.
     int overhang_tier_request = 0;
+    unsigned int wall_fan_tier = 0;
+    unsigned int wall_fan_tier_request = 0;
     // Whether an explicit external bridge fan speed took a bridge over anywhere in this layer. Only then
     // does a tool change resolve a role instead of writing the base speed, so a print that never uses the
     // new key keeps the tool change behaviour it had.
@@ -1387,13 +1452,20 @@ std::string CoolingBuffer::apply_layer_cooldown(
     // the next role, tool, belt or block boundary. The token never opens a bridge region, never sets the
     // layer's bridge state and never raises a role request: those stay with the start/end markers.
     bool seam_fan_active = false;
+    bool defer_wall_resume = false;
+    bool depositing_now = false;
     // Resolve the part cooling fan from the pending requests and write it when it changed. The order is
     // the one the deferred block below always had, with the motion-local seam between the belt mask and
     // the legacy roles. It is a lambda because a seam boundary has to be resolved before the deposit it
     // applies to prints, while every other request keeps being flushed after its own (textless) marker.
     const auto apply_fan_requests = [&]() {
+        // A macro may have changed hardware without updating our cache. Within a wall
+        // interval wait for a real deposit, after any following logical tool change.
+        if (defer_wall_resume && !depositing_now)
+            return;
+        const bool force_resume = fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN];
         const auto set_fan = [&](int speed) {
-            if (m_current_fan_speed != speed) {
+            if (force_resume || m_current_fan_speed != speed) {
                 new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, speed, part_cooling_fan_min_pwm);
                 m_current_fan_speed = speed;
             }
@@ -1413,6 +1485,9 @@ std::string CoolingBuffer::apply_layer_cooldown(
         } else if (external_bridge_fan_control && fan_speed_change_requests[CoolingLine::TYPE_EXTERNAL_BRIDGE_FAN_START]){ // ORCA: separate external bridge fan speed
             // An external bridge that took itself over outranks the overhang request its path also raised.
             set_fan(external_bridge_fan_speed);
+        } else if (wall_fan_tier != 0) {
+            const int speed = wall_fan_speeds[wall_fan_tier - 1];
+            set_fan(overhang_bridge_fan_enabled && speed >= 0 ? speed : m_fan_speed);
         } else if ((! layer_external_bridge_used || overhang_role_gated) &&
                    fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]){
             // ORCA: tiered overhang fan speed. The request names the bracket the open walls sit in; a
@@ -1433,18 +1508,19 @@ std::string CoolingBuffer::apply_layer_cooldown(
         else if (fan_speed_change_requests[CoolingLine::TYPE_IRONING_FAN_START]){
             set_fan(ironing_fan_speed);
         }
-        else if(fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN] && m_current_fan_speed != -1){
-            new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, m_current_fan_speed, part_cooling_fan_min_pwm);
-            fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN] = false;
-        }
         else {
             set_fan(m_fan_speed);
         }
+        fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN] = false;
+        defer_wall_resume = false;
         need_set_fan = false;
     };
 
     for (size_t line_index = 0; line_index < lines.size(); ++ line_index) {
         const CoolingLine *line = lines[line_index];
+        depositing_now = line->deposits_material;
+        if (depositing_now && defer_wall_resume)
+            need_set_fan = true;
         const char *line_start  = gcode.c_str() + line->line_start;
         const char *line_end    = gcode.c_str() + line->line_end;
         // ORCA: Until this layer's first external bridge takeover the overhang and internal bridge roles
@@ -1475,6 +1551,10 @@ std::string CoolingBuffer::apply_layer_cooldown(
         // move after it. A stand-in that only had to drop the annotation also ends an open run: it exists
         // because the generator marked a move this buffer does not deposit for, and the fan must not wait
         // for the next stored boundary. Everything else keeps the deferred resolution it always had.
+        if (line->deposits_material && wall_fan_tier != wall_fan_tier_request) {
+            wall_fan_tier = wall_fan_tier_request;
+            need_set_fan = true;
+        }
         const bool  seam_marked     = (line->type & CoolingLine::TYPE_EXTERNAL_BRIDGE_SEAM_FAN) != 0;
         const size_t seam_strip_only = CoolingLine::TYPE_EXTERNAL_BRIDGE_SEAM_ANCHOR | CoolingLine::TYPE_EXTERNAL_BRIDGE_SEAM_STRIP;
         if (seam_fan_active != seam_marked &&
@@ -1497,24 +1577,26 @@ std::string CoolingBuffer::apply_layer_cooldown(
                 need_set_fan = true;
             }
         }
+        if (line->deposits_material && need_set_fan)
+            apply_fan_requests();
         if (line->type & CoolingLine::TYPE_SET_TOOL) {
-            unsigned int new_extruder = 0;
-            auto ret = std::from_chars(line_start + m_toolchange_prefix.size(), line_end, new_extruder);
-            if (std::errc::invalid_argument != ret.ec) {
+            const unsigned int new_extruder = line->extruder_id;
+            {
                 if (new_extruder != m_current_extruder) {
                     // The requests belong to the generator's markers, which keep a role region open across a
                     // tool change, so they are left exactly as they are: only what the fan does with them
                     // changes with the filament. In a layer where an external bridge was taken over, resolve
                     // the role once for the new filament instead of writing the base speed and pulsing it
                     // through the region; every other layer keeps the old tool change behaviour.
-                    const bool roles_open = layer_external_bridge_used &&
+                    const bool roles_open = wall_fan_tier_request != 0 || wall_fan_tier != 0 || (layer_external_bridge_used &&
                         (fan_speed_change_requests[CoolingLine::TYPE_EXTERNAL_BRIDGE_FAN_START] ||
                          fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START] ||
-                         fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START]);
+                         fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START]));
                     m_current_extruder = new_extruder;
                     if (roles_open) {
                         change_extruder_set_fan(false, true);
-                        need_set_fan = true;
+                        // An empty wall interval must not activate its pending tier at a tool change.
+                        need_set_fan = wall_fan_tier != 0 || layer_external_bridge_used;
                     } else {
                         change_extruder_set_fan(true, true);
                         if (m_belt_band_active)
@@ -1523,6 +1605,19 @@ std::string CoolingBuffer::apply_layer_cooldown(
                 }
             }
             new_gcode.append(line_start, line_end - line_start);
+        } else if (line->type & CoolingLine::TYPE_WALL_FAN_START) {
+            // BEGIN describes the next wall deposits, not its feedrate owner or travel.
+            wall_fan_tier_request = line->overhang_tier;
+        } else if (line->type & CoolingLine::TYPE_WALL_FAN_END) {
+            wall_fan_tier_request = 0;
+            // Keep adjacent requests merged; an empty interval never acquired the fan.
+            const bool adjacent_start = line_index + 1 < lines.size() &&
+                (lines[line_index + 1]->type & CoolingLine::TYPE_WALL_FAN_START) &&
+                line_end == gcode.c_str() + lines[line_index + 1]->line_start;
+            if (wall_fan_tier != 0 && !adjacent_start) {
+                wall_fan_tier = 0;
+                need_set_fan = true;
+            }
         } else if (line->type & CoolingLine::TYPE_OVERHANG_FAN_START) {
             // ORCA: tiered overhang fan speed. The marker names the overlap bracket it opens. A bracket
             // whose key is a real value starts even when the plain overhang speed would not win the layer
@@ -1540,11 +1635,9 @@ std::string CoolingBuffer::apply_layer_cooldown(
                 overhang_tier_request = tier;
            }
         } else if (line->type & CoolingLine::TYPE_OVERHANG_FAN_END) {
-            // The marker closes the region the generator opened. Once the layer is under the feature it
-            // releases the request even when the filament printing the closing path could not have used the
-            // role (a request left open by a previous filament would otherwise outlive the region and
-            // outrank the layer fan); before that it keeps the condition it always had.
-            if ((layer_external_bridge_used || overhang_fan_control) &&
+            // A tiered END releases its acquired request even below the layer fan. Keep the
+            // pre-existing, untiered tool-change fallback unchanged when this feature is absent.
+            if ((overhang_tier_request != 0 || layer_external_bridge_used || overhang_fan_control) &&
                 fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]) {
                 fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START] = false;
             }
@@ -1613,9 +1706,9 @@ std::string CoolingBuffer::apply_layer_cooldown(
             }
             need_set_fan = true;
         } else if (line->type & CoolingLine::TYPE_FORCE_RESUME_FAN) {
-            // check if any fan speed change request is active
-            if (m_fan_speed != -1 && !std::any_of(fan_speed_change_requests.begin(), fan_speed_change_requests.end(), [](const std::pair<int, bool>& p) { return p.second; })){
+            if (m_fan_speed != -1) {
                 fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN] = true;
+                defer_wall_resume = wall_fan_tier_request != 0 || wall_fan_tier != 0;
                 need_set_fan = true;
             }
             if (m_additional_fan_speed != -1 && m_config.auxiliary_fan.value)

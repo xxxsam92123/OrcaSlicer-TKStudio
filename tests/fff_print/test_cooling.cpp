@@ -6,10 +6,14 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "test_helpers.hpp"
+#include "test_utils.hpp"
 
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <cstddef>
 #include <cstdlib>
 #include "libslic3r/ArcFitter.hpp"
@@ -18,6 +22,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/ExternalBridgeSourceKey.hpp"
 #include "libslic3r/GCode.hpp"
@@ -25,6 +30,7 @@
 #include "libslic3r/GCode/ExternalBridgeSeams.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCodeReader.hpp"
+#include "libslic3r/GCodeWriter.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -309,7 +315,9 @@ TEST_CASE("Arc fitting remains active with overhang fan control", "[Cooling][Reg
     config.set_key_value("fan_max_speed", new ConfigOptionFloats{20.0});
     config.set_key_value("fan_min_speed", new ConfigOptionFloats{20.0});
     config.set_key_value("overhang_fan_speed", new ConfigOptionInts{100});
-    config.set_key_value("overhang_fan_threshold", new ConfigOptionEnumsGeneric{Overhang_threshold_2_4});
+    // A uniform target over the former 25%+ range keeps the arc/transition control meaningful.
+    config.set_deserialize_strict({ { "overhang_fan_speed_2_5", 100 }, { "overhang_fan_speed_3_5", 100 },
+                                    { "overhang_fan_speed_4_5", 100 }, { "overhang_fan_speed_5_5", 100 } });
     config.set_key_value("layer_change_gcode", new ConfigOptionString{";TEST_LAYER=[layer_num]"});
 
     const auto has_arc_after_first_layer = [](const std::string &gcode) {
@@ -375,7 +383,9 @@ TEST_CASE("Overhang fan transitions do not depend on overhang speed", "[Cooling]
     config.set_key_value("fan_max_speed", new ConfigOptionFloats{20.0});
     config.set_key_value("fan_min_speed", new ConfigOptionFloats{20.0});
     config.set_key_value("overhang_fan_speed", new ConfigOptionInts{100});
-    config.set_key_value("overhang_fan_threshold", new ConfigOptionEnumsGeneric{Overhang_threshold_2_4});
+    // A uniform target over the former 25%+ range keeps the arc/transition control meaningful.
+    config.set_deserialize_strict({ { "overhang_fan_speed_2_5", 100 }, { "overhang_fan_speed_3_5", 100 },
+                                    { "overhang_fan_speed_4_5", 100 }, { "overhang_fan_speed_5_5", 100 } });
     config.set_key_value("layer_change_gcode", new ConfigOptionString{";TEST_LAYER_Z=[layer_z]"});
 
     const auto fan_commands = [](const std::string &gcode) {
@@ -992,18 +1002,18 @@ TEST_CASE("An explicit external bridge fan leaves internal bridges and overhang 
     CHECK(fan_histogram(external_30.extrusions, erBridgeInfill) == fan_histogram(reference.extrusions, erBridgeInfill));
 }
 
-// A sphere's overhang walls show the same: the wall that the deck only touches is cooled by the
-// overhang fan, whatever the external bridge fan says.
+// The sphere's overhang walls keep their ordinary-wall cooling when the external bridge fan changes.
 TEST_CASE("An explicit external bridge fan leaves a sphere's overhang walls on the overhang fan",
           "[Cooling][ExternalBridgeFan]")
 {
     DynamicPrintConfig reference_config = bridge_fan_config(80);
-    // 0% cools every outer and overhang wall, so the overhang fan shows on more than the bridges;
-    // the thicker layers keep the 100 mm sphere cheap to slice.
+    // Give all five ordinary-wall bands the same 80% target to isolate external bridge control.
     reference_config.set_deserialize_strict({
         { "initial_layer_print_height", 0.4 },
         { "layer_height",               0.4 },
-        { "overhang_fan_threshold",     "0%" },
+        { "overhang_fan_speed_1_5",     80 }, { "overhang_fan_speed_2_5", 80 },
+        { "overhang_fan_speed_3_5",     80 }, { "overhang_fan_speed_4_5", 80 },
+        { "overhang_fan_speed_5_5",     80 },
     });
     const SlicedPrint reference = slice_extrusions(TestMesh::sphere_50mm, reference_config);
 
@@ -1372,6 +1382,262 @@ static NativeGCode read_native_gcode(const std::string &text)
         position = to;
     });
     return native;
+}
+
+namespace {
+
+// Replace one layer's generated wall with an analytic fixture, then use the ordinary
+// Print exporter, including its perimeter traversal and cooling postprocessor.
+struct TierGeometryExport {
+    std::string gcode;
+    Vec2d translation;
+    double z;
+};
+
+static TierGeometryExport export_tier_geometry_wall(const ExPolygon &support, ExtrusionPath wall,
+                                                    const std::array<int, 5> &fans, bool arc_fitting = false,
+                                                    const DynamicPrintConfig &overrides = DynamicPrintConfig(),
+                                                    const std::vector<CurledLine> &curls = {})
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    config.set_deserialize_strict({
+        { "gcode_flavor", "marlin2" }, { "initial_layer_print_height", 0.2 }, { "layer_height", 0.2 },
+        { "enable_support", false }, { "raft_layers", 0 }, { "enable_overhang_speed", false },
+        { "slowdown_for_curled_perimeters", false }, { "enable_arc_fitting", arc_fitting ? "enabled" : "disabled" },
+        { "enable_overhang_bridge_fan", true }, { "external_bridge_fan_speed", -1 },
+        { "reduce_fan_stop_start_freq", true }, { "auxiliary_fan", false },
+        { "overhang_fan_speed_1_5", fans[0] }, { "overhang_fan_speed_2_5", fans[1] },
+        { "overhang_fan_speed_3_5", fans[2] }, { "overhang_fan_speed_4_5", fans[3] },
+        { "overhang_fan_speed_5_5", fans[4] },
+    });
+    config.apply(overrides);
+    Model model;
+    Print print;
+    init_print({ make_cube(20., 20., 1.) }, print, model, config);
+    print.process();
+    PrintObject *object = print.get_object(size_t(0));
+    REQUIRE(object->layer_count() >= 2);
+    Layer *below = object->get_layer(0);
+    Layer *target = object->get_layer(1);
+    REQUIRE(target->lower_layer == below);
+    below->lslices = { support };
+    below->curled_lines = curls;
+    wall.set_reverse();
+    ExtrusionEntityCollection island;
+    // The perimeter traversal flattens sortable islands into individual paths.
+    // The single path's no-reversal flag preserves the test's selected direction.
+    island.append(wall);
+    LayerRegion *region = target->get_region(0);
+    region->perimeters.clear();
+    region->fills.clear();
+    region->perimeters.append(island);
+
+    ScopedTemporaryFile output(".gcode");
+    print.export_gcode(output.string(), nullptr, nullptr, false);
+    std::ifstream stream(output.string(), std::ios::binary);
+    REQUIRE(stream.good());
+    const Vec2d translation = unscale(object->instances().front().shift) + print.get_plate_origin().head<2>();
+    return { std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()),
+             translation, target->print_z };
+}
+
+static ExPolygon tier_geometry_flat_support()
+{
+    return ExPolygon{ Point::new_scale(0., -4.), Point::new_scale(12., -4.),
+                      Point::new_scale(12., 0.), Point::new_scale(0., 0.) };
+}
+
+static ExtrusionPath tier_geometry_wall(std::initializer_list<Point3> points, float width = .50f)
+{
+    ExtrusionPath wall(erExternalPerimeter, .08, width, .20f);
+    wall.polyline.points.assign(points);
+    return wall;
+}
+
+struct TierGeometryMove {
+    Vec2d from;
+    Vec2d to;
+    Vec2d ij;
+    double e;
+    double feed;
+    int fan;
+    int command;
+};
+
+static std::vector<TierGeometryMove> tier_geometry_moves(const TierGeometryExport &output)
+{
+    std::vector<TierGeometryMove> moves;
+    Vec2d xy = Vec2d::Zero();
+    double e = 0., feed = 0., z = -1.;
+    int fan = 0;
+    bool relative_e = false;
+    NativeRole role = NativeRole::Other;
+    GCodeReader reader;
+    reader.parse_buffer(output.gcode, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
+        const std::string_view comment = line.comment();
+        if (comment.rfind("Z:", 0) == 0)
+            z = std::atof(std::string(comment.substr(2)).c_str());
+        if (comment.rfind("TYPE:", 0) == 0)
+            role = native_role_of(comment.substr(5));
+        if (line.cmd_is("M82") || line.cmd_is("M83")) {
+            relative_e = line.cmd_is("M83");
+            return;
+        }
+        float value = 0.f;
+        if (line.cmd_is("M106") || line.cmd_is("M107")) {
+            if (!line.has_value('P', value) || value == 0.f || value == 1.f)
+                fan = line.cmd_is("M106") && line.has_value('S', value) ? int(std::lround(double(value) * 100. / 255.)) : 0;
+            return;
+        }
+        const bool reset = line.cmd_is("G92");
+        const int command = line.cmd_is("G0") ? 0 : line.cmd_is("G1") ? 1 : line.cmd_is("G2") ? 2 : line.cmd_is("G3") ? 3 : -1;
+        if (command < 0 && !reset)
+            return;
+        Vec2d next = xy;
+        if (line.has_value('X', value)) next.x() = value;
+        if (line.has_value('Y', value)) next.y() = value;
+        if (line.has_value('F', value)) feed = value;
+        double deposit = 0.;
+        if (line.has_value('E', value)) {
+            if (!reset)
+                deposit = relative_e ? double(value) : double(value) - e;
+            e = value;
+        }
+        Vec2d ij = Vec2d::Zero();
+        if (line.has_value('I', value)) ij.x() = value;
+        if (line.has_value('J', value)) ij.y() = value;
+        if (!reset && command > 0 && deposit > 0. && ((next - xy).squaredNorm() > 0. || command >= 2) &&
+            role == NativeRole::OuterWall && std::abs(z - output.z) < .001)
+            moves.push_back({ xy - output.translation, next - output.translation, ij, deposit, feed, fan, command });
+        xy = next;
+    });
+    return moves;
+}
+
+static void check_tier_geometry_point(const Vec2d &actual, const Vec2d &expected)
+{
+    CAPTURE(actual.x(), actual.y(), expected.x(), expected.y());
+    CHECK_THAT((actual - expected).norm(), Catch::Matchers::WithinAbs(0., .002));
+}
+
+static void check_tier_geometry_segments(const std::vector<TierGeometryMove> &moves,
+                                         std::vector<Vec2d> points, std::vector<int> fans,
+                                         bool reverse, int command)
+{
+    if (reverse) {
+        std::reverse(points.begin(), points.end());
+        std::reverse(fans.begin(), fans.end());
+    }
+    CAPTURE(reverse);
+    REQUIRE(moves.size() == fans.size());
+    for (size_t i = 0; i < moves.size(); ++i) {
+        CAPTURE(i);
+        CHECK(moves[i].command == command);
+        check_tier_geometry_point(moves[i].from, points[i]);
+        check_tier_geometry_point(moves[i].to, points[i + 1]);
+        CHECK(moves[i].fan == fans[i]);
+    }
+}
+
+} // namespace
+
+TEST_CASE("A short wall switches fan at its physical support boundaries", "[Cooling][IndependentTierGeometry]")
+{
+    const bool reverse = GENERATE(false, true);
+    auto wall = tier_geometry_wall({ Point3::new_scale(4., -.25, 0.), Point3::new_scale(5., -.05, 0.) });
+    if (reverse) wall.reverse();
+    const ExPolygon support = tier_geometry_flat_support();
+    const auto control = tier_geometry_moves(export_tier_geometry_wall(support, wall, { -1, -1, -1, -1, -1 }));
+    check_tier_geometry_segments(control, { Vec2d(4., -.25), Vec2d(5., -.05) }, { 60 }, reverse, 1);
+    const auto moves = tier_geometry_moves(export_tier_geometry_wall(support, wall, { 37, 0, -1, -1, -1 }));
+    check_tier_geometry_segments(moves, { Vec2d(4., -.25), Vec2d(4.125, -.225), Vec2d(4.625, -.125), Vec2d(5., -.05) },
+                                 { 60, 37, 0 }, reverse, 1);
+}
+
+TEST_CASE("An off-center notch changes fan inside a short supported wall", "[Cooling][IndependentTierGeometry]")
+{
+    const bool reverse = GENERATE(false, true);
+    auto wall = tier_geometry_wall({ Point3::new_scale(4., -.25, 0.), Point3::new_scale(5.8, -.25, 0.) });
+    if (reverse) wall.reverse();
+    const ExPolygon support{ Point::new_scale(0., -4.), Point::new_scale(12., -4.),
+        Point::new_scale(12., 0.), Point::new_scale(4.58, 0.), Point::new_scale(4.58, -.8),
+        Point::new_scale(4.28, -.8), Point::new_scale(4.28, 0.), Point::new_scale(0., 0.) };
+    const auto control = tier_geometry_moves(export_tier_geometry_wall(support, wall, { -1, -1, -1, -1, -1 }));
+    check_tier_geometry_segments(control, { Vec2d(4., -.25), Vec2d(5.8, -.25) }, { 60 }, reverse, 1);
+    const auto moves = tier_geometry_moves(export_tier_geometry_wall(support, wall, { 37, 0, 43, 51, 66 }));
+    std::vector<Vec2d> points;
+    for (double x : { 4., 4.055, 4.155, 4.28, 4.405, 4.455, 4.58, 4.705, 4.805, 5.8 })
+        points.emplace_back(x, -.25);
+    check_tier_geometry_segments(moves, points, { 60, 37, 0, 43, 51, 43, 0, 37, 60 }, reverse, 1);
+}
+
+TEST_CASE("A fitted wall arc switches fan where its chord stays fully supported", "[Cooling][IndependentTierGeometry]")
+{
+    const bool reverse = GENERATE(false, true);
+    const Vec2d left(4.4, -.4), right(5.6, -.4), center(5., -1.2);
+    const Vec2d start = reverse ? right : left, end = reverse ? left : right;
+    auto wall = tier_geometry_wall({ Point3::new_scale(start.x(), start.y(), 0.), Point3::new_scale(end.x(), end.y(), 0.) });
+    wall.polyline.fitting_result = {{ 0, 1, reverse ? EMovePathType::Arc_move_ccw : EMovePathType::Arc_move_cw,
+        ArcSegment(Point::new_scale(center.x(), center.y()), scale_(1.), Point::new_scale(start.x(), start.y()),
+                   Point::new_scale(end.x(), end.y()), reverse ? ArcDirection::Arc_Dir_CCW : ArcDirection::Arc_Dir_CW) }};
+    const int command = reverse ? 3 : 2;
+    const ExPolygon support = tier_geometry_flat_support();
+    const auto control = tier_geometry_moves(export_tier_geometry_wall(support, wall, { -1, -1, -1, -1, -1 }, true));
+    check_tier_geometry_segments(control, { left, right }, { 60 }, reverse, command);
+    const auto moves = tier_geometry_moves(export_tier_geometry_wall(support, wall, { 37, -1, -1, -1, -1 }, true));
+    check_tier_geometry_segments(moves, { left, Vec2d(4.777795, -.225), Vec2d(5.222205, -.225), right },
+                                 { 60, 37, 60 }, reverse, command);
+    double deposited = 0.;
+    for (const auto &move : moves) {
+        check_tier_geometry_point(move.from + move.ij, center);
+        CHECK_THAT(move.feed, Catch::Matchers::WithinAbs(control.front().feed, .01));
+        deposited += move.e;
+    }
+    CHECK_THAT(deposited, Catch::Matchers::WithinAbs(control.front().e, .00003));
+}
+
+TEST_CASE("A tier change in a straight move preserves the fitted arc beside it", "[Cooling][IndependentTierGeometry]")
+{
+    const Vec2d a(4., -1.3), b(5., -.3), d(5., -.05), center(5., -1.3);
+    auto wall = tier_geometry_wall({ Point3::new_scale(a.x(), a.y(), 0.), Point3::new_scale(b.x(), b.y(), 0.),
+                                      Point3::new_scale(d.x(), d.y(), 0.) });
+    wall.polyline.fitting_result = {{ 0, 1, EMovePathType::Arc_move_cw,
+        ArcSegment(Point::new_scale(center.x(), center.y()), scale_(1.), Point::new_scale(a.x(), a.y()),
+                   Point::new_scale(b.x(), b.y()), ArcDirection::Arc_Dir_CW) },
+        { 1, 2, EMovePathType::Linear_move, {} }};
+    const ExPolygon support = tier_geometry_flat_support();
+    const auto control = tier_geometry_moves(export_tier_geometry_wall(support, wall, { -1, -1, -1, -1, -1 }, true));
+    REQUIRE(control.size() == 2);
+    REQUIRE(control.front().command == 2);
+    REQUIRE(control.back().command == 1);
+    check_tier_geometry_point(control.front().from, a);
+    check_tier_geometry_point(control.front().to, b);
+    check_tier_geometry_point(control.back().to, d);
+    const auto moves = tier_geometry_moves(export_tier_geometry_wall(support, wall, { 37, 0, -1, -1, -1 }, true));
+    REQUIRE_FALSE(moves.empty());
+    CHECK(moves.front().command == 2);
+    check_tier_geometry_point(moves.front().from, a);
+    check_tier_geometry_point(moves.front().to, b);
+    check_tier_geometry_point(moves.front().ij, control.front().ij);
+    CHECK_THAT(moves.front().e, Catch::Matchers::WithinAbs(control.front().e, .00001));
+    CHECK_THAT(moves.front().feed, Catch::Matchers::WithinAbs(control.front().feed, .01));
+    CHECK(moves.front().fan == 60);
+    const std::vector<TierGeometryMove> straight(moves.begin() + 1, moves.end());
+    check_tier_geometry_segments(straight, { b, Vec2d(5., -.225), Vec2d(5., -.125), d }, { 60, 37, 0 }, false, 1);
+}
+
+TEST_CASE("A parallel wall at a shared boundary uses the heavier fan tier", "[Cooling][IndependentTierGeometry]")
+{
+    const auto band = GENERATE(size_t(0), size_t(1), size_t(2), size_t(3), size_t(4));
+    const int side = GENERATE(-1, 0, 1);
+    CAPTURE(band, side);
+    constexpr std::array<double, 5> boundaries{ -.189, -.105, 0., .105, .189 };
+    constexpr std::array<int, 5> fans{ 37, 0, 43, 51, 66 };
+    const double y = boundaries[band] + side * .002;
+    const auto wall = tier_geometry_wall({ Point3::new_scale(4., y, 0.), Point3::new_scale(5., y, 0.) }, .42f);
+    const auto moves = tier_geometry_moves(export_tier_geometry_wall(tier_geometry_flat_support(), wall, fans));
+    const int fan = side < 0 ? (band == 0 ? 60 : fans[band - 1]) : fans[band];
+    check_tier_geometry_segments(moves, { Vec2d(4., y), Vec2d(5., y) }, { fan }, false, 1);
 }
 
 template<typename T, size_t N>
@@ -1888,6 +2154,8 @@ TEST_CASE("Ordinary overhang walls touching an external bridge use its fan speed
         { "detect_overhang_wall",                true },
         { "enable_support",                      false },
         { "overhang_wall_overlap",               "0%" },
+        // The frozen seam windows are unsupported walls. Give that band the original test target.
+        { "overhang_fan_speed_5_5",              overhang_fan_percent },
         // Grid cells would add their own seam walls; this case is the ordinary single bridge.
         { "external_bridge_grid_enable",         false },
         // Half of the ~0.6 mm overlap base grows the bridge over the innermost wall's centre line,
@@ -1940,7 +2208,7 @@ TEST_CASE("Ordinary overhang walls touching an external bridge use its fan speed
     CHECK(windows.seam_widths   == std::vector<double>{ 0.4 });
     CHECK(windows.bridge_widths == std::vector<double>{ 0.4 });
 
-    // -1 keeps the old behaviour: the bridge inherits the overhang fan, and so does every wall.
+    // Bridge -1 uses the legacy bridge fallback. The fixture sets the same target for unsupported walls.
     CHECK(windows.bridge_fans      == std::vector<int>{ expected });
     CHECK(windows.bridge_lane_fans == std::vector<int>{ expected });
     // The walls the bridge covers end to end take its fan, on both sides of the print.
@@ -2927,16 +3195,21 @@ TEST_CASE("A tier region hands over at a tool change with the next filament's ke
     CHECK(fan_percents(cooled) == std::vector<int>{ 60, 30, 45, 60 });
 }
 
-// End to end: one sphere crosses every bracket the 10% threshold activates, so its overhang walls
-// step through the tier speeds instead of sitting on the single overhang fan speed.
+// End to end: the sphere crosses several ordinary-wall bands with different targets.
 TEST_CASE("Tier speeds reach their brackets on a sphere's overhang walls", "[Cooling][TierFan]")
 {
     DynamicPrintConfig reference_config = bridge_fan_config(80);
-    reference_config.set_deserialize_strict({ { "overhang_fan_threshold", "10%" } });
+    const std::string generator = GENERATE(std::string("classic"), std::string("arachne"));
+    const bool overhang_speed = GENERATE(false, true);
+    CAPTURE(generator, overhang_speed);
+    reference_config.set_deserialize_strict({ { "overhang_fan_threshold", "10%" }, { "wall_generator", generator },
+                                              { "enable_overhang_speed", overhang_speed } });
     const SlicedPrint reference = slice_extrusions(TestMesh::sphere_50mm, reference_config);
 
     DynamicPrintConfig config = reference_config;
-    set_overhang_tier_fan_speeds(config, 70, 60, 50, 40);
+    config.set_deserialize_strict({ { "overhang_fan_speed_1_5", 70 }, { "overhang_fan_speed_2_5", 65 },
+                                    { "overhang_fan_speed_3_5", 50 }, { "overhang_fan_speed_4_5", 45 },
+                                    { "overhang_fan_speed_5_5", 40 } });
     const SlicedPrint tiered = slice_extrusions(TestMesh::sphere_50mm, config);
 
     // The walls the overhang channel marks ride more roles than the preview names Overhang wall:
@@ -2960,17 +3233,16 @@ TEST_CASE("Tier speeds reach their brackets on a sphere's overhang walls", "[Coo
     // A tier cut splits a path at the bracket boundary it steps over, so the tiered print can carry
     // a few more depositing moves than the reference. It may never lose one.
     REQUIRE(tiered_walls.moves >= reference_walls.moves);
-    // Without the keys every wall the threshold activates cools at the overhang fan; the walls it
-    // does not activate keep the layer fan.
-    CHECK(reference_walls.fans == std::vector<int>{ 60, 80 });
+    // All five defaults follow the layer fan, whatever the legacy wall threshold says.
+    CHECK(reference_walls.fans == std::vector<int>{ 60 });
     // With them the walls cool at tier speeds only, and a sphere spans more than one bracket.
     CHECK(tiered_walls.fans.size() >= 2);
     for (int fan : tiered_walls.fans)
-        CHECK((fan == 40 || fan == 50 || fan == 60 || fan == 70));
+        CHECK((fan == 40 || fan == 45 || fan == 50 || fan == 60 || fan == 65 || fan == 70));
     // The markers are for the cooling buffer only: none of them survives into the G-code. The base
     // flow's ;_OVERHANG_WALL seam annotations are not tier markers and stay.
-    for (int tier : { 1, 2, 3, 4 }) {
-        const std::string marker = ";_OVERHANG_" + std::to_string(tier) + "_4_FAN_";
+    for (int tier : { 1, 2, 3, 4, 5 }) {
+        const std::string marker = ";_OVERHANG_" + std::to_string(tier) + "_5_FAN_";
         CHECK(tiered.gcode.find(marker) == std::string::npos);
     }
 }
@@ -2984,10 +3256,28 @@ TEST_CASE("The default tier keys leave the print byte for byte", "[Cooling][Tier
     const SlicedPrint reference = slice_extrusions(TestMesh::sphere_50mm, reference_config);
 
     DynamicPrintConfig config = reference_config;
-    set_overhang_tier_fan_speeds(config, -1, -1, -1, -1);
+    config.set_deserialize_strict({ { "overhang_fan_speed_1_5", -1 }, { "overhang_fan_speed_2_5", -1 },
+                                    { "overhang_fan_speed_3_5", -1 }, { "overhang_fan_speed_4_5", -1 },
+                                    { "overhang_fan_speed_5_5", -1 } });
     const SlicedPrint inherited = slice_extrusions(TestMesh::sphere_50mm, config);
 
     CHECK(inherited.gcode == reference.gcode);
+
+    // With the switch off even a zero or a below-layer request must leave the entire command stream alone.
+    const auto without_config = [](std::string gcode) {
+        constexpr std::string_view end_tag = "; CONFIG_BLOCK_END";
+        for (size_t begin = gcode.find("; CONFIG_BLOCK_START"); begin != std::string::npos;
+             begin = gcode.find("; CONFIG_BLOCK_START", begin)) {
+            const size_t end = gcode.find(end_tag, begin);
+            REQUIRE(end != std::string::npos);
+            gcode.erase(begin, end + end_tag.size() - begin);
+        }
+        return gcode;
+    };
+    config.set_deserialize_strict({ { "enable_overhang_bridge_fan", false } });
+    const SlicedPrint disabled = slice_extrusions(TestMesh::sphere_50mm, config);
+    config.set_deserialize_strict({ { "overhang_fan_speed_1_5", 23 }, { "overhang_fan_speed_5_5", 0 } });
+    CHECK(without_config(slice_extrusions(TestMesh::sphere_50mm, config).gcode) == without_config(disabled.gcode));
 }
 
 // An external bridge keeps its own speed whatever the tier keys say: the bridge channel outranks
@@ -3006,4 +3296,575 @@ TEST_CASE("An external bridge keeps its own speed over the tier keys", "[Cooling
     CHECK(fans_of_role(with_tiers.extrusions, erBridgeInfill).fans == std::vector<int>{ 30 });
     CHECK(fans_of_role(with_tiers.extrusions, erBridgeInfill).fans ==
           fans_of_role(without_tiers.extrusions, erBridgeInfill).fans);
+}
+
+// Exercise the same user setting with the old key until the five-band schema is available.
+TEST_CASE("A mild overhang fan speed reaches ordinary walls with the old threshold set to 95 percent",
+          "[Cooling][TierFan][IndependentTierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    config.set_deserialize_strict({ { "overhang_fan_threshold", "95%" } });
+    const char *key = print_config_def.has("overhang_fan_speed_1_5") ?
+        "overhang_fan_speed_1_5" : "overhang_fan_speed_1_4";
+    config.set_deserialize_strict({ { key, 37 } });
+
+    const SlicedPrint sliced = slice_extrusions(TestMesh::sphere_50mm, config);
+    const RoleFans inner = fans_of_role(sliced.extrusions, erPerimeter);
+    const RoleFans outer = fans_of_role(sliced.extrusions, erExternalPerimeter);
+    REQUIRE(inner.moves + outer.moves > 0);
+    std::vector<int> fans = inner.fans;
+    fans.insert(fans.end(), outer.fans.begin(), outer.fans.end());
+    CHECK(std::count(fans.begin(), fans.end(), 37) > 0);
+}
+
+TEST_CASE("A minus one overhang band follows the ordinary layer fan", "[Cooling][TierFan][IndependentTierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    const bool has_five_bands = print_config_def.has("overhang_fan_speed_2_5");
+    const char *key = has_five_bands ? "overhang_fan_speed_2_5" : "overhang_fan_speed_2_4";
+    const std::string marker = has_five_bands ? ";_OVERHANG_2_5_FAN_" : ";_OVERHANG_2_4_FAN_";
+    config.set_deserialize_strict({ { key, -1 } });
+
+    const std::string cooled = cool_layer(config,
+        "G1 X10 Y10 F3000\n" + marker + "START\n" +
+        "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n" + marker + "END\n" +
+        "G1 X30 Y10 E1 F1300 ;_EXTRUDE_SET_SPEED\n", 5, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y10") == 60);
+    CHECK(seam_fan_in_force_at(cooled, "X30 Y10") == 60);
+    CHECK(cooled.find(marker) == std::string::npos);
+}
+
+TEST_CASE("The two most severe overhang bands can independently run below the layer fan and at zero",
+          "[Cooling][TierFan][IndependentTierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    const bool has_five_bands = print_config_def.has("overhang_fan_speed_5_5");
+    const std::string fourth = has_five_bands ? ";_OVERHANG_4_5_FAN_" : ";_OVERHANG_4_4_FAN_";
+    const std::string fifth  = has_five_bands ? ";_OVERHANG_5_5_FAN_" : fourth;
+    if (has_five_bands) {
+        config.set_deserialize_strict({ { "overhang_fan_speed_4_5", 31 }, { "overhang_fan_speed_5_5", 0 } });
+    } else {
+        // The original band gives both depositions the same speed.
+        config.set_deserialize_strict({ { "overhang_fan_speed_4_4", 31 } });
+    }
+
+    const std::string cooled = cool_layer(config,
+        "G1 X10 Y10 F3000\n" + fourth + "START\n" +
+        "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n" + fourth + "END\n" + fifth + "START\n" +
+        "G1 X20 Y20 E1 F1300 ;_EXTRUDE_SET_SPEED\n" + fifth + "END\n" +
+        "G1 X30 Y20 E1.5 F1400 ;_EXTRUDE_SET_SPEED\n", 5, 1);
+    INFO("cooled layer\n" << cooled);
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y10") == 31);
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y20") == 0);
+    CHECK(seam_fan_in_force_at(cooled, "X30 Y20") == 60);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60, 31, 0, 60 });
+    CHECK(cooled.find(fourth) == std::string::npos);
+    CHECK(cooled.find(fifth) == std::string::npos);
+}
+
+TEST_CASE("Wall fan tiers follow both layer ramps, but zero is still off", "[Cooling][TierFan][IndependentTierFan]")
+{
+    const int anchor = GENERATE(-1, 30);
+    CAPTURE(anchor);
+    DynamicPrintConfig config = bridge_fan_config(80);
+    config.set_deserialize_strict({ { "full_fan_speed_layer", 4 }, { "initial_layer_fan_speed", anchor },
+                                    { "overhang_fan_speed_1_5", 15 }, { "overhang_fan_speed_3_5", 0 },
+                                    { "part_cooling_fan_min_pwm", 5 } });
+    const std::string layer =
+        "G1 X10 Y10 F3000\n"
+        ";_OVERHANG_1_5_FAN_START\nG1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n;_OVERHANG_1_5_FAN_END\n"
+        ";_OVERHANG_2_5_FAN_START\nG1 X20 Y20 E1 F1300 ;_EXTRUDE_SET_SPEED\n;_OVERHANG_2_5_FAN_END\n"
+        ";_OVERHANG_3_5_FAN_START\nG1 X30 Y20 E1.5 F1400 ;_EXTRUDE_SET_SPEED\n;_OVERHANG_3_5_FAN_END\n"
+        "G1 X30 Y30 E2 F1500 ;_EXTRUDE_SET_SPEED\n";
+    const std::string cooled = cool_layer(config, layer, 1, 1);
+    INFO(cooled);
+    const int layer_fan = anchor < 0 ? 30 : 40;
+    const int tier_fan  = anchor < 0 ? 8 : 25;
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y10") == tier_fan);
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y20") == layer_fan);
+    CHECK(seam_fan_in_force_at(cooled, "X30 Y20") == 0);
+    CHECK(seam_fan_in_force_at(cooled, "X30 Y30") == layer_fan);
+    CHECK(fan_percents(cooled) == std::vector<int>{ layer_fan, tier_fan, layer_fan, 0, layer_fan });
+    if (anchor >= 0)
+        CHECK(fan_percents(cool_layer(config, layer, 0, 1)) == std::vector<int>{ anchor });
+    config.set_deserialize_strict({ { "close_fan_the_first_x_layers", 2 } });
+    CHECK(fan_percents(cool_layer(config, layer, 1, 1)) == std::vector<int>{ 0 });
+}
+
+TEST_CASE("An open wall tier is resolved for the filament at each tool change", "[Cooling][TierFan][IndependentTierFan]")
+{
+    const int mode = GENERATE(0, 1, 2);
+    CAPTURE(mode);
+    DynamicPrintConfig config = two_filament_fan_config("-1,-1", mode == 2 ? "1,0" : "1,1");
+    config.set_deserialize_strict({ { "overhang_fan_speed_3_5", mode == 1 ? "23,-1" : "23,41" } });
+    const std::string cooled = cool_layer(config,
+        "G1 X10 Y10 F3000\n;_OVERHANG_3_5_FAN_START\n"
+        "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\nT1\n"
+        "G1 X20 Y20 E1 F1300 ;_EXTRUDE_SET_SPEED\nT0\n"
+        "G1 X30 Y20 E1.5 F1400 ;_EXTRUDE_SET_SPEED\n;_OVERHANG_3_5_FAN_END\n"
+        "G1 X30 Y30 E2 F1500 ;_EXTRUDE_SET_SPEED\n", 5, 2);
+    INFO(cooled);
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y10") == 23);
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y20") == (mode == 0 ? 41 : 60));
+    CHECK(seam_fan_in_force_at(cooled, "X30 Y20") == 23);
+    CHECK(seam_fan_in_force_at(cooled, "X30 Y30") == 60);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60, 23, mode == 0 ? 41 : 60, 23, 60 });
+}
+
+TEST_CASE("External bridge, seam and belt override an ordinary wall tier only where active",
+          "[Cooling][TierFan][IndependentTierFan]")
+{
+    DynamicPrintConfig config = bridge_fan_config(80);
+    config.set_deserialize_strict({ { "overhang_fan_speed_2_5", 42 }, { "external_bridge_fan_speed", 30 } });
+    const std::string cooled = cool_layer(config,
+        "G1 X10 Y10 F3000\n;_OVERHANG_2_5_FAN_START\n"
+        "G1 X20 Y10 E0.5 F1200 ;_EXTRUDE_SET_SPEED\n;_EXTERNAL_BRIDGE_FAN_START\n"
+        "G1 X20 Y20 E1 F1300 ;_EXTRUDE_SET_SPEED\n;_EXTERNAL_BRIDGE_FAN_END\n"
+        "G1 X30 Y20 E1.5 F1400 ;_EXTRUDE_SET_SPEED\n"
+        "G1 X30 Y30 E2 F1500 ;_EXTRUDE_SET_SPEED ;_EXTERNAL_BRIDGE_SEAM_FAN\n"
+        "G1 X40 Y30 E2.5 F1600 ;_EXTRUDE_SET_SPEED\n;_BELT_BAND_START\n"
+        "G1 X40 Y40 E3 F1700 ;_EXTRUDE_SET_SPEED\n;_BELT_BAND_END\n"
+        "G1 X50 Y40 E3.5 F1800 ;_EXTRUDE_SET_SPEED\n;_OVERHANG_2_5_FAN_END\n"
+        ";_OVERHANG_WALL user comment\nG1 X50 Y50 E4 F1900 ;_EXTRUDE_SET_SPEED\n", 5, 1);
+    INFO(cooled);
+    CHECK(fan_percents(cooled) == std::vector<int>{ 60, 42, 30, 42, 30, 42, 0, 42, 60 });
+    CHECK(seam_fan_in_force_at(cooled, "X20 Y20") == 30);
+    CHECK(seam_fan_in_force_at(cooled, "X30 Y30") == 30);
+    CHECK(seam_fan_in_force_at(cooled, "X40 Y40") == 0);
+    CHECK(seam_fan_in_force_at(cooled, "X50 Y40") == 42);
+    CHECK(cooled.find("_5_FAN_") == std::string::npos);
+    CHECK(cooled.find("_EXTERNAL_BRIDGE_") == std::string::npos);
+    CHECK(cooled.find(";_OVERHANG_WALL user comment\n") != std::string::npos);
+}
+
+// Real speed blocks have a separate F owner. Keep the fixture's F values distinct so
+// the cooling pass cannot suppress a probe through its duplicate-feedrate path.
+static const char *review_layer_start = ";Z:1.2\nM83\nG1 X10 Y10 F3000\n";
+
+static std::string review_deposit(int x, int feedrate)
+{
+    return "G1 F" + std::to_string(feedrate) + " ;_EXTRUDE_SET_SPEED\nG1 X" + std::to_string(x) +
+           " E0.5\n;_EXTRUDE_END\n";
+}
+
+// Replay the actual part-fan commands before each G1 with XY motion and positive delta E.
+// These fixtures have no auxiliary fan commands. First prove that the intended deposits
+// survived cooling, so a travel, E-only command or dropped probe cannot satisfy a fan check.
+static void check_review_deposit_fans(const std::string &cooled, const std::vector<std::pair<int, int>> &expected)
+{
+    INFO("cooled layer\n" << cooled);
+    const NativeGCode native = read_native_gcode(cooled);
+    REQUIRE(native.layers.size() == 1);
+    const auto &moves = native.layers.front().moves;
+    REQUIRE(moves.size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto [deposit_x, expected_fan] = expected[i];
+        CAPTURE(deposit_x);
+        CHECK_THAT(moves[i].to.x(), Catch::Matchers::WithinAbs(double(deposit_x), 0.0001));
+        CHECK(moves[i].fan == expected_fan);
+    }
+}
+
+TEST_CASE("Wall cooling follows the logical filament of a Bambu toolchange",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const bool bbl = GENERATE(false, true);
+    CAPTURE(bbl);
+    DynamicPrintConfig config = two_filament_fan_config("-1,-1");
+    config.set_deserialize_strict({ { "overhang_fan_speed_3_5", "23,41" }, { "manual_filament_change", false },
+                                    { "gcode_flavor", "marlin" }, { "use_relative_e_distances", true },
+                                    { "auxiliary_fan", false } });
+    CoolingTestGCode gcodegen(config, 2);
+    GCodeWriter &writer = gcodegen.writer();
+    writer.set_is_bbl_machine(bbl);
+    CoolingBuffer buffer(gcodegen);
+    buffer.set_current_extruder(0, 0);
+
+    // In the Bambu arm H stays on nozzle 0 while S changes. Use the real writer and do
+    // not supply a T fallback; the plain-T arm exercises the same cooling with a known toolchange.
+    const std::string to_second = writer.toolchange(1, 0);
+    const std::string to_first  = writer.toolchange(0, 0);
+    REQUIRE_THAT("\n" + to_second, Catch::Matchers::ContainsSubstring(bbl ? "\nM1020 S1 H0" : "\nT1"));
+    REQUIRE_THAT("\n" + to_first, Catch::Matchers::ContainsSubstring(bbl ? "\nM1020 S0 H0" : "\nT0"));
+    if (bbl) {
+        REQUIRE(("\n" + to_second).find("\nT") == std::string::npos);
+        REQUIRE(("\n" + to_first).find("\nT") == std::string::npos);
+    }
+
+    const std::string layer = std::string(review_layer_start) + ";_OVERHANG_3_5_FAN_START\n" +
+        review_deposit(11, 1100) + to_second + review_deposit(12, 1200) +
+        to_first + review_deposit(13, 1300) + ";_OVERHANG_3_5_FAN_END\n" + review_deposit(14, 1400);
+    INFO("X12 must use logical filament 1, not nozzle 0 or the previous filament; X13 switches back");
+    check_review_deposit_fans(buffer.process_layer(std::string(layer), 5, true),
+                             { { 11, 23 }, { 12, 41 }, { 13, 23 }, { 14, 60 } });
+}
+
+TEST_CASE("Ending a legacy bridge tier releases the fan to the layer and then to the internal bridge",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const int old_tier = GENERATE(-1, 0);
+    CAPTURE(old_tier);
+    DynamicPrintConfig config = bridge_fan_config(40);
+    set_overhang_tier_fan_speeds(config, -1, -1, -1, old_tier);
+    config.set_deserialize_strict({ { "external_bridge_fan_speed", -1 }, { "internal_bridge_fan_speed", 25 },
+                                    { "overhang_fan_speed_1_5", -1 }, { "overhang_fan_speed_2_5", -1 },
+                                    { "overhang_fan_speed_3_5", -1 }, { "overhang_fan_speed_4_5", -1 },
+                                    { "overhang_fan_speed_5_5", -1 }, { "gcode_flavor", "marlin" },
+                                    { "use_relative_e_distances", true },
+                                    { "auxiliary_fan", false } });
+
+    // -1 is the control: the legacy unified 40% does not win against a 60% layer.
+    // A real old tier of 0 does win, but only for X12, not the unmarked wall at X13 or the internal bridge at X14.
+    const std::string layer = review_layer_start + review_deposit(11, 1100) +
+        ";_EXTERNAL_BRIDGE_FAN_START\n;_OVERHANG_4_4_FAN_START\n" + review_deposit(12, 1200) +
+        ";_OVERHANG_4_4_FAN_END\n;_EXTERNAL_BRIDGE_FAN_END\n" + review_deposit(13, 1300) +
+        ";_INTERNAL_BRIDGE_FAN_START\n" + review_deposit(14, 1400) + ";_INTERNAL_BRIDGE_FAN_END\n" +
+        review_deposit(15, 1500);
+    INFO("X13 is the layer-fan wall; X14 is the 25% internal bridge; neither may inherit the closed legacy request");
+    check_review_deposit_fans(cool_layer(config, layer, 5, 1),
+                             { { 11, 60 }, { 12, old_tier < 0 ? 60 : old_tier }, { 13, 60 }, { 14, 25 }, { 15, 60 } });
+}
+
+TEST_CASE("Toolchange fan resume restores an unchanged open wall tier after the macro turns the fan off",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const bool resume_before_tool = GENERATE(false, true);
+    const bool macro_turns_fan_off = GENERATE(false, true);
+    CAPTURE(resume_before_tool, macro_turns_fan_off);
+    DynamicPrintConfig config = two_filament_fan_config("-1,-1");
+    config.set_deserialize_strict({ { "overhang_fan_speed_3_5", "23,23" }, { "manual_filament_change", false },
+                                    { "gcode_flavor", "marlin" }, { "use_relative_e_distances", true },
+                                    { "auxiliary_fan", false } });
+
+    // Equal tiers keep the cached request unchanged. A plain T1 isolates this from M1020 parsing.
+    const char *change = resume_before_tool ? ";_FORCE_RESUME_FAN_SPEED\nT1\n" : "T1\n;_FORCE_RESUME_FAN_SPEED\n";
+    const std::string layer = std::string(review_layer_start) + ";_OVERHANG_3_5_FAN_START\n" +
+        review_deposit(11, 1100) + (macro_turns_fan_off ? "M106 P1 S0\n" : "") + change +
+        review_deposit(12, 1200) + ";_OVERHANG_3_5_FAN_END\n" + review_deposit(13, 1300);
+    const std::string cooled = cool_layer(config, layer, 5, 2);
+    if (macro_turns_fan_off)
+        REQUIRE_THAT(cooled, Catch::Matchers::ContainsSubstring("\nM106 P1 S0"));
+    INFO("X12 must start at 23% even after the macro's M106 P1 S0, before the tier ends at X13");
+    check_review_deposit_fans(cooled, { { 11, 23 }, { 12, 23 }, { 13, 60 } });
+}
+
+TEST_CASE("A wall tier waits for a depositing move and never pulses for a non-depositing region",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const bool tagged = GENERATE(false, true);
+    const bool region_deposits = GENERATE(false, true);
+    CAPTURE(tagged, region_deposits);
+    DynamicPrintConfig config = bridge_fan_config(40);
+    config.set_deserialize_strict({ { "overhang_fan_speed_2_5", 42 }, { "external_bridge_fan_speed", -1 },
+                                    { "gcode_flavor", "marlin" }, { "use_relative_e_distances", true },
+                                    { "auxiliary_fan", false } });
+
+    // The speed-only owner, travel, a 0.001 mm move with E rounded to 0, and the E-only
+    // unretract are not deposits. Only X13 (when present) may take the tier, never X14.
+    const std::string layer = review_layer_start + review_deposit(11, 1100) + "G1 E-0.5 F1801\n" +
+        (tagged ? ";_OVERHANG_2_5_FAN_START\n" : "") +
+        "G1 F1802 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n"
+        "G1 X12 Y10 F1803\nG1 X12.001 Y10 E0 F1804\nG1 E0.5 F1805\n" +
+        (region_deposits ? review_deposit(13, 1300) : std::string()) +
+        (tagged ? ";_OVERHANG_2_5_FAN_END\n" : "") + review_deposit(14, 1400);
+    const std::string cooled = cool_layer(config, layer, 5, 1);
+    INFO("cooled layer\n" << cooled);
+    REQUIRE_THAT(cooled, Catch::Matchers::ContainsSubstring("\nG1 X12 Y10"));
+    REQUIRE_THAT(cooled, Catch::Matchers::ContainsSubstring("\nG1 X12.001 Y10"));
+    const size_t unretract = cooled.find("\nG1 E0.5 ");
+    REQUIRE(unretract != std::string::npos);
+    INFO("The part fan must not switch at or before the E-only unretract");
+    CHECK(fan_percents(cooled.substr(0, unretract)) == std::vector<int>{ 60 });
+    if (region_deposits) {
+        check_review_deposit_fans(cooled, { { 11, 60 }, { 13, tagged ? 42 : 60 }, { 14, 60 } });
+    } else {
+        INFO("With no deposit inside the markers, there must not even be a temporary 42% pulse");
+        CHECK(fan_percents(cooled) == std::vector<int>{ 60 });
+        check_review_deposit_fans(cooled, { { 11, 60 }, { 14, 60 } });
+    }
+}
+
+TEST_CASE("Cooling preserves tool commands and rejects invalid logical filament identities",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const auto [command, expected_fan] = GENERATE(table<const char *, int>({
+        { "M1020 S1 H0\n", 41 }, { "M1020 H-1 S1 ; logical filament\n", 41 },
+        { "M1020\tS1\tH0\n", 41 }, { "M1020 S0 H1\n", 23 },
+        { "M1020 S-1 H1\n", 23 }, { "M1020 S2 H1\n", 23 },
+        { "M1020 S4294967296 H1\n", 23 }, { "M1020 S1x H0\n", 23 },
+        { "M1020 H1 ; S1\n", 23 }, { "M1020 S1 S0 H0\n", 23 },
+        { "M10200 S1 H0\n", 23 }, { "M104 S1 H0\n", 23 },
+        { "T-1\n", 23 }, { "T2\n", 23 }, { "T4294967296\n", 23 }, { "T1x\n", 23 }
+    }));
+    CAPTURE(command);
+    DynamicPrintConfig config = two_filament_fan_config("-1,-1");
+    config.set_deserialize_strict({ { "overhang_fan_speed_3_5", "23,41" }, { "gcode_flavor", "marlin" },
+                                    { "use_relative_e_distances", true }, { "auxiliary_fan", false } });
+    const std::string layer = std::string(review_layer_start) + ";_OVERHANG_3_5_FAN_START\n" +
+        review_deposit(11, 1100) + command + review_deposit(12, 1200) + ";_OVERHANG_3_5_FAN_END\n";
+    const std::string cooled = cool_layer(config, layer, 5, 2);
+    const size_t at = cooled.find(command);
+    REQUIRE(at != std::string::npos);
+    CHECK(cooled.find(command, at + std::string_view(command).size()) == std::string::npos);
+    check_review_deposit_fans(cooled, { { 11, 23 }, { 12, expected_fan } });
+}
+
+TEST_CASE("Cooling accepts the writer legacy and manual logical tool prefixes",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const auto flavor = GENERATE(gcfMarlinLegacy, gcfMakerWare, gcfSailfish);
+    const bool manual = GENERATE(false, true);
+    CAPTURE(flavor, manual);
+    DynamicPrintConfig config = two_filament_fan_config("-1,-1");
+    config.set_deserialize_strict({ { "overhang_fan_speed_3_5", "23,41" }, { "gcode_flavor", "marlin" },
+                                    { "use_relative_e_distances", true }, { "auxiliary_fan", false } });
+    CoolingTestGCode gcodegen(config, 2);
+    // Isolate the writer's tool protocol; retain Marlin fan commands so speeds are observable.
+    gcodegen.writer().config.gcode_flavor.value = flavor;
+    gcodegen.writer().config.manual_filament_change.value = manual;
+    CoolingBuffer buffer(gcodegen);
+    buffer.set_current_extruder(0, 0);
+    const std::string command = gcodegen.writer().toolchange(1, 0);
+    const std::string layer = std::string(review_layer_start) + ";_OVERHANG_3_5_FAN_START\n" +
+        review_deposit(11, 1100) + command + review_deposit(12, 1200) + ";_OVERHANG_3_5_FAN_END\n";
+    const std::string cooled = buffer.process_layer(std::string(layer), 5, true);
+    REQUIRE_THAT(cooled, Catch::Matchers::ContainsSubstring(command));
+    check_review_deposit_fans(cooled, { { 11, 23 }, { 12, 41 } });
+}
+
+TEST_CASE("Wall tiers follow only positive path extrusion including full circle arcs",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const bool relative = GENERATE(false, true);
+    const bool folded = GENERATE(false, true);
+    const auto [motion, deposits] = GENERATE(table<const char *, bool>({
+        { "G1 X12 Y10 E", true }, { "G2 X12 Y12 I1 J0 E", true },
+        { "G3 X12 Y12 I1 J0 E", true }, { "G2 I1 J0 E", true }, { "G3 I1 J0 E", true },
+        { "G1 E", false }, { "G1 X10 Y10 E", false }
+    }));
+    CAPTURE(relative, folded, motion);
+    DynamicPrintConfig config = bridge_fan_config(40);
+    config.set_deserialize_strict({ { "overhang_fan_speed_2_5", 42 }, { "external_bridge_fan_speed", -1 },
+                                    { "gcode_flavor", "marlin" }, { "use_relative_e_distances", relative },
+                                    { "auxiliary_fan", false } });
+    const std::string prefix = std::string(";Z:1.2\n") + (relative ? "M83\n" : "M82\n") +
+        "G92 E10\nG1 X10 Y10 F3000\n;_OVERHANG_2_5_FAN_START\n"
+        "G1 F1802 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n"
+        "G1 X11 E" + (relative ? "0" : "10") + " F1803\nG1 X10 E" + (relative ? "-0.5" : "9.5") +
+        " F1804\nG1 E" + (relative ? "0.5" : "10") + " F1805\n";
+    const std::string probe = std::string(motion) + (relative ? "0.5" : "10.5");
+    const std::string owner = folded ? "G1 F1300 ;_EXTRUDE_SET_SPEED\n" : "";
+    const std::string suffix = folded ? "\n;_EXTRUDE_END\n" : " F1300 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n";
+    const std::string layer = prefix + owner + probe + suffix + ";_OVERHANG_2_5_FAN_END\n" +
+        "G1 X20 Y20 E" + (relative ? "0.5" : "11") + " F1400 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n";
+    const std::string cooled = cool_layer(config, layer, 5, 1);
+    INFO(cooled);
+    REQUIRE_THAT(cooled, Catch::Matchers::ContainsSubstring(probe));
+    // The E-only recovery is the last event before the tested native motion, never a deposit.
+    const size_t recovery = cooled.find(relative ? "G1 E0.5 " : "G1 E10 ");
+    REQUIRE(recovery != std::string::npos);
+    CHECK(fan_percents(cooled.substr(0, recovery)) == std::vector<int>{ 60 });
+    CHECK(seam_fan_in_force_at(cooled, probe) == (deposits ? 42 : 60));
+    CHECK(seam_fan_in_force_at(cooled, "G1 X20 Y20") == 60);
+    CHECK(fan_percents(cooled) == (deposits ? std::vector<int>{ 60, 42, 60 } : std::vector<int>{ 60 }));
+}
+
+TEST_CASE("Fan resume resolves the current filament and role without pulsing an empty wall interval",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const bool before_tool = GENERATE(false, true);
+    const bool deposits = GENERATE(false, true);
+    const int priority = GENERATE(0, 1, 2, 3, 4, 5, 6, 7);
+    CAPTURE(before_tool, deposits, priority);
+    DynamicPrintConfig config = two_filament_fan_config("-1,-1", priority == 5 ? "0,0" : "1,1");
+    config.set_deserialize_strict({ { "fan_min_speed", "60,70" }, { "fan_max_speed", "60,70" },
+        { "overhang_fan_speed_3_5", priority == 6 ? "0,0" : priority == 7 ? "-1,-1" : "23,41" },
+        { "external_bridge_fan_speed", priority == 1 || priority == 2 ? "30,35" : "-1,-1" },
+        { "initial_layer_fan_speed", priority == 4 ? "45,55" : "-1,-1" },
+        { "additional_cooling_fan_speed", "40,80" }, { "auxiliary_fan", true },
+        { "gcode_flavor", "marlin" }, { "use_relative_e_distances", true } });
+    const std::string role_start = priority == 2 ? ";_EXTERNAL_BRIDGE_FAN_START\n" :
+                                   priority == 3 ? ";_BELT_BAND_START\n" : "";
+    const std::string role_end = priority == 2 ? ";_EXTERNAL_BRIDGE_FAN_END\n" :
+                                 priority == 3 ? ";_BELT_BAND_END\n" : "";
+    const std::string second = "G1 F1200 ;_EXTRUDE_SET_SPEED\nG1 X12 E0.5" +
+        std::string(priority == 1 ? " ;_EXTERNAL_BRIDGE_SEAM_FAN\n" : "\n") + ";_EXTRUDE_END\n";
+    const std::string change = before_tool ? ";_FORCE_RESUME_FAN_SPEED\nM1020 S1 H0\n" :
+                                            "M1020 S1 H0\n;_FORCE_RESUME_FAN_SPEED\n";
+    const std::string layer = std::string(review_layer_start) + ";_OVERHANG_3_5_FAN_START\n" +
+        role_start + (deposits ? review_deposit(11, 1100) : std::string()) +
+        "M106 P1 S0\nM106 P2 S0\n" + change + (deposits ? second : "G1 X12 E0 F1201\n") +
+        role_end + ";_OVERHANG_3_5_FAN_END\n" + review_deposit(13, 1300);
+    const std::string cooled = cool_layer(config, layer, priority == 4 ? 0 : 5, 2);
+    INFO(cooled);
+    if (deposits) {
+        const int expected = priority == 1 || priority == 2 ? 35 : priority == 3 || priority == 6 ? 0 :
+                             priority == 4 ? 55 : priority == 5 || priority == 7 ? 70 : 41;
+        CHECK(seam_fan_in_force_at(cooled, "G1 X12 E0.5") == expected);
+    } else if (priority == 0) {
+        const size_t outside = cooled.find("G1 X13 E0.5");
+        REQUIRE(outside != std::string::npos);
+        const std::vector<int> before_outside = fan_percents(cooled.substr(0, outside));
+        CHECK(std::count(before_outside.begin(), before_outside.end(), 41) == 0);
+    }
+    CHECK(seam_fan_in_force_at(cooled, "G1 X13 E0.5") == (priority == 4 ? 55 : 70));
+    // Independently replay only the auxiliary fan: the tool macro set it to zero too.
+    const size_t probe_at = cooled.find(deposits ? "G1 X12 E0.5" : "G1 X13 E0.5");
+    REQUIRE(probe_at != std::string::npos);
+    std::istringstream lines(cooled.substr(0, probe_at));
+    int aux = -1;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("M106 P2 S", 0) == 0)
+            aux = int(std::lround(std::atof(line.c_str() + 9) * 100. / 255.));
+    }
+    CHECK(aux == 80);
+}
+
+TEST_CASE("Wall deposition respects modal extrusion switches across layer buffers",
+          "[Cooling][TierFan][IndependentTierFanReview]")
+{
+    const bool configured_relative = GENERATE(false, true);
+    DynamicPrintConfig config = bridge_fan_config(40);
+    config.set_deserialize_strict({ { "overhang_fan_speed_2_5", 42 }, { "external_bridge_fan_speed", -1 },
+        { "gcode_flavor", "marlin" }, { "use_relative_e_distances", configured_relative } });
+    CoolingTestGCode gcodegen(config, 1);
+    CoolingBuffer buffer(gcodegen);
+    buffer.set_current_extruder(0, 0);
+    const std::string first = buffer.process_layer(
+        ";Z:1.2\nM83\nG92 E10\nG1 X10 Y10 F3000\n"
+        "G1 X11 E0.5 F1100 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n"
+        "M82\n;_OVERHANG_2_5_FAN_START\n"
+        "G1 F1200 ;_EXTRUDE_SET_SPEED\nG1 X12 E10.5\n;_EXTRUDE_END\n"
+        ";_OVERHANG_2_5_FAN_END\n", 5, true);
+    INFO(first);
+    CHECK(fan_percents(first) == std::vector<int>{ 60 });
+    const std::string second = buffer.process_layer(
+        ";Z:1.4\n;_OVERHANG_2_5_FAN_START\n"
+        "G1 F1300 ;_EXTRUDE_SET_SPEED\nG1 X13 E10.5\nG1 X14 E11\n;_EXTRUDE_END\n"
+        ";_OVERHANG_2_5_FAN_END\nM83\nG1 X15 E0.5 F1400 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n"
+        "M82\n;_OVERHANG_2_5_FAN_START\nG1 X16 E11.5 F1500 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n"
+        ";_OVERHANG_2_5_FAN_END\nG1 X17 E12 F1600 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n", 6, true);
+    INFO(second);
+    CHECK(seam_fan_in_force_at(first + second, "G1 X13 E10.5") == 60);
+    CHECK(seam_fan_in_force_at(second, "G1 X14 E11") == 42);
+    CHECK(seam_fan_in_force_at(second, "G1 X16 E11.5") == 60);
+    CHECK(seam_fan_in_force_at(second, "G1 X17 E12") == 60);
+}
+
+TEST_CASE("Native fan cuts preserve the spatial curled feedrate", "[Cooling][IndependentTierGeometryExtra]")
+{
+    const bool reverse = GENERATE(false, true);
+    const bool long_curl = GENERATE(false, true);
+    const bool flow_limited = GENERATE(false, true);
+    CAPTURE(reverse, long_curl, flow_limited);
+    auto wall = tier_geometry_wall({Point3::new_scale(4., -.25, 0.), Point3::new_scale(7.2, -.05, 0.)});
+    if (reverse) wall.reverse();
+    DynamicPrintConfig options;
+    // A wall using 0.08 mm^3/mm needs 8 mm^3/s to reach 100 mm/s.
+    // Exercise both a non-binding flow limit and the real default 2 mm^3/s cap.
+    const double expected_feed = flow_limited ? 1500. : 6000.;
+    options.set_deserialize_strict({{"enable_overhang_speed", true}, {"slowdown_for_curled_perimeters", true},
+        {"filament_max_volumetric_speed", flow_limited ? 2. : 16.},
+        {"outer_wall_speed", 100}, {"inner_wall_speed", 100}, {"overhang_1_4_speed", 100},
+        {"overhang_2_4_speed", 100}, {"overhang_3_4_speed", 100}, {"overhang_4_4_speed", 20}});
+    const std::vector<CurledLine> curls {long_curl ?
+        CurledLine(Point::new_scale(4., -.25),Point::new_scale(7.2, -.05),2.f) :
+        CurledLine(Point::new_scale(6.1,-.10),Point::new_scale(6.4,-.10),2.f)};
+    const auto control = tier_geometry_moves(export_tier_geometry_wall(tier_geometry_flat_support(),wall,{-1,-1,-1,-1,-1},false,options,curls));
+    const auto moves = tier_geometry_moves(export_tier_geometry_wall(tier_geometry_flat_support(),wall,{-1,0,-1,-1,-1},false,options,curls));
+    REQUIRE_FALSE(control.empty());
+    REQUIRE_FALSE(moves.empty());
+    for (const auto &move:moves) {
+        const Vec2d mid=.5*(move.from+move.to);
+        const auto owner=std::find_if(control.begin(),control.end(),[&](const auto &c){
+            return mid.x() >= std::min(c.from.x(),c.to.x())-.002 && mid.x() <= std::max(c.from.x(),c.to.x())+.002;
+        });
+        REQUIRE(owner != control.end());
+        CHECK_THAT(move.feed,Catch::Matchers::WithinAbs(owner->feed,.01));
+        CHECK(move.fan == (mid.x()<6. ? 60 : 0));
+        if (!long_curl) CHECK_THAT(move.feed,Catch::Matchers::WithinAbs(expected_feed,.01));
+    }
+    if (long_curl) CHECK(std::any_of(control.begin(),control.end(),[expected_feed](const auto &m){return m.feed<expected_feed-.01;}));
+}
+
+TEST_CASE("Native fan cuts preserve standard relative E at the parent quantum", "[Cooling][IndependentTierGeometryExtra]")
+{
+    const int sample=GENERATE(0,1,2,3,4,5,6,7);
+    DynamicPrintConfig options;
+    options.set_deserialize_strict({{"use_relative_e_distances", true}, {"high_precision_gcode", false}});
+    auto wall=tier_geometry_wall({Point3::new_scale(4.,-.25,0.),Point3::new_scale(5.+sample*.019,-.05,0.)});
+    const auto control=tier_geometry_moves(export_tier_geometry_wall(tier_geometry_flat_support(),wall,{-1,-1,-1,-1,-1},false,options));
+    const auto moves=tier_geometry_moves(export_tier_geometry_wall(tier_geometry_flat_support(),wall,{37,0,-1,-1,-1},false,options));
+    REQUIRE(control.size()==1);
+    REQUIRE(moves.size()==3);
+    double total=0.;for(const auto &m:moves)total+=m.e;
+    CAPTURE(sample,total,control.front().e);
+    CHECK_THAT(total,Catch::Matchers::WithinAbs(control.front().e,2e-8));
+}
+
+TEST_CASE("Fan roots on writer-quantized endpoints do not add zero motion", "[Cooling][IndependentTierGeometryExtra]")
+{
+    const bool reverse=GENERATE(false,true);
+    auto wall=tier_geometry_wall({Point3::new_scale(4.,-.2254,0.),Point3::new_scale(4.,-.1246,0.)});
+    if(reverse)wall.reverse();
+    const auto moves=tier_geometry_moves(export_tier_geometry_wall(tier_geometry_flat_support(),wall,{37,0,-1,-1,-1}));
+    REQUIRE(moves.size()==1);
+    CHECK(moves.front().fan==37);
+    CHECK(moves.front().e>0.);
+}
+
+TEST_CASE("Quantized-away fan intervals coalesce equal remaining requests", "[Cooling][IndependentTierGeometryExtra]")
+{
+    const bool reverse=GENERATE(false,true);
+    auto wall=tier_geometry_wall({Point3::new_scale(3.5,-.25,0.),Point3::new_scale(4.5,-.25,0.)});
+    if(reverse)wall.reverse();
+    const ExPolygon support{Point::new_scale(0.,-4.),Point::new_scale(12.,-4.),Point::new_scale(12.,0.),
+        Point::new_scale(4.0003,0.),Point::new_scale(4.0003,-.8),Point::new_scale(4.0001,-.8),
+        Point::new_scale(4.0001,0.),Point::new_scale(0.,0.)};
+    const auto moves=tier_geometry_moves(export_tier_geometry_wall(support,wall,{37,0,43,51,66}));
+    check_tier_geometry_segments(moves,{Vec2d(3.5,-.25),Vec2d(3.775,-.25),Vec2d(3.875,-.25),
+        Vec2d(4.125,-.25),Vec2d(4.225,-.25),Vec2d(4.5,-.25)},{60,37,0,37,60},reverse,1);
+}
+
+TEST_CASE("Five fan bands use the logical filament while layer fan uses its selected variant", "[Cooling][IndependentTierFanVariant]")
+{
+    const auto [nozzle, filament, layer_fan, band_fan] = GENERATE(table<NozzleVolumeType, int, int, int>({
+        { nvtStandard, 1, 15, 23 }, { nvtHighFlow, 1, 35, 23 }, { nvtHighFlow, 2, 55, 41 },
+    }));
+    CAPTURE(nozzle, filament, layer_fan, band_fan);
+    DynamicPrintConfig options = multifilament_config(2, {
+        { "extruder_variant_list", "Direct Drive Standard,Direct Drive High Flow" },
+        { "filament_extruder_variant", "Direct Drive Standard;Direct Drive High Flow;Direct Drive Standard" },
+        { "filament_self_index", "1,1,2" }, { "filament_diameter", "1.75,1.75" },
+        { "fan_min_speed", "15,35,55" }, { "fan_max_speed", "15,35,55" },
+        { "fan_cooling_layer_time", "0,0" }, { "slow_down_layer_time", "0,0" },
+        { "slow_down_for_layer_cooling", "0,0" }, { "close_fan_the_first_x_layers", "0,0" },
+        { "full_fan_speed_layer", "0,0" }, { "reduce_fan_stop_start_freq", "1,1" },
+        { "enable_overhang_bridge_fan", "1,1" }, { "external_bridge_fan_speed", "-1,-1" },
+        { "overhang_fan_speed_1_5", "-1,-1" }, { "overhang_fan_speed_2_5", "23,41" },
+        { "overhang_fan_speed_3_5", "-1,-1" }, { "overhang_fan_speed_4_5", "-1,-1" },
+        { "overhang_fan_speed_5_5", "-1,-1" },
+        { "outer_wall_filament_id", filament }, { "inner_wall_filament_id", filament },
+        { "bottom_surface_filament_id", filament }, { "top_surface_filament_id", filament },
+        { "sparse_infill_filament_id", filament }, { "internal_solid_filament_id", filament },
+        { "gcode_flavor", "marlin2" }, { "initial_layer_print_height", .20 }, { "layer_height", .20 },
+        { "enable_arc_fitting", "disabled" }, { "enable_overhang_speed", false },
+        { "slowdown_for_curled_perimeters", false }, { "enable_support", false },
+        { "enable_prime_tower", false }, { "auxiliary_fan", false }, { "brim_type", "no_brim" }, { "skirt_loops", 0 },
+    });
+    options.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true)->values = { nozzle };
+    const auto check = [&](double y, int fan) {
+        const auto support = tier_geometry_flat_support();
+        const auto wall = tier_geometry_wall({ Point3::new_scale(4., y, 0.), Point3::new_scale(5., y, 0.) });
+        const auto out = export_tier_geometry_wall(support, wall, {-1, -1, -1, -1, -1}, false, options);
+        const auto moves = tier_geometry_moves(out);
+        REQUIRE(moves.size() == 1);
+        CHECK(moves.front().from.isApprox(Vec2d(4., y), .002));
+        CHECK(moves.front().to.isApprox(Vec2d(5., y), .002));
+        CHECK(moves.front().e > 0.);
+        CHECK(moves.front().fan == fan);
+    };
+    check(-.20, layer_fan); // 10% unsupported: the first band requests the actual layer fan.
+    check(-.10, band_fan);  // 30% unsupported: the second band requests the logical filament's override.
 }

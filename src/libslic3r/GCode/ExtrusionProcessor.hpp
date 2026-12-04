@@ -152,20 +152,19 @@ std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&     
     // added to a path can therefore only change the G-code where it prints at a different speed or fan state from the
     // points either side of it, and the passes below add points there and nowhere else.
     const float width_inv = 1.f / flow_width;
-    // Whether an overhang distance turns the overhang fan on. The overlap test check_overhang_fan applies in GCode.cpp.
-    auto fan_on = [fan_overlap_threshold, width_inv](float distance) {
-        return fan_overlap_threshold >= 0.f && 1.f - distance * width_inv <= fan_overlap_threshold;
+    auto fan_state = [fan_overlap_threshold, width_inv](float distance) {
+        return int(fan_overlap_threshold >= 0.f && 1.f - distance * width_inv <= fan_overlap_threshold);
     };
     // Whether two overhang distances are interchangeable ie have the same speed (beyond a 1mm/sec threshold that gcode.cpp filters out on) 
     // and the same fan state.
-    auto same_speed_and_fan = [&distance_to_speed, &fan_on](float a, float b) {
-        return std::abs(distance_to_speed(a) - distance_to_speed(b)) <= 1.f && fan_on(a) == fan_on(b);
+    auto same_speed_and_fan = [&distance_to_speed, &fan_state](float a, float b) {
+        return std::abs(distance_to_speed(a) - distance_to_speed(b)) <= 1.f && fan_state(a) == fan_state(b);
     };
     // Whether the first overhang distance prints slower than the second, beyond the 1mm/sec gcode.cpp tolerance, or turns the overhang
     // fan on where the second does not. Against a supported point (overhang distance 0) it tells whether an end is
     // affected by the overhang.
-    auto slower_or_cooled = [&distance_to_speed, &fan_on](float a, float b) {
-        return distance_to_speed(a) < distance_to_speed(b) - 1.f || (fan_on(a) && !fan_on(b));
+    auto slower_or_cooled = [&distance_to_speed, &fan_state](float a, float b) {
+        return distance_to_speed(a) < distance_to_speed(b) - 1.f || (fan_state(a) != 0 && fan_state(b) == 0);
     };
 
     // ORCA: Interior sampling
@@ -177,7 +176,8 @@ std::vector<ExtendedPoint<L::Dim>> estimate_points_properties(const POINTS&     
     // Skipped where there is nothing to find: min_distance <= 0 when no overhang can slow this path down, and
     // fan_overlap_threshold < 0 when no overhang switches the fan on. It also needs distance_to_speed to tell which of
     // the points it could add would change the G-code.
-    if (PREV_LAYER_BOUNDARY_OFFSET && ADD_INTERSECTIONS && distance_to_speed && (min_distance > 0 || fan_overlap_threshold >= 0.f)) {
+    if (PREV_LAYER_BOUNDARY_OFFSET && ADD_INTERSECTIONS && distance_to_speed &&
+        (min_distance > 0 || fan_overlap_threshold >= 0.f)) {
         // Probe at least this densely before treating matching samples as evidence that a span is uniform. The
         // segmentation pass below only splits lines of 2mm or more, and every pass here drops points closer
         // together than min_spacing, so finer discovery would not produce a more precise transition.
@@ -513,6 +513,13 @@ class ExtrusionQualityEstimator
 
 public:
     void set_current_object(const PrintObject *object) { current_object = object; }
+
+    // The same immutable XY tree used by speed estimation; fan events never add speed points.
+    const Boundaries &lower_boundaries() const
+    {
+        auto it = prev_layer_boundaries.find(current_object);
+        return or_empty(it == prev_layer_boundaries.end() ? std::shared_ptr<const Boundaries>{} : it->second);
+    }
 
     // Takes the data computed ahead for the layer about to be generated, replacing the previous layer's.
     void set_precomputed_layers(std::vector<PrecomputedOverhangLayer> &&layers) { precomputed_layers = std::move(layers); }

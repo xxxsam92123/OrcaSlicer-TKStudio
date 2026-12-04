@@ -1,4 +1,5 @@
 #include "PrintConfig.hpp"
+#include "OverhangFanMigration.hpp"
 #include "CommonDefs.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
@@ -1730,6 +1731,23 @@ void PrintConfigDef::init_fff_params()
     def->max = 100;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionInts { -1 });
+
+    for (const auto &[key, label] : {
+             std::pair{"overhang_fan_speed_1_5", L("Overhangs fan speed (5% - 25%)")},
+             std::pair{"overhang_fan_speed_2_5", L("Overhangs fan speed (25% - 50%)")},
+             std::pair{"overhang_fan_speed_3_5", L("Overhangs fan speed (50% - 75%)")},
+             std::pair{"overhang_fan_speed_4_5", L("Overhangs fan speed (75% - 95%)")},
+             std::pair{"overhang_fan_speed_5_5", L("Overhangs fan speed (95% - 100%)")} }) {
+        def = this->add(key, coInts);
+        def->label = label;
+        def->tooltip = L("Part cooling fan speed for ordinary walls in this overhang range. "
+                         "Set to -1 to use the current layer fan speed, or 0 to turn the fan off.");
+        def->sidetext = "%";
+        def->min = -1;
+        def->max = 100;
+        def->mode = comAdvanced;
+        def->set_default_value(new ConfigOptionInts { -1 });
+    }
 
     def = this->add("overhang_fan_threshold", coEnums);
     def->label = L("Overhang cooling activation threshold");
@@ -10587,6 +10605,151 @@ void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
 }
 
 const PrintConfigDef print_config_def;
+
+OverhangFanSource OverhangFanSource::read(const DynamicPrintConfig& sparse)
+{
+    OverhangFanSource result;
+    const auto collect = [&](std::size_t index, const auto* option) {
+        if (option != nullptr)
+            result.m_values[index].assign(option->values.begin(), option->values.end());
+    };
+    collect(0, sparse.option<ConfigOptionInts>(legacy_speed));
+    collect(1, sparse.option<ConfigOptionEnumsGeneric>(legacy_threshold));
+    for (std::size_t i = 0; i < legacy_bands.size(); ++i)
+        collect(2 + i, sparse.option<ConfigOptionInts>(legacy_bands[i]));
+    for (std::size_t i = 0; i < bands.size(); ++i) {
+        collect(band_offset + i, sparse.option<ConfigOptionInts>(bands[i]));
+        result.m_own_band_sizes[i] = result.m_values[band_offset + i].size();
+    }
+    return result;
+}
+
+void OverhangFanSource::materialize_project(DynamicPrintConfig& sparse)
+{
+    const auto* colors = sparse.option<ConfigOptionStrings>("filament_colour");
+    const auto* presets = sparse.option<ConfigOptionStrings>("filament_settings_id");
+    const std::size_t count = colors && !colors->values.empty() ? colors->values.size() :
+                              presets ? presets->values.size() : 0;
+    const OverhangFanSource source = read(sparse);
+    if (source.empty())
+        return;
+    // Current full projects already record ownership. Their legacy bridge
+    // inputs must not become new wall overrides again on reload.
+    if (count > 0 && std::all_of(source.m_own_band_sizes.begin(), source.m_own_band_sizes.end(),
+                                [count](std::size_t size) { return size >= count; }))
+        return;
+
+    if (auto* columns = sparse.option<ConfigOptionStrings>("different_settings_to_system")) {
+        for (std::size_t slot = 0; slot < count && slot + 1 < columns->values.size(); ++slot) {
+            std::string& column = columns->values[slot + 1]; // Process occupies column zero.
+            std::vector<std::string> keys;
+            if (!unescape_strings_cstyle(column, keys))
+                continue;
+            const auto contains = [&](const char* key) { return std::find(keys.begin(), keys.end(), key) != keys.end(); };
+            const auto legacy_value = [slot](const Slots& values) -> std::optional<int> {
+                return slot < values.size() ? values[slot] : values.empty() ? std::nullopt : values.front();
+            };
+            const bool owns_speed = legacy_value(source.m_values[0]).has_value() &&
+                                    (contains(legacy_speed) || contains("bridge_fan_speed"));
+            const bool owns_threshold = legacy_value(source.m_values[1]).has_value() && contains(legacy_threshold);
+            const std::size_t original_size = keys.size();
+            for (std::size_t band = 0; band < bands.size(); ++band) {
+                if (contains(bands[band]))
+                    continue;
+                const auto& declared = source.m_values[band_offset + band];
+                const bool explicit_here = slot < declared.size() && declared[slot].has_value();
+                const std::size_t old_band = std::min(band, legacy_bands.size() - 1);
+                const auto old_value = legacy_value(source.m_values[2 + old_band]);
+                const bool owns_old_band = old_value.has_value() && contains(legacy_bands[old_band]);
+                const bool unconditional_old_band = old_value && *old_value >= 0 && *old_value <= 100;
+                if (explicit_here ? declared.size() < count :
+                    owns_old_band || (!unconditional_old_band && (owns_speed || owns_threshold)))
+                    keys.emplace_back(bands[band]);
+            }
+            if (keys.size() != original_size)
+                column = escape_strings_cstyle(keys);
+        }
+    }
+    source.materialize(sparse, count);
+}
+
+void OverhangFanSource::overlay(const OverhangFanSource& source)
+{
+    m_own_band_sizes = source.m_own_band_sizes;
+    for (std::size_t i = 0; i < m_values.size(); ++i) {
+        auto& target = m_values[i];
+        const auto& incoming = source.m_values[i];
+        if (incoming.size() > target.size())
+            target.resize(incoming.size());
+        for (std::size_t slot = 0; slot < incoming.size(); ++slot)
+            if (incoming[slot])
+                target[slot] = incoming[slot];
+    }
+}
+
+void OverhangFanSource::preserve_explicit_bands(const DynamicPrintConfig& config, DynamicPrintConfig& diff) const
+{
+    for (std::size_t band = 0; band < bands.size(); ++band) {
+        if (m_own_band_sizes[band] == 0 || diff.has(bands[band]))
+            continue;
+        const auto* current = config.option<ConfigOptionInts>(bands[band]);
+        if (current != nullptr) {
+            const std::size_t count = std::min(m_own_band_sizes[band], current->values.size());
+            diff.option<ConfigOptionInts>(bands[band], true)->values.assign(current->values.begin(), current->values.begin() + count);
+        }
+    }
+}
+
+bool OverhangFanSource::empty() const
+{
+    return std::all_of(m_values.begin(), m_values.end(), [](const Slots& slots) { return slots.empty(); });
+}
+
+void OverhangFanSource::materialize(DynamicPrintConfig& config, std::size_t filament_count) const
+{
+    if (empty())
+        return;
+    if (filament_count == 0)
+        for (const auto& slots : m_values)
+            filament_count = std::max(filament_count, slots.size());
+
+    constexpr std::array thresholds { 0, 10, 25, 50, 75, 95 };
+    // An old threshold of 10% enables the first band under the migration contract.
+    constexpr std::array band_cutoffs { 10, 25, 50, 75, 95 };
+    for (std::size_t band = 0; band < bands.size(); ++band) {
+        const auto& explicit_band = m_values[band_offset + band];
+        const auto& legacy_band = m_values[2 + std::min(band, legacy_bands.size() - 1)];
+        std::vector<int> values(filament_count, -1);
+        for (std::size_t slot = 0; slot < filament_count; ++slot) {
+            const auto at = [slot](const Slots& slots) -> std::optional<int> {
+                return slot < slots.size() ? slots[slot] : std::nullopt;
+            };
+            const auto legacy_at = [&](const Slots& slots) -> std::optional<int> {
+                if (auto value = at(slots))
+                    return value;
+                return slots.empty() ? std::nullopt : slots.front();
+            };
+            if (auto value = at(explicit_band)) {
+                values[slot] = *value;
+                continue;
+            }
+            if (auto value = legacy_at(legacy_band); value && *value >= 0 && *value <= 100) {
+                values[slot] = *value;
+                continue;
+            }
+            if (std::none_of(m_values.begin(), m_values.begin() + band_offset,
+                             [&](const Slots& slots) { return legacy_at(slots).has_value(); }))
+                continue;
+
+            const int speed = legacy_at(m_values[0]).value_or(100);
+            const int threshold = legacy_at(m_values[1]).value_or(Overhang_threshold_bridge);
+            if (speed > 0 && speed <= 100 && threshold >= Overhang_threshold_none &&
+                threshold <= Overhang_threshold_bridge && thresholds[threshold] <= band_cutoffs[band])
+                values[slot] = speed;
+        }
+        config.option<ConfigOptionInts>(bands[band], true)->values = std::move(values);
+    }
+}
 
 //todo
 std::set<std::string> print_options_with_variant = {

@@ -1309,6 +1309,11 @@ std::string GCodeWriter::extrude_to_xy(const Vec2d &point, double dE, const std:
 
 void GCodeWriter::extrude_to_xy(std::string &out, const Vec2d &point, double dE, const std::string &comment, bool force_no_extrusion)
 {
+    this->extrude_to_xy(out, point, dE, comment, force_no_extrusion, 0.);
+}
+
+void GCodeWriter::extrude_to_xy(std::string &out, const Vec2d &point, double dE, const std::string &comment, bool force_no_extrusion, double e_word_adjustment)
+{
     m_pos(0) = point(0);
     m_pos(1) = point(1);
     if(std::abs(dE) <= std::numeric_limits<double>::epsilon())
@@ -1329,7 +1334,7 @@ void GCodeWriter::extrude_to_xy(std::string &out, const Vec2d &point, double dE,
         w.emit_xy(point_on_plate);
     }
     if (!force_no_extrusion)
-        w.emit_e(filament()->E_to_emit(high_precision));
+        w.emit_e(filament()->E_to_emit(high_precision, e_word_adjustment));
     //BBS
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
     w.append_to(out);
@@ -1383,6 +1388,11 @@ std::string GCodeWriter::extrude_arc_to_xy(const Vec2d& point, const Vec2d& cent
 
 void GCodeWriter::extrude_arc_to_xy(std::string &out, const Vec2d& point, const Vec2d& center_offset, double dE, const bool is_ccw, const std::string& comment, bool force_no_extrusion)
 {
+    this->extrude_arc_to_xy(out, point, center_offset, dE, is_ccw, comment, force_no_extrusion, 0.);
+}
+
+void GCodeWriter::extrude_arc_to_xy(std::string &out, const Vec2d& point, const Vec2d& center_offset, double dE, bool is_ccw, const std::string& comment, bool force_no_extrusion, double e_word_adjustment)
+{
     // Arcs emit only X/Y/I/J, so a mapping that moves logical X or Y cannot be
     // expressed as a G2/G3. GCode::should_disable_arc_fitting() normally stops
     // arcs being generated at all for such a mapping, but this is public API, so
@@ -1412,7 +1422,7 @@ void GCodeWriter::extrude_arc_to_xy(std::string &out, const Vec2d& point, const 
     w.emit_xy(point_on_plate);
     w.emit_ij(center_offset);
     if (!force_no_extrusion)
-        w.emit_e(filament()->E_to_emit(high_precision));
+        w.emit_e(filament()->E_to_emit(high_precision, e_word_adjustment));
     //BBS
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
     w.append_to(out);
@@ -1426,6 +1436,11 @@ std::string GCodeWriter::extrude_to_xyz(const Vec3d &point, double dE, const std
 }
 
 void GCodeWriter::extrude_to_xyz(std::string &out, const Vec3d &point, double dE, const std::string &comment, bool force_no_extrusion)
+{
+    this->extrude_to_xyz(out, point, dE, comment, force_no_extrusion, 0.);
+}
+
+void GCodeWriter::extrude_to_xyz(std::string &out, const Vec3d &point, double dE, const std::string &comment, bool force_no_extrusion, double e_word_adjustment)
 {
     // Check if Z actually changes (at export precision) before emitting it.
     // ZAA sloped extrusions call this for every segment, but many consecutive
@@ -1455,7 +1470,7 @@ void GCodeWriter::extrude_to_xyz(std::string &out, const Vec3d &point, double dE
         w.emit_xy(Vec2d(point_on_plate.x(), point_on_plate.y()));
     }
     if (!force_no_extrusion)
-        w.emit_e(filament()->E_to_emit(high_precision));
+        w.emit_e(filament()->E_to_emit(high_precision, e_word_adjustment));
     //BBS
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
     w.append_to(out);

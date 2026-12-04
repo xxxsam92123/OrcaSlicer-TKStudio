@@ -40,6 +40,7 @@
 #include "ParallelResolve.hpp"
 #include "Preset.hpp"
 #include "PresetCacheFormat.hpp"
+#include "OverhangFanMigration.hpp"
 #include "Time.hpp"
 #include "Zipper.hpp"
 #include "PrintConfig.hpp"
@@ -2658,6 +2659,15 @@ bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            s
             for (const auto &entry : bed_asset_paths)
                 config.option<ConfigOptionString>(entry.first, true)->value = entry.second;
         }
+        std::shared_ptr<const OverhangFanSource> fan_source;
+        if (collection == &filaments) {
+            OverhangFanSource merged;
+            if (inherit_preset && inherit_preset->overhang_fan_source)
+                merged = *inherit_preset->overhang_fan_source;
+            merged.overlay(OverhangFanSource::read(config));
+            if (!merged.empty())
+                fan_source = std::make_shared<OverhangFanSource>(std::move(merged));
+        }
         if (inherit_preset) {
             // Merge as a user preset is loaded, so a "nil" variant slot keeps the parent's value.
             std::string            extruder_id_name, extruder_variant_name;
@@ -2685,7 +2695,10 @@ bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            s
         if (bed_paths_loaded != nullptr && collection == &printers && !bed_asset_paths.empty())
             *bed_paths_loaded = true;
 
+        if (fan_source)
+            fan_source->materialize(new_config);
         Preset &preset     = collection->load_preset(collection->path_from_name(name, inherit_preset == nullptr), preset_name, std::move(new_config), false);
+        preset.overhang_fan_source = std::move(fan_source);
         preset.bundle_id = load_origin.bundle_id;
         if (key_values.find(BBL_JSON_KEY_FILAMENT_ID) != key_values.end())
             preset.filament_id = key_values[BBL_JSON_KEY_FILAMENT_ID];
@@ -5612,6 +5625,15 @@ std::set<std::string> PresetBundle::project_different_keys(const std::string &di
 
 }
 
+static void record_project_fan_band_overrides(const Preset& preset, std::vector<std::string>& keys)
+{
+    for (std::size_t i = 0; i < OverhangFanSource::bands.size(); ++i) {
+        const char* key = OverhangFanSource::bands[i];
+        if ((preset.project_overhang_fan_bands & (1u << i)) && std::find(keys.begin(), keys.end(), key) == keys.end())
+            keys.emplace_back(key);
+    }
+}
+
 DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optional<std::vector<int>> filament_maps_new, std::optional<std::vector<int>> filament_volume_maps_new) const
 {
     DynamicPrintConfig out;
@@ -5726,6 +5748,7 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
         std::vector<std::string> dirty_options;
         if (filament_parent_preset)
             dirty_options = this->filaments.dirty_options_without_option_list(&(this->filaments.get_edited_preset()), filament_parent_preset, ignore_settings_list, false);
+        record_project_fan_band_overrides(this->filaments.get_edited_preset(), dirty_options);
         record_filament_compat_lists(0, filament_config, filament_parent_preset != nullptr, dirty_options, filament_compatible_printers, filament_compatible_prints);
         erase_project_unsaved_filament_keys(dirty_options, filament_config);
         if (!dirty_options.empty())
@@ -5791,6 +5814,7 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
                         ++iter;
                 }
             }
+            record_project_fan_band_overrides(*preset, dirty_options);
             record_filament_compat_lists(index, cfg_rw, filament_parent_preset != nullptr, dirty_options, filament_compatible_printers, filament_compatible_prints);
             erase_project_unsaved_filament_keys(dirty_options, cfg_rw);
             if (!dirty_options.empty())
@@ -6045,7 +6069,23 @@ DynamicPrintConfig PresetBundle::config_from_gcode(const std::string &path, Forw
     // flush_multiplier_fast); those keep this bundle's values rather than falling back to the defaults.
     config.apply(this->project_config);
     const DynamicPrintConfig base = config;
+    const auto for_fan_keys = [](const auto& fn) {
+        fn(OverhangFanSource::legacy_speed);
+        fn(OverhangFanSource::legacy_threshold);
+        for (const char* key : OverhangFanSource::legacy_bands)
+            fn(key);
+        for (const char* key : OverhangFanSource::bands)
+            fn(key);
+    };
+    // Deserialize fan inputs as declarations of this file, not of the receiving bundle.
+    for_fan_keys([&](const char* key) { config.erase(key); });
     substitutions = config.load_from_gcode_file(path, compatibility_rule);
+    OverhangFanSource::materialize_project(config);
+    for_fan_keys([&](const char* key) {
+        if (!config.has(key))
+            if (const ConfigOption* default_value = base.option(key))
+                config.set_key_value(key, default_value->clone());
+    });
     // An empty list of choices sets nothing: G-code written by a tool rather than from presets leaves per-extruder
     // lists such as nozzle_volume_type empty, and the settings tabs expect a choice per extruder. An empty text
     // list, such as filament_multi_colour, is a value of its own and stays.
@@ -6321,6 +6361,9 @@ static void apply_filament_compat_lists(const std::vector<std::string> &compatib
 void PresetBundle::load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version, bool selected, PublishedConfig *published_config)
 {
     PrinterTechnology printer_technology = Preset::printer_technology(config);
+    // Loose G-code is already projected while its inputs are still sparse in config_from_gcode.
+    if (is_external && printer_technology == ptFFF && !is_gcode_file(name_or_path))
+        OverhangFanSource::materialize_project(config);
 
     // A "published" 3MF project keeps the user's currently-selected presets and overlays only
     // the author-selected published keys onto the edited presets.
@@ -7970,6 +8013,8 @@ PresetBundle::PresetInstall PresetBundle::resolve_vendor_preset(const CachedPres
     const std::string&        preset_name = entry.name;
     const DynamicPrintConfig* default_config = nullptr;
     const bool                retain = install.is_from_lib || install.inherited.count(preset_name) != 0;
+    const bool                is_filament = presets_collection.type() == Preset::TYPE_FILAMENT;
+    OverhangFanSource fan_source;
 
     PresetInstall out;
     out.filament_id  = entry.filament_id;
@@ -7977,13 +8022,18 @@ PresetBundle::PresetInstall PresetBundle::resolve_vendor_preset(const CachedPres
 
     //check whether it inherits other preset or not
     if (! entry.inherits.empty()) {
-        auto it2 = install.config_maps.find(entry.inherits);
-        if (it2 != install.config_maps.end())
-            default_config = &(it2->second);
-        if (default_config == nullptr && base_bundle != nullptr) {
-            auto base_it2 = base_bundle->m_config_maps.find(entry.inherits);
-            if (base_it2 != base_bundle->m_config_maps.end())
-                default_config = &(base_it2->second);
+        const VendorPresetConfig* parent = nullptr;
+        if (auto it = install.config_maps.find(entry.inherits); it != install.config_maps.end())
+            parent = &it->second;
+        if (parent == nullptr && base_bundle != nullptr) {
+            auto it = base_bundle->m_config_maps.find(entry.inherits);
+            if (it != base_bundle->m_config_maps.end())
+                parent = &it->second;
+        }
+        if (parent != nullptr) {
+            default_config = &parent->config;
+            if (is_filament && parent->fan_source)
+                fan_source = *parent->fan_source;
         }
         if (default_config != nullptr) {
             if (out.filament_id.empty() && (presets_collection.type() == Preset::TYPE_FILAMENT)) {
@@ -8016,16 +8066,24 @@ PresetBundle::PresetInstall PresetBundle::resolve_vendor_preset(const CachedPres
             out.errors.push_back(std::string(__FUNCTION__) + ": can not find include " + name + " for " + preset_name);
             continue;
         }
-        out.config.apply(it->second);
+        out.config.apply(it->second.config);
+        if (is_filament && it->second.fan_source)
+            fan_source.overlay(*it->second.fan_source);
     }
     out.config.apply(entry.config_src);
+    if (is_filament) {
+        fan_source.overlay(OverhangFanSource::read(entry.config_src));
+        if (!fan_source.empty())
+            out.fan_source = std::make_shared<OverhangFanSource>(std::move(fan_source));
+    }
     // Record what a base states, its diff against the default, for the presets
     // that include it. It is taken before extend_default_config_length pads every
     // per-variant key to the base's variant count: the padded defaults would
     // otherwise override the values each includer inherits.
     if (entry.instantiation == "false" && install.included.count(preset_name) != 0) {
         out.included.emplace();
-        out.included->apply_only(out.config, out.config.diff(presets_collection.default_preset_for(out.config).config));
+        out.included->config.apply_only(out.config, out.config.diff(presets_collection.default_preset_for(out.config).config));
+        out.included->fan_source = out.fan_source;
     }
     extend_default_config_length(out.config, true, *default_config);
     // Report configuration fields, which are misplaced into a wrong group, before
@@ -8038,12 +8096,14 @@ PresetBundle::PresetInstall PresetBundle::resolve_vendor_preset(const CachedPres
     if (entry.instantiation == "false" && "Template" != vendor_name) {
         out.config_only = true;
         if (retain)
-            out.retained = std::move(out.config);
+            out.retained = VendorPresetConfig{ std::move(out.config), out.fan_source };
         return out;
     }
     if (out.config.has("alias"))
         out.alias = (dynamic_cast<const ConfigOptionString *>(out.config.option("alias")))->value;
 
+    if (out.fan_source)
+        out.fan_source->materialize(out.config);
     Preset::normalize(out.config);
 
     if (presets_collection.type() == Preset::TYPE_PRINTER) {
@@ -8131,7 +8191,7 @@ PresetBundle::PresetInstall PresetBundle::resolve_vendor_preset(const CachedPres
     if (m_preserve_vendor_source_paths)
         out.file_path = (boost::filesystem::path(path) / vendor_name / entry.sub_path).make_preferred().string();
     if (retain)
-        out.retained = out.config;
+        out.retained = VendorPresetConfig{ out.config, out.fan_source };
     return out;
 }
 
@@ -8167,6 +8227,7 @@ std::string PresetBundle::commit_vendor_preset(const CachedPreset& entry, Preset
 
     // Load the preset into the list of presets, save it to disk.
     Preset &loaded = presets_collection->append_preset(std::move(resolved.file_path), preset_name, std::move(resolved.config));
+    loaded.overhang_fan_source = std::move(resolved.fan_source);
     if (install.flags.has(LoadConfigBundleAttribute::LoadSystem)) {
         loaded.is_system = true;
         loaded.vendor = current_vendor_profile;

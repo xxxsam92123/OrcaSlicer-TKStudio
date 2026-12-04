@@ -5019,13 +5019,16 @@ void TabFilament::build()
         optgroup->append_single_option_line("slow_down_min_speed", "material_cooling#min-print-speed");
 
         optgroup->append_single_option_line("enable_overhang_bridge_fan", "material_cooling#force-cooling-for-overhangs-and-bridges");
-        optgroup->append_single_option_line("overhang_fan_threshold", "material_cooling#overhang-cooling-activation-threshold");
-        optgroup->append_single_option_line("overhang_fan_speed", "material_cooling#overhangs-and-external-bridges-fan-speed");
+        // ORCA: the ordinary-wall overhang fan is five independent brackets, each with its own speed and
+        // its own wiki row: -1 follows the layer's part cooling fan, 0 turns the fan off. They need neither
+        // the retired activation threshold nor the retired unified overhang speed, and an external bridge
+        // keeps its own row below.
+        optgroup->append_single_option_line("overhang_fan_speed_1_5", "material_cooling#overhangs-and-external-bridges-fan-speed");
+        optgroup->append_single_option_line("overhang_fan_speed_2_5", "material_cooling#overhangs-and-external-bridges-fan-speed");
+        optgroup->append_single_option_line("overhang_fan_speed_3_5", "material_cooling#overhangs-and-external-bridges-fan-speed");
+        optgroup->append_single_option_line("overhang_fan_speed_4_5", "material_cooling#overhangs-and-external-bridges-fan-speed");
+        optgroup->append_single_option_line("overhang_fan_speed_5_5", "material_cooling#overhangs-and-external-bridges-fan-speed");
         optgroup->append_single_option_line("external_bridge_fan_speed", "material_cooling#overhangs-and-external-bridges-fan-speed"); // ORCA: split the external bridge fan speed out of the overhang fan speed
-        optgroup->append_single_option_line("overhang_fan_speed_1_4", "material_cooling#overhangs-and-external-bridges-fan-speed"); // ORCA: tiered overhang fan speeds
-        optgroup->append_single_option_line("overhang_fan_speed_2_4", "material_cooling#overhangs-and-external-bridges-fan-speed"); // ORCA: tiered overhang fan speeds
-        optgroup->append_single_option_line("overhang_fan_speed_3_4", "material_cooling#overhangs-and-external-bridges-fan-speed"); // ORCA: tiered overhang fan speeds
-        optgroup->append_single_option_line("overhang_fan_speed_4_4", "material_cooling#overhangs-and-external-bridges-fan-speed"); // ORCA: tiered overhang fan speeds
         optgroup->append_single_option_line("internal_bridge_fan_speed", "material_cooling#internal-bridges-fan-speed"); // ORCA: Add support for separate internal bridge fan speed control
         optgroup->append_single_option_line("support_material_interface_fan_speed", "material_cooling#support-interface-fan-speed");
         optgroup->append_single_option_line("ironing_fan_speed", "material_cooling#ironing-fan-speed"); // ORCA: Add support for ironing fan speed control
@@ -5233,7 +5236,9 @@ void TabFilament::toggle_options()
 
     if (m_active_page->title() == L("Cooling")) {
         bool has_enable_overhang_bridge_fan = m_config->opt_bool("enable_overhang_bridge_fan", 0);
-        for (auto el : {"overhang_fan_speed", "external_bridge_fan_speed", "overhang_fan_speed_1_4", "overhang_fan_speed_2_4", "overhang_fan_speed_3_4", "overhang_fan_speed_4_4", "overhang_fan_threshold", "internal_bridge_fan_speed"}) // ORCA: tiered overhang fan speeds follow the same switch
+        // ORCA: the five ordinary-wall tier speeds and the two bridge speeds answer to the master switch only;
+        // no retired activation threshold gates them any more.
+        for (auto el : {"overhang_fan_speed_1_5", "overhang_fan_speed_2_5", "overhang_fan_speed_3_5", "overhang_fan_speed_4_5", "overhang_fan_speed_5_5", "external_bridge_fan_speed", "internal_bridge_fan_speed"})
             toggle_option(el, has_enable_overhang_bridge_fan, -1, _L("Enable cooling for overhangs and bridges to edit this setting."));
 
         // Orca: toggle dont slow down for external perimeters if

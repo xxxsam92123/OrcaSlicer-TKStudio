@@ -78,6 +78,9 @@ private:
     // Belt printers: the extrusion being processed lies in the first-layer band above the
     // belt (between a ";_BELT_BAND_START" and a ";_BELT_BAND_END"). Kept across layers.
     bool                        m_belt_band_active = false;
+    // Modal E interpretation persists across parsed layer buffers and tool macros.
+    bool                        m_relative_e_distances = false;
+    double                      m_absolute_e = 0.;
 
     // ORCA: Times the layers. Its config leaves out filament changes, which the layer time does not count.
     GCodeProcessor              m_layer_timer;
