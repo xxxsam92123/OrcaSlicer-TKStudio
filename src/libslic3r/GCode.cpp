@@ -3261,12 +3261,14 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     m_processor.result().long_retraction_when_cut = activate_long_retraction_when_cut;
    
     {   //BBS:check bed and filament compatible
-        const ConfigOptionInts *bed_temp_opt = m_config.option<ConfigOptionInts>(get_bed_temp_1st_layer_key(m_config.curr_bed_type));
+        // A zero first-layer temperature marks an unsupported plate on Bambu printers.
+        // On other printers it can mean printing on an unheated bed, not a filament conflict.
         std::vector<int> conflict_filament;
-        for(auto extruder_id : m_initial_layer_extruders){
-            int cur_bed_temp = bed_temp_opt->get_at(extruder_id);
-            if (cur_bed_temp == 0) {
-                conflict_filament.push_back(extruder_id);
+        if (is_BBL_Printer()) {
+            const ConfigOptionInts *bed_temp_opt = m_config.option<ConfigOptionInts>(get_bed_temp_1st_layer_key(m_config.curr_bed_type));
+            for (auto extruder_id : m_initial_layer_extruders) {
+                if (bed_temp_opt->get_at(extruder_id) == 0)
+                    conflict_filament.push_back(extruder_id);
             }
         }
 

@@ -887,6 +887,32 @@ TEST_CASE("Print::validate refuses a plate temperature of 0 only on Bambu Lab pr
     }
 }
 
+TEST_CASE("Only Bambu prints report an export conflict on an unheated bed", "[Print][Regression][sync-cold-bed]")
+{
+    const bool is_bambu = GENERATE(false, true);
+    const bool multi_bed = GENERATE(false, true);
+    CAPTURE(is_bambu, multi_bed);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("support_multi_bed_types", new ConfigOptionBool(multi_bed));
+    config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(btPTE));
+    config.set_key_value("textured_plate_temp", new ConfigOptionInts{ 0 });
+    config.set_key_value("textured_plate_temp_initial_layer", new ConfigOptionInts{ 0 });
+    config.set_deserialize_strict({ { "wall_loops", 1 } });
+
+    Print print;
+    print.is_BBL_printer() = is_bambu;
+    Model model;
+    init_print({ cube(10) }, print, model, config);
+
+    GCodeProcessorResult result;
+    Test::gcode(print, &result);
+    REQUIRE(std::any_of(result.moves.begin(), result.moves.end(), [](const GCodeProcessorResult::MoveVertex &move) {
+        return move.type == EMoveType::Extrude && move.extrusion_role == erExternalPerimeter;
+    }));
+    const std::vector<int> expected = is_bambu ? std::vector<int>{0} : std::vector<int>{};
+    CHECK(result.filament_printable_reuslt.conflict_filament == expected);
+}
+
 TEST_CASE("Print::validate checks skin and skeleton line widths only for Locked Zag infill", "[Print][validate][Regression]")
 {
     const auto [pattern, rejected] = GENERATE(table<std::string, bool>({ { "crosshatch", false }, { "lockedzag", true } }));
