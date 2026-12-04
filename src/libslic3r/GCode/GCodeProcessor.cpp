@@ -1090,7 +1090,9 @@ public:
 #endif // NDEBUG
 
         // return: number of internal G1 lines (from G2/G3 splitting) processed
-        unsigned int update(const std::string& line, size_t lines_counter, size_t g1_lines_counter)
+        // internal_g1_slot: the line is not a move, but the analysis pass gave it one g1 line id
+        // (Klipper RESTORE_GCODE_STATE MOVE=1 travels without a line of its own).
+        unsigned int update(const std::string& line, size_t lines_counter, size_t g1_lines_counter, bool internal_g1_slot = false)
     {
         unsigned int ret = 0;
         m_gcode_lines_map.push_back({lines_counter, 0});
@@ -1098,6 +1100,10 @@ public:
         if (GCodeReader::GCodeLine::cmd_is(line, "G0") || GCodeReader::GCodeLine::cmd_is(line, "G1") ||
             GCodeReader::GCodeLine::cmd_is(line, "G2") || GCodeReader::GCodeLine::cmd_is(line, "G3") ||
             GCodeReader::GCodeLine::cmd_is(line, "G28"))
+            ++g1_lines_counter;
+        else if (internal_g1_slot)
+            // Same as a G1 for the id bookkeeping below: the slot exists, and it has no arc
+            // sub-lines to walk. Keeps m_times/m_times_cache_id on the move ids the caller emits.
             ++g1_lines_counter;
         else
             return ret;
@@ -1756,6 +1762,18 @@ void GCodeProcessor::run_post_process()
     m_skippable_blocks.clear();
 
     unsigned int line_id = 0;
+    // Leading command word of a line, read the way process_gcode_line reads it: blanks skipped,
+    // up to the first blank, ';' or end of line. View into the line, no copy.
+    auto line_command = [](const std::string& text) {
+        const size_t begin = text.find_first_not_of(" \t");
+        if (begin == std::string::npos)
+            return std::string_view();
+        const size_t end = text.find_first_of(" \t;\r\n", begin);
+        return std::string_view(text).substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+    };
+    // Command-order ordinal of the RESTORE_GCODE_STATE lines met by this pass. It indexes
+    // m_klipper_restore_motion_slots, the slots the analysis pass recorded for the same file.
+    size_t klipper_restore_ordinal = 0;
     // Backtrace data for Tx gcode lines
     const ExportLines::Backtrace backtrace_T = { m_preheat_time, m_preheat_steps };
     // In case there are multiple sources of backtracing, keeps track of the longest backtrack time needed
@@ -1951,7 +1969,18 @@ void GCodeProcessor::run_post_process()
 
                 if (eol) {
                     ++line_id;
-                    const unsigned int internal_g1_lines_counter = export_line.update(gcode_line, line_id, g1_lines_counter);
+                    // Klipper's RESTORE_GCODE_STATE MOVE=1 travels in the analysis pass without a
+                    // G-code line of its own, so its g1 slot has to be replayed here to keep the
+                    // M73 stream, the backtrace cache and the moves on the same ids. The command
+                    // word is matched exactly as process_gcode_line matches it.
+                    const bool is_klipper_restore = m_flavor == gcfKlipper &&
+                        ascii_iequals(line_command(gcode_line), "RESTORE_GCODE_STATE");
+                    const bool restore_g1_slot = is_klipper_restore &&
+                        klipper_restore_ordinal < m_klipper_restore_motion_slots.size() &&
+                        m_klipper_restore_motion_slots[klipper_restore_ordinal] != 0;
+                    if (is_klipper_restore)
+                        ++klipper_restore_ordinal;
+                    const unsigned int internal_g1_lines_counter = export_line.update(gcode_line, line_id, g1_lines_counter, restore_g1_slot);
                     // Orca: track the current layer for preheat temperature selection.
                     // The line is ";" + reserved_tag(Layer_Change) + EOL; match it independent of
                     // BBL vs. compatible flavor (which differ in the tag text).
@@ -2005,6 +2034,14 @@ void GCodeProcessor::run_post_process()
                         }
                         else if (GCodeReader::GCodeLine::cmd_is(gcode_line, "G28")) {
                             ++g1_lines_counter;
+                        }
+                        else if (restore_g1_slot) {
+                            // Replay the internal travel of RESTORE_GCODE_STATE MOVE=1: it owns a
+                            // g1 slot in the analysis pass, so emit the line and its M73 exactly
+                            // where a G1 line would, keeping every later id in step.
+                            export_line.append_line(gcode_line);
+                            process_line_move(g1_lines_counter++);
+                            gcode_line.clear();
                         }
                         else if (m_result.backtrace_enabled && GCodeReader::GCodeLine::cmd_starts_with(gcode_line, "T")) {
                             // add lines M104 where needed
@@ -3007,6 +3044,8 @@ bool GCodeProcessor::contains_reserved_tag(const std::string& gcode, std::string
     auto& _tags = s_IsBBLPrinter ? Reserved_Tags : Reserved_Tags_compatible;
     parser.parse_buffer(gcode, [&ret, &found_tag, _tags](GCodeReader& parser, const GCodeReader::GCodeLine& line) {
         std::string comment = line.raw();
+        // Orca: an indented tag is processed as a tag too, see process_gcode_line()
+        comment.erase(0, std::min(comment.find_first_not_of(" \t"), comment.size()));
         if (comment.length() > 2 && comment.front() == ';') {
             comment = comment.substr(1);
             for (const std::string& s : _tags) {
@@ -3035,6 +3074,8 @@ bool GCodeProcessor::contains_reserved_tags(const std::string& gcode, unsigned i
     auto& _tags = is_bbl_printer ? Reserved_Tags : Reserved_Tags_compatible;
     parser.parse_buffer(gcode, [&ret, &found_tag, max_count, _tags](GCodeReader& parser, const GCodeReader::GCodeLine& line) {
         std::string comment = line.raw();
+        // Orca: an indented tag is processed as a tag too, see process_gcode_line()
+        comment.erase(0, std::min(comment.find_first_not_of(" \t"), comment.size()));
         if (comment.length() > 2 && comment.front() == ';') {
             comment = comment.substr(1);
             for (const std::string& s : _tags) {
@@ -4020,6 +4061,8 @@ void GCodeProcessor::reset()
     m_processing_homing_move = false;
     m_exclusion_volume_path_checker.clear();
     m_cached_position.reset();
+    m_klipper_gcode_states.clear();
+    m_klipper_restore_motion_slots.clear();
     m_wiping = false;
     m_flushing = false;
     m_virtual_flushing = false;
@@ -4573,6 +4616,16 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
             process_SET_PRESSURE_ADVANCE(line);
             return;
         }
+        if (ascii_iequals(cmd, "SAVE_GCODE_STATE"))
+        {
+            process_SAVE_GCODE_STATE(line);
+            return;
+        }
+        if (ascii_iequals(cmd, "RESTORE_GCODE_STATE"))
+        {
+            process_RESTORE_GCODE_STATE(line);
+            return;
+        }
     }
 
     if (cmd.length() > 1) {
@@ -4580,10 +4633,15 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line, bool
         m_command_processor.process_comand(cmd, line);
     }
     else {
-        const std::string &comment = line.raw();
+        // Orca: skip the indentation before the ';', as parse_file() does when a .gcode file is opened, so an
+        // indented ";VG1" or tag (e.g. inside a custom G-code {if} block) is processed like an unindented one.
+        const std::string &raw = line.raw();
+        const char *raw_end = raw.data() + raw.size();
+        const char *comment_begin = skip_whitespaces(raw.data(), raw_end);
+        const std::string_view comment(comment_begin, raw_end - comment_begin);
         if (comment.length() > 2 && comment.front() == ';')
         {
-            std::string comment_content = comment.substr(1); // only format like ";V{cmd}" is valid
+            std::string comment_content(comment.substr(1)); // only format like ";V{cmd}" is valid
             if (comment_content[0] == 'V' || comment_content[0] == 'v') {
                 GCodeReader reader;
                 GCodeReader::GCodeLine new_line;
@@ -7108,6 +7166,75 @@ void GCodeProcessor::process_SET_PRESSURE_ADVANCE(const GCodeReader::GCodeLine& 
         } catch (...) {}
         m_pressure_advance = std::max(0.0f, pa_value);
     }
+}
+
+// Value of a Klipper "KEY=value" parameter, or the fallback when the line has none.
+static std::string klipper_param(const std::string& raw, const char* key, const std::string& fallback)
+{
+    // Klipper cuts the line at the first ';' before it reads the parameters.
+    const std::string command = raw.substr(0, raw.find(';'));
+    const std::regex regex(std::string(R"((?:^|\s))") + key + R"(\s*=\s*(\S+))", std::regex::icase);
+    std::smatch matches;
+    return std::regex_search(command, matches, regex) && matches.size() > 1 ? matches[1].str() : fallback;
+}
+
+void GCodeProcessor::process_SAVE_GCODE_STATE(const GCodeReader::GCodeLine& line)
+{
+    KlipperGCodeState& state = m_klipper_gcode_states[klipper_param(line.raw(), "NAME", "default")];
+    state.origin                   = m_origin;
+    state.axis_origin_known        = m_axis_origin_known;
+    state.position                 = m_end_position;
+    state.axis_position_known      = m_axis_position_known;
+    state.global_positioning_type  = m_global_positioning_type;
+    state.e_local_positioning_type = m_e_local_positioning_type;
+    state.feedrate                 = m_feedrate;
+}
+
+void GCodeProcessor::process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& line)
+{
+    // Klipper reports an error for an unknown name and changes nothing.
+    const auto it = m_klipper_gcode_states.find(klipper_param(line.raw(), "NAME", "default"));
+    // Every restore line claims one slot in command order; the value records whether this pass
+    // ran the internal MOVE=1 travel. A travel consumes a g1 line id (process_G1 counts the
+    // command before its zero-displacement test) but has no line of its own in the exported file,
+    // so run_post_process, which walks the same file in the same order, replays exactly those
+    // slots - including a travel that ends up as a no-op.
+    const bool move_to_saved = it != m_klipper_gcode_states.end() && klipper_param(line.raw(), "MOVE", "0") != "0";
+    m_klipper_restore_motion_slots.push_back(move_to_saved ? 1 : 0);
+    if (it == m_klipper_gcode_states.end())
+        return;
+
+    const KlipperGCodeState& state = it->second;
+    // Klipper restores the G92 offsets, so later moves use the coordinates in force at save time.
+    for (unsigned char a = X; a <= Z; ++a)
+        m_origin[a] = state.origin[a];
+    m_axis_origin_known = state.axis_origin_known;
+
+    // MOVE=1 travels back to the saved position, at MOVE_SPEED (mm/s) or the restored speed.
+    if (move_to_saved) {
+        float speed = state.feedrate;
+        try {
+            const float move_speed = std::stof(klipper_param(line.raw(), "MOVE_SPEED", ""));
+            if (std::isfinite(move_speed) && move_speed > 0.0f)
+                speed = move_speed;
+        } catch (const std::exception&) {
+            // No usable MOVE_SPEED: keep the restored speed.
+        }
+        m_global_positioning_type = EPositioningType::Absolute;
+        process_G1({ double(state.position[X]) - m_origin[X], double(state.position[Y]) - m_origin[Y],
+                     double(state.position[Z]) - m_origin[Z], std::nullopt },
+                   double(speed) / MMMIN_TO_MMSEC);
+        m_axis_position_known = state.axis_position_known;
+    }
+
+    m_global_positioning_type  = state.global_positioning_type;
+    m_e_local_positioning_type = state.e_local_positioning_type;
+    m_feedrate                 = state.feedrate;
+    // Klipper keeps the extruder where it is and shifts the E offset, so the G-code E value
+    // reads as it did at save time. The saved position is kept in double precision, so a small
+    // E increment written at a large E coordinate survives the restore.
+    m_origin[E]       = state.origin[E];
+    m_end_position[E] = state.position[E];
 }
 
 void GCodeProcessor::process_M107(const GCodeReader::GCodeLine& line)
