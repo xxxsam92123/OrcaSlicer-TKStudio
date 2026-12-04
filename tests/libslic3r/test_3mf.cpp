@@ -3041,9 +3041,12 @@ TEST_CASE("Legacy 3MF archives project fan bands by logical filament", "[3mf][Ov
     const std::string path = fixture.string();
     DynamicPrintConfig seed = DynamicPrintConfig::full_print_config();
     DynamicPrintConfig loaded;
+    ScopedTemporaryDir load_backup("orca_fan_legacy_load");
     Model loaded_model;
     ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::Disable};
     if (orca_json) {
+        // The project reader extracts its JSON to the destination model's backup directory.
+        loaded_model.set_backup_path(load_backup.string());
         StoreParams params;
         params.path = path.c_str();
         params.model = &model;
@@ -3098,6 +3101,7 @@ TEST_CASE("Legacy 3MF archives project fan bands by logical filament", "[3mf][Ov
     }
     REQUIRE_FALSE(loaded_model.objects.empty());
     const auto check = [&](const char *key, const std::vector<int> &want) {
+        CAPTURE(key);
         const auto *option = loaded.option<ConfigOptionInts>(key);
         REQUIRE(option != nullptr);
         CHECK(option->values == want);
