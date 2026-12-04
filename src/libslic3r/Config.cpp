@@ -51,6 +51,7 @@
 //BBS: add json support
 #include "libslic3r.h"
 #include "libslic3r_version.h"
+#include "PrinterAssetRef.hpp"
 #include "nlohmann/json.hpp"
 
 using namespace nlohmann;
@@ -1675,17 +1676,109 @@ void ConfigBase::for_each_plugin_capability(const std::function<void(const std::
     }
 }
 
-std::string ConfigBase::plugin_reference(const std::string& capability_name, const std::string& plugin_type) const
+// True when `entry` names the pack `ref` names: a cloud pack by its uuid (case-insensitively), a pack
+// installed by hand by its plugin key (exactly). Entries carry no type, so this is what keeps two
+// packs of the same capability name apart.
+static bool manifest_entry_names_pack(const PluginCapabilityRef &entry, const PrinterAssetRef &ref)
 {
+    return entry.uuid.empty() ? entry.name == ref.plugin_id : boost::algorithm::iequals(entry.uuid, ref.plugin_id);
+}
+
+// The manifest entry that names the pack a bed file references and carries `capability_name`, or
+// empty when the manifest holds no entry for that exact pack.
+static std::string printer_asset_manifest_entry(const ConfigBase &config, const PrinterAssetRef &ref,
+                                                const std::string &capability_name)
+{
+    const auto *manifest = config.option<ConfigOptionStrings>(config.plugin_manifest_key());
+    if (manifest == nullptr)
+        return {};
+    for (const std::string &entry : manifest->values) {
+        const std::optional<PluginCapabilityRef> parsed = parse_capability_ref(entry);
+        if (parsed && parsed->capability_name == capability_name && manifest_entry_names_pack(*parsed, ref))
+            return entry;
+    }
+    return {};
+}
+
+// The resolver's reference for `capability_name`, accepted only when it names the very pack the bed
+// file references. The resolver finds a capability by name alone, so another pack (or a printer
+// agent) that happens to share the capability name must not answer for this bed file.
+static std::string printer_asset_resolver_entry(const std::function<std::string(std::string, std::string)> &resolver,
+                                                const std::string &capability_name, const std::string &plugin_type,
+                                                const PrinterAssetRef &ref)
+{
+    if (!resolver)
+        return {};
+    const std::string                        entry  = resolver(capability_name, plugin_type);
+    const std::optional<PluginCapabilityRef> parsed = parse_capability_ref(entry);
+    if (!parsed || parsed->capability_name != capability_name || !manifest_entry_names_pack(*parsed, ref))
+        return {};
+    return entry;
+}
+
+std::vector<std::string> ConfigBase::printer_asset_bed_references(const PrinterAssetRef &ref,
+                                                                  const std::vector<std::string> &capability_names,
+                                                                  const std::string &plugin_type) const
+{
+    std::vector<std::string> refs;
+    for (const std::string &capability_name : capability_names) {
+        std::string entry = printer_asset_manifest_entry(*this, ref, capability_name);
+        if (entry.empty())
+            entry = printer_asset_resolver_entry(resolve_capability_fn, capability_name, plugin_type, ref);
+        if (!entry.empty() && std::find(refs.begin(), refs.end(), entry) == refs.end())
+            refs.emplace_back(std::move(entry));
+    }
+    return refs;
+}
+
+std::vector<std::string> ConfigBase::printer_asset_references(const std::string &capability_name,
+                                                             const std::string &plugin_type) const
+{
+    std::vector<std::string> refs;
+    const auto *names = this->option<ConfigOptionStrings>("printer_asset_plugins");
+    if (names == nullptr || std::find(names->values.begin(), names->values.end(), capability_name) == names->values.end())
+        return refs;
+
+    // The bed files reference their packs by "orcacloud-asset/<plugin id>/<file>", so a preset may
+    // name several packs with one capability name. Resolve each bed file on its own identity and keep
+    // each pack's own entry: a bed file whose pack no entry names stays unresolved rather than
+    // borrowing the entry of another pack (or of a printer agent) that shares its name.
+    for (const char *key : {"bed_custom_texture", "bed_custom_model"}) {
+        const auto                          *value = this->option<ConfigOptionString>(key);
+        const std::optional<PrinterAssetRef> ref   = value != nullptr ? parse_printer_asset_ref(value->value) : std::nullopt;
+        if (!ref)
+            continue;
+        for (std::string &entry : this->printer_asset_bed_references(*ref, { capability_name }, plugin_type))
+            if (std::find(refs.begin(), refs.end(), entry) == refs.end())
+                refs.emplace_back(std::move(entry));
+    }
+    return refs;
+}
+
+std::vector<std::string> ConfigBase::plugin_references(const std::string &opt_key, const std::string &capability_name,
+                                                       const std::string &plugin_type) const
+{
+    // A printer's bed files pin their packs by identity, so each selected bed file resolves its own
+    // pack instead of the first capability a name lookup finds.
+    if (opt_key == "printer_asset_plugins")
+        return this->printer_asset_references(capability_name, plugin_type);
+
     if (std::string ref = resolve_capability_fn(capability_name, plugin_type); !ref.empty())
-        return ref;
+        return { std::move(ref) };
+
     // A capability that is not loaded here (its plugin is not installed on this machine yet) keeps the
     // entry the manifest already holds, so saving the preset here does not drop the plugin that other
-    // machines are offered to install.
-    if (const auto* manifest = this->option<ConfigOptionStrings>(this->plugin_manifest_key()))
-        for (const std::string& entry : manifest->values)
-            if (const auto ref = parse_capability_ref(entry); ref && ref->capability_name == capability_name)
-                return entry;
+    // machines are offered to install. Entries the bed files pin to a pack belong to that pack and
+    // never answer for another option of the same capability name (e.g. a printer agent).
+    const std::vector<std::string> claimed = this->printer_asset_references(capability_name, "resource-printer-asset");
+    if (const auto *manifest = this->option<ConfigOptionStrings>(this->plugin_manifest_key()))
+        for (const std::string &entry : manifest->values) {
+            const auto ref = parse_capability_ref(entry);
+            if (!ref || ref->capability_name != capability_name ||
+                std::find(claimed.begin(), claimed.end(), entry) != claimed.end())
+                continue;
+            return { entry };
+        }
     return {};
 }
 
@@ -1695,13 +1788,13 @@ std::vector<std::string> ConfigBase::collect_plugin_manifest() const
     if (!resolve_capability_fn)
         return refs;
 
-    // Resolve each capability value and append its full reference, dropping duplicates (preserving
+    // Resolve each capability value and append its full reference(s), dropping duplicates (preserving
     // insertion order). A value with no reference to write is skipped; unresolved_plugin_capabilities()
     // reports those values so a GUI save can prompt.
-    this->for_each_plugin_capability([this, &refs](const std::string& /* opt_key */, const std::string& plugin_type, const std::string& capability_name) {
-        std::string ref = this->plugin_reference(capability_name, plugin_type);
-        if (!ref.empty() && std::find(refs.begin(), refs.end(), ref) == refs.end())
-            refs.emplace_back(std::move(ref));
+    this->for_each_plugin_capability([this, &refs](const std::string& opt_key, const std::string& plugin_type, const std::string& capability_name) {
+        for (std::string &ref : this->plugin_references(opt_key, capability_name, plugin_type))
+            if (std::find(refs.begin(), refs.end(), ref) == refs.end())
+                refs.emplace_back(std::move(ref));
     });
     return refs;
 }
@@ -1714,16 +1807,43 @@ std::vector<UnresolvedPluginCapability> ConfigBase::unresolved_plugin_capabiliti
     if (!resolve_capability_fn)
         return unresolved;
 
-    // Same walk and same reference lookup as collect_plugin_manifest: a value is reported here exactly
-    // when the serializer would omit it.
-    this->for_each_plugin_capability([this, &unresolved](const std::string& opt_key, const std::string& plugin_type, const std::string& capability_name) {
-        if (!this->plugin_reference(capability_name, plugin_type).empty())
-            return;
-        const auto matches = [&opt_key, &capability_name](const UnresolvedPluginCapability& entry) {
+    const auto append_unresolved = [&unresolved](const std::string &opt_key, const std::string &capability_name) {
+        const auto matches = [&opt_key, &capability_name](const UnresolvedPluginCapability &entry) {
             return entry.opt_key == opt_key && entry.capability_name == capability_name;
         };
         if (std::none_of(unresolved.begin(), unresolved.end(), matches))
             unresolved.push_back(UnresolvedPluginCapability{ opt_key, capability_name });
+    };
+
+    // printer_asset_plugins holds capability names, not pack identities: a preset may name two packs
+    // that share one name. Report each selected bed file whose own pack has no reference, so one
+    // resolved pack cannot hide another a save would drop. The report names the bed setting and the
+    // file's reference; neither is a capability name, so the generic walk below would miss them.
+    const auto *asset_names = this->option<ConfigOptionStrings>("printer_asset_plugins");
+    if (asset_names != nullptr) {
+        const ConfigOptionDef *asset_def   = this->def() != nullptr ? this->def()->get("printer_asset_plugins") : nullptr;
+        const std::string      plugin_type = asset_def != nullptr ? asset_def->plugin_type : std::string();
+        for (const char *key : {"bed_custom_texture", "bed_custom_model"}) {
+            const auto                          *value = this->option<ConfigOptionString>(key);
+            const std::optional<PrinterAssetRef> ref   = value != nullptr ? parse_printer_asset_ref(value->value) : std::nullopt;
+            // A plain (non-asset) path is not a plugin dependency and stays silent. An asset URI is
+            // only backed when at least one selected pack names it, so an empty name list or an
+            // unmatched name is a reference the save would drop.
+            if (!ref || (!asset_names->values.empty() &&
+                         !this->printer_asset_bed_references(*ref, asset_names->values, plugin_type).empty()))
+                continue;
+            append_unresolved(key, value->value);
+        }
+    }
+
+    // Same walk and same reference lookup as collect_plugin_manifest: a value is reported here exactly
+    // when the serializer would omit it. printer_asset_plugins is reported per bed file above.
+    this->for_each_plugin_capability([this, &append_unresolved](const std::string& opt_key, const std::string& plugin_type, const std::string& capability_name) {
+        if (opt_key == "printer_asset_plugins")
+            return;
+        if (!this->plugin_references(opt_key, capability_name, plugin_type).empty())
+            return;
+        append_unresolved(opt_key, capability_name);
     });
     return unresolved;
 }

@@ -1076,6 +1076,183 @@ TEST_CASE("A printer preset keeps the printer_plugins entry of a capability not 
     CHECK(config->option("plugins") == nullptr);
 }
 
+TEST_CASE("Saving a printer preset keeps the manifest entries for the packs named by its bed files",
+          "[Config][plugins][sync-printer-assets]") {
+    const std::string capability_name = "Shared Bed";
+    const std::string model_pack_id = "3f2a6c1e-8d4b-4c2a-9e7f-1a2b3c4d5e6f";
+    const std::string texture_pack_id = "9b1d0000-0000-4000-8000-000000000000";
+    const std::string model_uri = "orcacloud-asset/" + model_pack_id + "/bed.stl";
+    const std::string texture_uri = "orcacloud-asset/" + texture_pack_id + "/plate.png";
+    const std::string model_entry = "Model Pack;" + model_pack_id + ";" + capability_name;
+    const std::string texture_entry = "Texture Pack;" + texture_pack_id + ";" + capability_name;
+    const std::string installed_pack = "Other Pack;aaaaaaaa-0000-4000-8000-000000000000;" + capability_name;
+    const std::string installed_agent = "Current Agent;;" + capability_name;
+
+    // Configure the same name/type resolver seam as the GUI without loading any plugins. Only the
+    // unrelated pack is installed; a printer agent with the same capability name resolves by type.
+    struct ScopedResolverReset {
+        ~ScopedResolverReset() { ConfigBase::set_resolve_capability_fn(nullptr); }
+    } resolver_reset;
+    ConfigBase::set_resolve_capability_fn([&](const std::string& name, const std::string& type) {
+        if (name == capability_name) {
+            if (type == "resource-printer-asset")
+                return installed_pack;
+            if (type == "printer-connection")
+                return installed_agent;
+        }
+        return std::string();
+    });
+
+    std::unique_ptr<DynamicPrintConfig> printer(DynamicPrintConfig::new_from_defaults_keys(
+        {"bed_custom_model", "bed_custom_texture", "printer_asset_plugins", "printer_agent", "printer_plugins"}));
+    printer->set("bed_custom_model", model_uri);
+    printer->set("bed_custom_texture", texture_uri);
+    printer->set("printer_agent", capability_name);
+    // The config reaching the serializer already carries the exact entries for its missing packs.
+    printer->option<ConfigOptionStrings>("printer_asset_plugins")->values = {capability_name};
+    printer->option<ConfigOptionStrings>("printer_plugins")->values = {
+        model_entry, texture_entry, "Previous Agent;;" + capability_name};
+
+    ScopedTemporaryFile temp(".json");
+    printer->save_to_json(temp.string(), "Printer with two bed packs", "User", "1.0.0");
+
+    boost::nowide::ifstream input(temp.string());
+    REQUIRE(input.is_open());
+    const auto saved = nlohmann::json::parse(input);
+    CHECK(saved.at("bed_custom_model") == model_uri);
+    CHECK(saved.at("bed_custom_texture") == texture_uri);
+    const auto manifest = saved.at("printer_plugins").get<std::vector<std::string>>();
+    const std::vector<std::string> expected{model_entry, texture_entry, installed_agent};
+    CHECK_THAT(manifest, Catch::Matchers::UnorderedEquals(expected));
+}
+
+TEST_CASE("Two bed files of one capability name resolve per pack, and the missing one is reported alone",
+          "[Config][plugins][sync-printer-assets]") {
+    const std::string capability_name  = "Shared Bed";
+    const std::string model_pack_id    = "3f2a6c1e-8d4b-4c2a-9e7f-1a2b3c4d5e6f";
+    const std::string texture_pack_id  = "9b1d0000-0000-4000-8000-000000000000";
+    const std::string model_uri        = "orcacloud-asset/" + model_pack_id + "/bed.stl";
+    const std::string texture_uri      = "orcacloud-asset/" + texture_pack_id + "/plate.png";
+    const std::string model_entry      = "Model Pack;" + model_pack_id + ";" + capability_name;
+    const std::string wrong_entry      = "Other Pack;aaaaaaaa-0000-4000-8000-000000000000;" + capability_name;
+
+    struct ScopedResolverReset {
+        ~ScopedResolverReset() { ConfigBase::set_resolve_capability_fn(nullptr); }
+    } resolver_reset;
+    ConfigBase::set_resolve_capability_fn([&](const std::string& name, const std::string& type) {
+        return name == capability_name && type == "resource-printer-asset" ? wrong_entry : std::string();
+    });
+
+    std::unique_ptr<DynamicPrintConfig> printer(DynamicPrintConfig::new_from_defaults_keys(
+        {"bed_custom_model", "bed_custom_texture", "printer_asset_plugins", "printer_plugins"}));
+    printer->set("bed_custom_model", model_uri);
+    printer->set("bed_custom_texture", texture_uri);
+    printer->option<ConfigOptionStrings>("printer_asset_plugins")->values = {capability_name};
+    // Only the model's pack has an exact entry; the texture's pack is a distinct identity nothing
+    // names, and the resolver's answer belongs to a third pack that shares the capability name.
+    printer->option<ConfigOptionStrings>("printer_plugins")->values = {model_entry};
+
+    const std::vector<UnresolvedPluginCapability> unresolved = printer->unresolved_plugin_capabilities();
+    printer->update_plugin_manifest();
+
+    // The wrong pack must not stand in for either bed file, and the model's entry must survive.
+    CHECK(printer->option<ConfigOptionStrings>("printer_plugins")->values == std::vector<std::string>{model_entry});
+    // Only the texture file is unresolved, reported by its bed setting and its own reference.
+    REQUIRE(unresolved.size() == 1);
+    CHECK(unresolved.front().opt_key == "bed_custom_texture");
+    CHECK(unresolved.front().capability_name == texture_uri);
+}
+
+TEST_CASE("A bed file's pack resolves only through a reference naming its own identity",
+          "[Config][plugins][sync-printer-assets]") {
+    const std::string capability_name = "Shared Bed";
+    const std::string pack_id         = "3f2a6c1e-8d4b-4c2a-9e7f-1a2b3c4d5e6f";
+    const std::string uri             = "orcacloud-asset/" + pack_id + "/bed.stl";
+    const std::string exact_entry     = "Model Pack;" + pack_id + ";" + capability_name;
+    const std::string wrong_entry     = "Other Pack;aaaaaaaa-0000-4000-8000-000000000000;" + capability_name;
+
+    struct ScopedResolverReset {
+        ~ScopedResolverReset() { ConfigBase::set_resolve_capability_fn(nullptr); }
+    } resolver_reset;
+
+    std::unique_ptr<DynamicPrintConfig> printer(DynamicPrintConfig::new_from_defaults_keys(
+        {"bed_custom_model", "printer_asset_plugins", "printer_plugins"}));
+    printer->set("bed_custom_model", uri);
+    printer->option<ConfigOptionStrings>("printer_asset_plugins")->values = {capability_name};
+
+    // A name-only hit that names another pack is not this bed file's pack, so it is no reference.
+    ConfigBase::set_resolve_capability_fn([&](const std::string& name, const std::string& type) {
+        return name == capability_name && type == "resource-printer-asset" ? wrong_entry : std::string();
+    });
+    CHECK(printer->unresolved_plugin_capabilities().size() == 1);
+    printer->update_plugin_manifest();
+    CHECK(printer->option<ConfigOptionStrings>("printer_plugins")->values.empty());
+
+    // The same resolver answering with the bed file's own pack is accepted as its reference.
+    ConfigBase::set_resolve_capability_fn([&](const std::string& name, const std::string& type) {
+        return name == capability_name && type == "resource-printer-asset" ? exact_entry : std::string();
+    });
+    const std::vector<UnresolvedPluginCapability> unresolved = printer->unresolved_plugin_capabilities();
+    printer->update_plugin_manifest();
+    CHECK(unresolved.empty());
+    CHECK(printer->option<ConfigOptionStrings>("printer_plugins")->values == std::vector<std::string>{exact_entry});
+}
+
+TEST_CASE("A printer with no bed pack writes no asset reference, resolver or not",
+          "[Config][plugins][sync-printer-assets]") {
+    const std::string capability_name = "Shared Bed";
+    const std::string pack_id         = "3f2a6c1e-8d4b-4c2a-9e7f-1a2b3c4d5e6f";
+    const std::string uri             = "orcacloud-asset/" + pack_id + "/bed.stl";
+    const std::string entry           = "Model Pack;" + pack_id + ";" + capability_name;
+    const std::string wrong_entry     = "Other Pack;aaaaaaaa-0000-4000-8000-000000000000;" + capability_name;
+
+    struct ScopedResolverReset {
+        ~ScopedResolverReset() { ConfigBase::set_resolve_capability_fn(nullptr); }
+    } resolver_reset;
+
+    std::unique_ptr<DynamicPrintConfig> printer(DynamicPrintConfig::new_from_defaults_keys(
+        {"bed_custom_model", "printer_asset_plugins", "printer_plugins"}));
+    printer->set("bed_custom_model", "/Users/me/bed.stl");
+    printer->option<ConfigOptionStrings>("printer_asset_plugins")->values = {capability_name};
+
+    // A stale name with no bed file behind it must not turn the resolver's pack into a reference.
+    ConfigBase::set_resolve_capability_fn([&](const std::string& name, const std::string& type) {
+        return name == capability_name && type == "resource-printer-asset" ? wrong_entry : std::string();
+    });
+    CHECK(printer->unresolved_plugin_capabilities().empty());
+    printer->update_plugin_manifest();
+    CHECK(printer->option<ConfigOptionStrings>("printer_plugins")->values.empty());
+
+    // Headless (no resolver): the manifest loaded from disk is left as it is, and nothing is reported.
+    ConfigBase::set_resolve_capability_fn(nullptr);
+    printer->set("bed_custom_model", uri);
+    printer->option<ConfigOptionStrings>("printer_plugins")->values = {entry};
+    CHECK(printer->unresolved_plugin_capabilities().empty());
+    printer->update_plugin_manifest();
+    CHECK(printer->option<ConfigOptionStrings>("printer_plugins")->values == std::vector<std::string>{entry});
+}
+
+TEST_CASE("A bed asset URI without capability metadata reports its missing reference", "[Config][plugins][sync-printer-assets]") {
+    const std::string uri = "orcacloud-asset/3f2a6c1e-8d4b-4c2a-9e7f-1a2b3c4d5e6f/bed.stl";
+    struct ScopedResolverReset {
+        ~ScopedResolverReset() { ConfigBase::set_resolve_capability_fn(nullptr); }
+    } resolver_reset;
+    ConfigBase::set_resolve_capability_fn([](const std::string &, const std::string &) { return std::string{}; });
+
+    std::unique_ptr<DynamicPrintConfig> printer(DynamicPrintConfig::new_from_defaults_keys(
+        {"bed_custom_model", "bed_custom_texture", "printer_asset_plugins", "printer_plugins"}));
+    printer->option<ConfigOptionStrings>("printer_asset_plugins")->values.clear();
+    printer->set("bed_custom_model", uri);
+    printer->set("bed_custom_texture", "custom-plate.png");
+
+    // A valid plugin URI should be reported even when the legacy preset lacks its name.
+    // A plain custom texture is not a plugin dependency and must not be reported.
+    const auto unresolved = printer->unresolved_plugin_capabilities();
+    REQUIRE(unresolved.size() == 1);
+    CHECK(unresolved.front().opt_key == "bed_custom_model");
+    CHECK(unresolved.front().capability_name == uri);
+}
+
 TEST_CASE("Legacy printer plugin references move into printer_plugins on load", "[Config][plugins]") {
     // A printer preset written before "printer_plugins" existed carries its references under the
     // process preset's key, which is not a printer option; remove_invalid_keys would report and drop

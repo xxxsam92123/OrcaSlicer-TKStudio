@@ -194,23 +194,74 @@ std::string resolve_printer_asset_value(const std::string &value)
     return ref ? PluginPrinterAssets::instance().resolve(*ref) : value;
 }
 
+// The installed plugin `ref` names (a cloud pack by uuid, a pack installed by hand by plugin key)
+// and its only printer-asset capability; enabled or not, since a disabled pack is still installed.
+// Returns false when the plugin is not installed here or provides none, or several (which the
+// reference alone cannot tell apart).
+static bool installed_pack_identity(const PrinterAssetRef &ref, PluginDescriptor &descriptor, std::string &capability_name)
+{
+    const auto matches = [&ref](const PluginDescriptor &candidate) {
+        return candidate.is_cloud_plugin() ? boost::algorithm::iequals(candidate.cloud_uuid(), ref.plugin_id)
+                                           : candidate.plugin_key == ref.plugin_id;
+    };
+
+    std::vector<std::pair<std::string, std::string>> found; // plugin key, capability name
+    for (const auto &capability : PluginManager::instance().get_plugin_capabilities("", PluginCapabilityType::ResourcePrinterAsset,
+                                                                                     /*only_enabled=*/false)) {
+        if (!capability)
+            continue;
+        PluginDescriptor candidate;
+        if (!PluginManager::instance().try_get_plugin_descriptor(capability->identity().plugin_key, candidate) || !matches(candidate))
+            continue;
+        found.emplace_back(capability->identity().plugin_key, capability->name());
+    }
+    if (found.size() != 1 || !PluginManager::instance().try_get_plugin_descriptor(found.front().first, descriptor))
+        return false;
+    capability_name = found.front().second;
+    return true;
+}
+
 // The name of the ResourcePrinterAsset capability an installed plugin provides for `ref`, enabled or
 // not, or empty when the plugin is not installed here or provides none (or several).
 static std::string installed_capability_name(const PrinterAssetRef &ref)
 {
-    PluginManager   &manager = PluginManager::instance();
     PluginDescriptor descriptor;
-    if (!manager.try_get_plugin_descriptor(ref.plugin_id, descriptor))
-        return {};
-    const auto capabilities = manager.get_plugin_capabilities(descriptor.plugin_key, PluginCapabilityType::ResourcePrinterAsset,
-                                                              /*only_enabled=*/false);
-    return capabilities.size() == 1 ? capabilities.front()->name() : std::string();
+    std::string      capability_name;
+    return installed_pack_identity(ref, descriptor, capability_name) ? std::move(capability_name) : std::string();
 }
 
-// The plugin a manifest entry names: its uuid for a cloud plugin, else its key (the first field).
-static const std::string &manifest_plugin_id(const PluginCapabilityRef &entry)
+// The exact "name;uuid;capability" reference the resolver would produce for the pack a selected bed
+// file names, built from the installed plugin's own descriptor: a cloud pack keeps its display name
+// and uuid, a pack installed by hand its plugin key with an empty uuid. Seeding it before the
+// manifest rebuild keeps a newly selected pack's identity even when the preset's manifest does not
+// name it yet (or names it with a stale capability). Empty when the plugin is not installed here or
+// its capability cannot be told apart.
+static std::string installed_pack_ref(const PrinterAssetRef &ref)
 {
-    return entry.uuid.empty() ? entry.name : entry.uuid;
+    // A loaded pack's registry entry knows which of its capabilities the file belongs to.
+    const std::string pack_id = boost::algorithm::to_lower_copy(ref.plugin_id);
+    for (const PrinterAssetPackEntry &entry : PluginPrinterAssets::instance().entries())
+        if (!pack_file(entry, pack_id, ref).empty()) {
+            PluginDescriptor descriptor;
+            if (PluginManager::instance().try_get_plugin_descriptor(entry.plugin_key, descriptor))
+                return (descriptor.is_cloud_plugin() ? descriptor.name : descriptor.plugin_key) + ';' + descriptor.cloud_uuid() + ';' +
+                       entry.display_name;
+        }
+
+    PluginDescriptor descriptor;
+    std::string      capability_name;
+    if (!installed_pack_identity(ref, descriptor, capability_name))
+        return {};
+    return (descriptor.is_cloud_plugin() ? descriptor.name : descriptor.plugin_key) + ';' + descriptor.cloud_uuid() + ';' +
+           capability_name;
+}
+
+// True when `entry` names the pack `ref` names: a cloud pack by its uuid (case-insensitively), a pack
+// installed by hand by its plugin key (exactly). Entries carry no type, so this exact identity is
+// what keeps two packs of the same capability name apart.
+static bool manifest_entry_names_pack(const PluginCapabilityRef &entry, const PrinterAssetRef &ref)
+{
+    return entry.uuid.empty() ? entry.name == ref.plugin_id : boost::algorithm::iequals(entry.uuid, ref.plugin_id);
 }
 
 // The capability name a manifest entry holds for the pack `ref` names, matched by uuid for a cloud
@@ -225,7 +276,7 @@ static std::string manifest_capability_name(const std::vector<const ConfigOption
             continue;
         for (const std::string &entry : manifest->values) {
             const std::optional<PluginCapabilityRef> parsed = parse_capability_ref(entry);
-            if (!parsed || !boost::algorithm::iequals(manifest_plugin_id(*parsed), ref.plugin_id))
+            if (!parsed || !manifest_entry_names_pack(*parsed, ref))
                 continue;
             if (std::find(known_names.begin(), known_names.end(), parsed->capability_name) != known_names.end())
                 return parsed->capability_name;
@@ -236,63 +287,92 @@ static std::string manifest_capability_name(const std::vector<const ConfigOption
     return first_match;
 }
 
+// Appends the manifest entries that name `ref`'s pack exactly: a cloud pack by its uuid (case
+// insensitively), a pack installed by hand by its plugin key (exactly). Among a pack's entries those
+// whose capability name the config already lists as an asset pack win, so a plugin's other capability
+// of the same id cannot be seeded for it; without one the first entry is used. The manifest entries
+// carry no type, so this exact identity is what keeps two packs of the same capability name apart.
+static void seed_exact_manifest_refs(const std::vector<const ConfigOptionStrings *> &manifests, const PrinterAssetRef &ref,
+                                     const std::vector<std::string> &known_names, std::vector<std::string> &seeds)
+{
+    std::vector<std::string> named;
+    std::string              first_match;
+    for (const ConfigOptionStrings *manifest : manifests) {
+        if (manifest == nullptr)
+            continue;
+        for (const std::string &entry : manifest->values) {
+            const std::optional<PluginCapabilityRef> parsed = parse_capability_ref(entry);
+            if (!parsed)
+                continue;
+            const bool names_pack = parsed->uuid.empty() ? parsed->name == ref.plugin_id
+                                                         : boost::algorithm::iequals(parsed->uuid, ref.plugin_id);
+            if (!names_pack)
+                continue;
+            if (std::find(known_names.begin(), known_names.end(), parsed->capability_name) != known_names.end()) {
+                if (std::find(named.begin(), named.end(), entry) == named.end())
+                    named.push_back(entry);
+            } else if (first_match.empty()) {
+                first_match = entry;
+            }
+        }
+    }
+    if (named.empty() && !first_match.empty())
+        named.push_back(std::move(first_match));
+    for (std::string &entry : named)
+        if (std::find(seeds.begin(), seeds.end(), entry) == seeds.end())
+            seeds.push_back(std::move(entry));
+}
+
 void update_printer_asset_plugins(DynamicPrintConfig &config, const ConfigOptionStrings *fallback_manifest)
 {
     auto *names_option = config.option<ConfigOptionStrings>("printer_asset_plugins");
     if (names_option == nullptr)
         return;
 
-    const std::vector<const ConfigOptionStrings *> manifests{config.option<ConfigOptionStrings>("printer_plugins"), fallback_manifest};
+    auto *manifest = config.option<ConfigOptionStrings>("printer_plugins", true);
+    if (manifest == nullptr)
+        return;
+
+    const std::vector<const ConfigOptionStrings *> manifests{manifest, fallback_manifest};
     std::vector<std::string>                       names;
-    std::vector<std::string>                       pack_ids;
+    std::vector<std::string>                       exact_refs;
     for (const char *key : {"bed_custom_texture", "bed_custom_model"}) {
         const auto                          *value = config.option<ConfigOptionString>(key);
         const std::optional<PrinterAssetRef> ref   = value != nullptr ? parse_printer_asset_ref(value->value) : std::nullopt;
         if (!ref)
             continue;
-        pack_ids.push_back(ref->plugin_id);
         std::string name = PluginPrinterAssets::instance().capability_name(*ref);
         if (name.empty())
             name = installed_capability_name(*ref);
         if (name.empty())
             name = manifest_capability_name(manifests, *ref, names_option->values);
         if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end())
-            names.push_back(std::move(name));
+            names.push_back(name);
+
+        // Seed the exact entry that names this bed file's pack before the manifest is rebuilt. The
+        // rebuild resolves a capability by name alone, so without the entry it would swap in another
+        // pack (or a printer agent) of the same name. An installed pack is seeded from its own
+        // descriptor, since a pack picked now may not be in the manifest yet; a pack that is not
+        // installed here keeps the exact entry the current or saved manifest holds for it.
+        std::string seed = installed_pack_ref(*ref);
+        if (seed.empty()) {
+            std::vector<std::string> known_names = names_option->values;
+            for (const std::string &named : names)
+                if (std::find(known_names.begin(), known_names.end(), named) == known_names.end())
+                    known_names.push_back(named);
+            seed_exact_manifest_refs(manifests, *ref, known_names, exact_refs);
+        } else if (std::find(exact_refs.begin(), exact_refs.end(), seed) == exact_refs.end()) {
+            exact_refs.push_back(std::move(seed));
+        }
     }
 
-    const auto is_for_these_packs = [&pack_ids](const std::optional<PluginCapabilityRef> &parsed) {
-        return parsed && std::any_of(pack_ids.begin(), pack_ids.end(), [&parsed](const std::string &id) {
-            return boost::algorithm::iequals(manifest_plugin_id(*parsed), id);
-        });
-    };
-
-    // Take over the fallback's entries for these bed files' packs only, so the rebuild below can reuse
-    // them for packs that are not installed here (and nothing else leaks in without a resolver).
-    auto *manifest = config.option<ConfigOptionStrings>("printer_plugins", true);
-    if (fallback_manifest != nullptr)
-        for (const std::string &entry : fallback_manifest->values) {
-            const std::optional<PluginCapabilityRef> parsed = parse_capability_ref(entry);
-            if (is_for_these_packs(parsed) && std::find(manifest->values.begin(), manifest->values.end(), entry) == manifest->values.end())
-                manifest->values.push_back(entry);
-        }
-
-    // The entries these packs already have. The resolver finds a capability by name alone, so a loaded pack
-    // of another plugin with the same capability name would answer for a pack that is not loaded here.
-    std::vector<std::pair<std::string, PluginCapabilityRef>> own_entries;
-    for (const std::string &entry : manifest->values)
-        if (std::optional<PluginCapabilityRef> parsed = parse_capability_ref(entry); is_for_these_packs(parsed))
-            own_entries.emplace_back(entry, std::move(*parsed));
+    for (const std::string &entry : exact_refs)
+        if (std::find(manifest->values.begin(), manifest->values.end(), entry) == manifest->values.end())
+            manifest->values.push_back(entry);
 
     names_option->values = std::move(names);
     config.update_plugin_manifest();
 
-    for (const auto &[entry, own] : own_entries)
-        for (std::string &value : manifest->values) {
-            const std::optional<PluginCapabilityRef> other = parse_capability_ref(value);
-            if (other && other->capability_name == own.capability_name &&
-                !boost::algorithm::iequals(manifest_plugin_id(*other), manifest_plugin_id(own)))
-                value = entry;
-        }
     std::vector<std::string> unique;
     for (std::string &value : manifest->values)
         if (std::find(unique.begin(), unique.end(), value) == unique.end())

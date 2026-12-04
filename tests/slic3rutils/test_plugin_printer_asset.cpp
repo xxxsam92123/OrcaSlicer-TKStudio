@@ -24,6 +24,8 @@
 #include <catch2/catch_all.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_vector.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -385,6 +387,66 @@ TEST_CASE("A pack that is not loaded keeps its own manifest entry when another p
           std::vector<std::string>{"Voron Bed;3f2a6c1e-8d4b-4c2a-9e7f-1a2b3c4d5e6f;PEI Plate"});
 }
 
+TEST_CASE("A bed file's pack keeps its own manifest entry when another pack and the printer agent share its capability name",
+          "[PluginPrinterAsset]")
+{
+    struct ScopedResolver
+    {
+        ScopedResolver()
+        {
+            ConfigBase::set_resolve_capability_fn([](const std::string& name, const std::string& type) {
+                if (name != "Shared Bed")
+                    return std::string();
+                // A loaded pack of another plugin with the same capability name, and the agent the
+                // printer actually uses, are what a name-only lookup would settle on.
+                if (type == "resource-printer-asset")
+                    return std::string("Other Pack;aaaaaaaa-0000-4000-8000-000000000000;Shared Bed");
+                if (type == "printer-connection")
+                    return std::string("Current Agent;;Shared Bed");
+                return std::string();
+            });
+        }
+        ~ScopedResolver() { ConfigBase::set_resolve_capability_fn(nullptr); }
+    } resolver;
+
+    // Two packs with one capability name are referenced by the bed files, so neither may collapse to
+    // the other (or to "Other Pack") when the manifest is rebuilt.
+    const std::string model_pack    = "3f2a6c1e-8d4b-4c2a-9e7f-1a2b3c4d5e6f";
+    const std::string texture_pack  = "9b1d0000-0000-4000-8000-000000000000";
+    const std::string model_entry   = "Model Pack;" + model_pack + ";Shared Bed";
+    const std::string texture_entry = "Texture Pack;" + texture_pack + ";Shared Bed";
+
+    std::unique_ptr<DynamicPrintConfig> config(DynamicPrintConfig::new_from_defaults_keys(Preset::printer_options()));
+    config->set_key_value("bed_custom_model", new ConfigOptionString(make_printer_asset_ref(model_pack, "bed.stl")));
+    config->set_key_value("bed_custom_texture", new ConfigOptionString(make_printer_asset_ref(texture_pack, "plate.png")));
+    config->option<ConfigOptionString>("printer_agent", true)->value       = "Shared Bed";
+    config->option<ConfigOptionStrings>("printer_asset_plugins")->values   = {"Shared Bed"};
+    config->option<ConfigOptionStrings>("printer_plugins")->values         = {model_entry, texture_entry, "Previous Agent;;Shared Bed"};
+
+    update_printer_asset_plugins(*config);
+
+    CHECK(config->option<ConfigOptionStrings>("printer_asset_plugins")->values == std::vector<std::string>{"Shared Bed"});
+    // Both exact packs and the same-named agent survive; the agent's entry is the resolved one, not a
+    // pack's, and "Other Pack" is not referenced by any bed file here.
+    const std::vector<std::string> expected{model_entry, texture_entry, "Current Agent;;Shared Bed"};
+    CHECK_THAT(config->option<ConfigOptionStrings>("printer_plugins")->values, Catch::Matchers::UnorderedEquals(expected));
+
+    // A machine where the agent plugin is not installed keeps the inherited agent entry; the packs of
+    // the same name are pinned by the bed files, so neither may answer for printer_agent.
+    ConfigBase::set_resolve_capability_fn([](const std::string& name, const std::string& type) {
+        return name == "Shared Bed" && type == "resource-printer-asset"
+                   ? std::string("Other Pack;aaaaaaaa-0000-4000-8000-000000000000;Shared Bed")
+                   : std::string();
+    });
+    DynamicPrintConfig without_agent = *config;
+    without_agent.option<ConfigOptionStrings>("printer_plugins")->values = {model_entry, texture_entry, "Previous Agent;;Shared Bed"};
+
+    update_printer_asset_plugins(without_agent);
+
+    const std::vector<std::string> inherited{model_entry, texture_entry, "Previous Agent;;Shared Bed"};
+    CHECK_THAT(without_agent.option<ConfigOptionStrings>("printer_plugins")->values, Catch::Matchers::UnorderedEquals(inherited));
+}
+
 // ── Lifecycle (Python) ──────────────────────────────────────────────────────────────────────────
 
 TEST_CASE("Registering a pack again reports no change unless its files or name did", "[PluginPrinterAsset][PluginLifecycle][Python]")
@@ -568,4 +630,47 @@ TEST_CASE("The capability name of a pack follows the file a reference names", "[
     CHECK(packs.capability_name(PrinterAssetRef{plugin_key, "bed.stl"}) == "Voron Bed");
     CHECK(packs.capability_name(PrinterAssetRef{plugin_key, "plate.svg"}) == "Voron Plate");
     CHECK(packs.capability_name(PrinterAssetRef{plugin_key, "missing.stl"}).empty());
+}
+
+TEST_CASE("A newly selected installed pack is seeded from its own identity, and a cleared bed drops it",
+          "[PluginPrinterAsset][PluginResolver][Python]")
+{
+    ScopedPluginManager plugin_system;
+    if (!plugin_system.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    ScopedDataDir     data_dir_guard("asset-seed");
+    const std::string plugin_key = load_voron_pack(data_dir_guard);
+
+    struct ScopedResolver
+    {
+        ScopedResolver()
+        {
+            ConfigBase::set_resolve_capability_fn([](const std::string& name, const std::string& type) {
+                return name == "Voron Bed" && type == "resource-printer-asset"
+                           ? std::string("Other Pack;aaaaaaaa-0000-4000-8000-000000000000;Voron Bed")
+                           : std::string();
+            });
+        }
+        ~ScopedResolver() { ConfigBase::set_resolve_capability_fn(nullptr); }
+    } resolver;
+
+    std::unique_ptr<DynamicPrintConfig> config(DynamicPrintConfig::new_from_defaults_keys(Preset::printer_options()));
+    // The pack was just picked: the manifest still names another pack of the same capability name,
+    // which a name-only rebuild would keep instead of the selected pack.
+    config->set_key_value("bed_custom_model", new ConfigOptionString(make_printer_asset_ref(plugin_key, "bed.stl")));
+    config->option<ConfigOptionStrings>("printer_asset_plugins")->values = {"Voron Bed"};
+    config->option<ConfigOptionStrings>("printer_plugins")->values       = {"Other Pack;aaaaaaaa-0000-4000-8000-000000000000;Voron Bed"};
+
+    update_printer_asset_plugins(*config);
+
+    // Seeded from the installed pack's own descriptor (local pack key, no uuid).
+    CHECK(config->option<ConfigOptionStrings>("printer_asset_plugins")->values == std::vector<std::string>{"Voron Bed"});
+    CHECK(config->option<ConfigOptionStrings>("printer_plugins")->values == std::vector<std::string>{plugin_key + ";;Voron Bed"});
+
+    // Clearing the bed file drops the pack again rather than keeping (or reintroducing) a stale entry.
+    config->set_key_value("bed_custom_model", new ConfigOptionString("/Users/me/bed.stl"));
+    update_printer_asset_plugins(*config);
+    CHECK(config->option<ConfigOptionStrings>("printer_asset_plugins")->values.empty());
+    CHECK(config->option<ConfigOptionStrings>("printer_plugins")->values.empty());
 }

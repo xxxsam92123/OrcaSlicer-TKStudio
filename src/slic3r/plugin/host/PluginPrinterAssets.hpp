@@ -67,9 +67,10 @@ std::string resolve_printer_asset_value(const std::string &value);
 
 // Points a printer config's printer_asset_plugins at the packs its bed_custom_model and
 // bed_custom_texture come from, and rebuilds its manifest, so a machine without those packs is offered
-// them. A pack that is not installed here keeps the name its manifest entry holds, in the config's own
-// manifest or in `fallback_manifest` (e.g. the saved preset's). Does nothing for a config without
-// printer_asset_plugins.
+// them. Each bed file's pack is pinned by identity: an installed pack is seeded from its own
+// descriptor (uuid or local plugin key), otherwise from its exact entry in the config or in
+// `fallback_manifest` (e.g. the saved preset's), so another pack or printer agent of the same
+// capability name cannot take its place. Does nothing for a config without printer_asset_plugins.
 void update_printer_asset_plugins(DynamicPrintConfig &config, const ConfigOptionStrings *fallback_manifest = nullptr);
 
 } // namespace Slic3r

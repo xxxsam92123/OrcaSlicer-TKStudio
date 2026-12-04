@@ -25,6 +25,7 @@
 #include <vector>
 #include "LocalesUtils.hpp"
 #include "libslic3r.h"
+#include "PrinterAssetRef.hpp"
 #include "clonable_ptr.hpp"
 #include "Exception.hpp"
 #include "Point.hpp"
@@ -2736,7 +2737,9 @@ struct UnresolvedPluginCapability
 {
     // Option holding the capability name, e.g. "printer_agent".
     t_config_option_key opt_key;
-    // Bare capability name as stored in the option, e.g. "agent".
+    // Bare capability name as stored in the option, e.g. "agent". For printer_asset_plugins this is
+    // the bed file's "orcacloud-asset/..." reference and opt_key the bed setting, because one
+    // capability name may cover several distinct packs and each unresolved pack is reported on its own.
     std::string         capability_name;
 };
 
@@ -2927,14 +2930,23 @@ private:
     // Set a configuration value from a string.
     bool set_deserialize_raw(const t_config_option_key& opt_key_src, const std::string& value, ConfigSubstitutionContext& substitutions, bool append);
     // Collect the de-duplicated "name;uuid;capability" plugin references derived from this config's
-    // plugin-backed options via plugin_reference. Shared by save_to_json (serializes them into the JSON
+    // plugin-backed options via plugin_references. Shared by save_to_json (serializes them into the JSON
     // manifest) and update_plugin_manifest (writes them back into the manifest option). Order is
     // preserved and values with no reference are dropped; returns empty without a resolver
     // (CLI/headless).
     std::vector<std::string> collect_plugin_manifest() const;
-    // The reference for one capability value: the resolver's, else the entry the manifest already
-    // holds for it. Empty when neither has one.
-    std::string plugin_reference(const std::string& capability_name, const std::string& plugin_type) const;
+    // The references for one capability value: a printer asset pack selected by the bed files keeps
+    // its exact entry (or an exact resolver hit), every other option uses the resolver's reference,
+    // else the entry the manifest already holds for it. Empty when none has one.
+    std::vector<std::string> plugin_references(const std::string& opt_key, const std::string& capability_name, const std::string& plugin_type) const;
+    // The entries that name the exact pack one bed file references among `capability_names`: a cloud
+    // pack by its uuid (case-insensitively), a pack installed by hand by its plugin key (exactly), else
+    // the resolver's reference only when it names that same pack. Empty when nothing names it, so a
+    // same-named pack or printer agent cannot answer for it.
+    std::vector<std::string> printer_asset_bed_references(const PrinterAssetRef& ref, const std::vector<std::string>& capability_names, const std::string& plugin_type) const;
+    // For the values of printer_asset_plugins naming this capability: each bed file's own pack,
+    // resolved per identity rather than by capability name. Empty when no bed file references it.
+    std::vector<std::string> printer_asset_references(const std::string& capability_name, const std::string& plugin_type) const;
     // Calls fn(opt_key, plugin_type, capability_name) for every non-empty capability name held by a
     // plugin-backed option of this config, in key order. A single walk feeds both the serializer
     // (collect_plugin_manifest) and unresolved_plugin_capabilities, so they cannot disagree on which
