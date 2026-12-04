@@ -966,6 +966,18 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             void reset();
         };
 
+        // Klipper SAVE_GCODE_STATE: what RESTORE_GCODE_STATE puts back.
+        struct KlipperGCodeState
+        {
+            AxisCoords origin;                     // G92 offsets, mm
+            std::array<bool, 3> axis_origin_known;
+            AxisCoords position;                   // internal mm, the MOVE=1 target and the E restored after it
+            std::array<bool, 3> axis_position_known;
+            EPositioningType global_positioning_type;
+            EPositioningType e_local_positioning_type;
+            float feedrate;                        // mm/s
+        };
+
         struct CpColor
         {
             unsigned char counter;
@@ -1557,6 +1569,13 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         bool m_processing_homing_move { false };
         ExclusionVolumePathChecker m_exclusion_volume_path_checker;
         CachedPosition m_cached_position;
+        // Klipper SAVE_GCODE_STATE states by NAME.
+        std::unordered_map<std::string, KlipperGCodeState> m_klipper_gcode_states;
+        // One entry per RESTORE_GCODE_STATE seen by the analysis pass, in command order: non-zero
+        // when that restore ran its internal MOVE=1 travel. Such a travel consumes a g1 line id
+        // (a time block and a move vertex) but has no line of its own in the exported file, so
+        // run_post_process replays the slot to keep the M73/backtrace id space aligned.
+        std::vector<unsigned char> m_klipper_restore_motion_slots;
         bool m_wiping;
         bool m_flushing; // mark a section with real flush
         bool m_virtual_flushing; // mark a section with virtual flush, only for statistics
@@ -2029,6 +2048,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Klipper SET_VELOCITY_LIMIT
         void process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& line);
+
+        // Klipper SAVE_GCODE_STATE / RESTORE_GCODE_STATE
+        void process_SAVE_GCODE_STATE(const GCodeReader::GCodeLine& line);
+        void process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& line);
 
         // Set extrude factor override percentage
         void process_M221(const GCodeReader::GCodeLine& line);
