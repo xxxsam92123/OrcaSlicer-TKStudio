@@ -16,6 +16,7 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r_version.h"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/OverhangFanMigration.hpp"
 
 #include "3mf.hpp"
 
@@ -832,16 +833,13 @@ ModelVolumeType type_from_string(const std::string &s)
                     // extract sla support points file
                     _extract_sla_drain_holes_from_archive(archive, stat);
                 }
-                else if (boost::algorithm::iequals(name, PRINT_CONFIG_FILE)) {
-                    // extract slic3r print config file
-                    _extract_print_config_from_archive(archive, stat, config, config_substitutions, filename);
-                }
                 else if (boost::algorithm::iequals(name, CUSTOM_GCODE_PER_PRINT_Z_FILE)) {
                     // extract slic3r layer config ranges file
                     _extract_custom_gcode_per_print_z_from_archive(archive, stat);
                 }
                 */
-                // only read the model config for Prusa 3mf
+                // Keep Prusa projects geometry-only. The classic config reader
+                // recovers only the old Orca-specific cooling bands, when present.
                 if (boost::algorithm::iequals(name, MODEL_CONFIG_FILE)) {
                     // extract slic3r model config file
                     if (!_extract_model_config_from_archive(archive, stat, model)) {
@@ -849,6 +847,9 @@ ModelVolumeType type_from_string(const std::string &s)
                         add_error("Archive does not contain a valid model config");
                         return false;
                     }
+                }
+                else if (boost::algorithm::iequals(name, PRINT_CONFIG_FILE)) {
+                    _extract_print_config_from_archive(archive, stat, config, config_substitutions, filename);
                 }
             }
         }
@@ -1069,6 +1070,9 @@ ModelVolumeType type_from_string(const std::string &s)
         DynamicPrintConfig& config, ConfigSubstitutionContext& config_substitutions,
         const std::string& archive_filename)
     {
+        constexpr mz_uint64 max_classic_config_size = 1024 * 1024;
+        if (stat.m_uncomp_size > max_classic_config_size)
+            return;
         if (stat.m_uncomp_size > 0) {
             std::string buffer((size_t)stat.m_uncomp_size, 0);
             mz_bool res = mz_zip_reader_extract_file_to_mem(&archive, stat.m_filename, (void*)buffer.data(), (size_t)stat.m_uncomp_size, 0);
@@ -1076,14 +1080,46 @@ ModelVolumeType type_from_string(const std::string &s)
                 add_error("Error while reading config data to buffer");
                 return;
             }
-            //FIXME Loading a "will be one day a legacy format" of configuration in a form of a G-code comment.
-            // Each config line is prefixed with a semicolon (G-code comment), that is ugly.
+            // Only the classic Orca dialect used these four individually named bands.
+            if (std::none_of(OverhangFanSource::legacy_bands.begin(), OverhangFanSource::legacy_bands.end(),
+                             [&](const char* key) { return buffer.find(std::string("; ") + key + " = ") != std::string::npos; }))
+                return;
 
-            // Replacing the legacy function with load_from_ini_string_commented leads to issues when
-            // parsing 3MFs from before PrusaSlicer 2.0.0 (which can have duplicated entries in the INI.
-            // See https://github.com/prusa3d/PrusaSlicer/issues/7155. We'll revert it for now.
-            //config_substitutions.substitutions = config.load_from_ini_string_commented(std::move(buffer), config_substitutions.rule);
-            ConfigBase::load_from_gcode_string_legacy(config, buffer.data(), config_substitutions);
+            // Read only the narrow cooling subset. Bad foreign fields must not interrupt geometry
+            // loading, and a malformed cooling value cannot overwrite a good value.
+            DynamicPrintConfig project, legacy_alias;
+            ConfigSubstitutionContext ignored{ForwardCompatibilitySubstitutionRule::Disable};
+            std::istringstream lines(buffer);
+            for (std::string line; std::getline(lines, line);) {
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                const std::size_t separator = line.find(" = ", 2);
+                if (line.compare(0, 2, "; ") != 0 || separator == std::string::npos)
+                    continue;
+                const std::string key = line.substr(2, separator - 2);
+                const bool alias = key == "bridge_fan_speed";
+                const auto equals = [&](const char* candidate) { return key == candidate; };
+                if (!alias && key != OverhangFanSource::legacy_speed && key != OverhangFanSource::legacy_threshold &&
+                    key != "external_bridge_fan_speed" && key != "filament_colour" && key != "filament_settings_id" &&
+                    std::none_of(OverhangFanSource::legacy_bands.begin(), OverhangFanSource::legacy_bands.end(), equals) &&
+                    std::none_of(OverhangFanSource::bands.begin(), OverhangFanSource::bands.end(), equals))
+                    continue;
+                DynamicPrintConfig& target = alias ? legacy_alias : project;
+                const char* key_to_store = alias ? OverhangFanSource::legacy_speed : key.c_str();
+                if (target.has(key_to_store)) // The topmost duplicate wins in classic archives.
+                    continue;
+                DynamicPrintConfig option;
+                if (option.set_deserialize_nothrow(key_to_store, line.substr(separator + 3), ignored))
+                    target.apply(std::move(option));
+            }
+            if (!project.has(OverhangFanSource::legacy_speed))
+                project.apply(std::move(legacy_alias));
+            OverhangFanSource::materialize_project(project);
+            for (const char* key : OverhangFanSource::bands)
+                if (const auto* option = project.option(key))
+                    config.set_key_value(key, option->clone());
+            if (const auto* option = project.option("external_bridge_fan_speed"))
+                config.set_key_value("external_bridge_fan_speed", option->clone());
         }
     }
 

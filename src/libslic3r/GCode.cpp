@@ -34,6 +34,10 @@
 #include "I18N.hpp"
 #include "IMEXHelpers.hpp"
 #include "GCode.hpp"
+#include "GCode/NativeOverhangFan.hpp"
+#include "GCode/MachineKinematics.hpp"
+#include <Eigen/Core>
+#include <Eigen/LU>
 #include <cstdio>
 #include "Exception.hpp"
 #include "LifecycleEvents.hpp"
@@ -60,6 +64,7 @@
 #include <Eigen/Geometry>
 #include <Shiny/ShinyMacros.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -9638,35 +9643,7 @@ double GCode::calc_max_volumetric_speed(const double layer_height, const double 
     return res;
 }
 
-// ORCA: Overlap at or below which the overhang fan switches on; negative when it does not depend on overlap
-// (Overhang_threshold_none cools every external perimeter).
-static float overhang_fan_overlap_threshold(int overhang_fan_threshold)
-{
-    switch (overhang_fan_threshold) {
-    case (int) Overhang_threshold_1_4: return 0.9f;
-    case (int) Overhang_threshold_2_4: return 0.75f;
-    case (int) Overhang_threshold_3_4: return 0.5f;
-    case (int) Overhang_threshold_4_4: return 0.25f;
-    case (int) Overhang_threshold_bridge: return 0.05f;
-    default: return -1.f;
-    }
-}
-
-static bool overhang_fan_active(float overlap, int overhang_fan_threshold, ExtrusionRole role)
-{
-    if (role == erBridgeInfill || role == erOverhangPerimeter)
-        return true;
-    if (overhang_fan_threshold == Overhang_threshold_none)
-        return is_external_perimeter(role);
-    const float overlap_threshold = overhang_fan_overlap_threshold(overhang_fan_threshold);
-    return overlap_threshold >= 0.f && overlap <= overlap_threshold;
-}
-
-// ORCA: tiered overhang fan speed. The tier of one extrusion point, from the same overlap brackets the
-// overhang thresholds sit on (overhang_fan_overlap_threshold above): the mildest walls a threshold can
-// activate form tier 1_4 and the most severe tier 4_4. 0 means outside every bracket - the walls are
-// either not cooled at all or, under the "0%" threshold, cooled by the plain overhang fan speed the
-// tier keys never override.
+// The bridge compatibility channel keeps the original four overlap brackets.
 static int overhang_fan_tier(float overlap)
 {
     if (overlap <= 0.25f)
@@ -10259,8 +10236,21 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     bool tiered_overhang_fan = false;
     std::vector<ProcessedPoint> new_points {};
 
-    const bool need_overhang_detection = NOZZLE_CONFIG(enable_overhang_speed) ||
-        (FILAMENT_CONFIG(enable_overhang_bridge_fan) && m_enable_cooling_markers);
+    const unsigned int fan_filament_id = m_writer.filament()->id();
+    const bool enable_overhang_bridge_fan = m_config.enable_overhang_bridge_fan.get_at(fan_filament_id);
+    const bool ordinary_wall = m_external_bridge_seam_region >= 0 &&
+        (path.role() == erPerimeter || path.role() == erExternalPerimeter || path.role() == erOverhangPerimeter);
+    const bool bridge_compat_path = path.role() == erBridgeInfill || (path.role() == erOverhangPerimeter && !ordinary_wall);
+    const bool overhang_speed_enabled = NOZZLE_CONFIG(enable_overhang_speed);
+    const bool fan_markers_enabled = m_enable_cooling_markers && enable_overhang_bridge_fan;
+    const std::array wall_fan_speeds = { -1,
+        m_config.overhang_fan_speed_1_5.get_at(fan_filament_id), m_config.overhang_fan_speed_2_5.get_at(fan_filament_id),
+        m_config.overhang_fan_speed_3_5.get_at(fan_filament_id), m_config.overhang_fan_speed_4_5.get_at(fan_filament_id),
+        m_config.overhang_fan_speed_5_5.get_at(fan_filament_id) };
+    const bool sample_wall_fan = ordinary_wall && fan_markers_enabled && !path_on_first_layer && !object_layer_over_raft() &&
+        !path.is_force_no_extrusion() && e_per_mm > 0 &&
+        std::any_of(wall_fan_speeds.begin(), wall_fan_speeds.end(), [](int speed) { return speed >= 0; });
+    const bool need_overhang_detection = overhang_speed_enabled || (fan_markers_enabled && bridge_compat_path);
 
     if (need_overhang_detection && !path_on_first_layer && !object_layer_over_raft() &&
         (is_bridge(path.role()) || is_perimeter(path.role()))) {
@@ -10277,13 +10267,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
             }
             
             ConfigOptionPercents         overhang_overlap_levels({90, 75, 50, 25, 13, 0});
-
-            // ORCA: Lets the path be split where the overhang fan switches, not only where the speed changes.
-            // Bridges and overhang perimeters are cooled regardless of overlap.
-            float fan_overlap_threshold = -1.f;
-            if (FILAMENT_CONFIG(enable_overhang_bridge_fan) && m_enable_cooling_markers && path.role() != erBridgeInfill &&
-                path.role() != erOverhangPerimeter)
-                fan_overlap_threshold = overhang_fan_overlap_threshold(FILAMENT_CONFIG(overhang_fan_threshold));
 
             if (NOZZLE_CONFIG(slowdown_for_curled_perimeters)){
                 const FloatOrPercent fully_unsupported_speed = path.role() == erBridgeInfill ?
@@ -10309,7 +10292,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
                                                                               ref_speed, speed, NOZZLE_CONFIG(slowdown_for_curled_perimeters),
-                                                                              fan_overlap_threshold);
+                                                                              -1.f);
         	}else{
                 ConfigOptionFloatsOrPercents dynamic_overhang_speeds(
                                                                      {FloatOrPercent{100, true},
@@ -10329,55 +10312,24 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
                                                                               ref_speed, speed, NOZZLE_CONFIG(slowdown_for_curled_perimeters),
-                                                                              fan_overlap_threshold);
+                                                                              -1.f);
             }
-            if (!NOZZLE_CONFIG(enable_overhang_speed))
+            if (!overhang_speed_enabled)
                 for (ProcessedPoint &point : new_points)
                     point.speed = speed;
             requires_segmented_extrusion = std::any_of(new_points.begin(), new_points.end(),
                 [speed](const ProcessedPoint &point) { return fabs(double(point.speed) - speed) > 1; }); // Ignore small speed variations (under 1mm/sec)
-            if (FILAMENT_CONFIG(enable_overhang_bridge_fan) && m_enable_cooling_markers && fan_overlap_threshold >= 0.f &&
-                !new_points.empty()) {
-                path_overhang_fan_active = new_points.front().overlap <= fan_overlap_threshold;
-                // An overhang-fan state change needs separate extrusion moves so the cooling buffer can insert
-                // the corresponding fan command between them.
+            // Legacy tier values remain available to bridge infill and the shared walls emitted by fill.
+            tiered_overhang_fan = bridge_compat_path && fan_markers_enabled &&
+                (m_config.overhang_fan_speed_1_4.get_at(fan_filament_id) >= 0 ||
+                 m_config.overhang_fan_speed_2_4.get_at(fan_filament_id) >= 0 ||
+                 m_config.overhang_fan_speed_3_4.get_at(fan_filament_id) >= 0 ||
+                 m_config.overhang_fan_speed_4_4.get_at(fan_filament_id) >= 0);
+            if (tiered_overhang_fan && path.role() != erBridgeInfill)
                 requires_segmented_extrusion = requires_segmented_extrusion ||
-                    std::adjacent_find(new_points.begin(), new_points.end(), [fan_overlap_threshold](const ProcessedPoint &previous,
-                                                                                                      const ProcessedPoint &current) {
-                        return (previous.overlap <= fan_overlap_threshold) != (current.overlap <= fan_overlap_threshold);
+                    std::adjacent_find(new_points.begin(), new_points.end(), [](const ProcessedPoint &a, const ProcessedPoint &b) {
+                        return overhang_fan_tier(a.overlap) != overhang_fan_tier(b.overlap);
                     }) != new_points.end();
-            }
-
-            // ORCA: Tiered overhang fan speed. Where the activated walls step from one overlap bracket into
-            // the next, the fan speed can step with them, so the path has to be cut at tier changes the way
-            // it is cut at activation changes above. Bridges keep their fill uncut: their fan is the external
-            // bridge channel's whenever that channel is set, and its overlap stays at the deepest tier
-            // otherwise, so a tier split of a bridge would only carve the move up without changing any fan
-            // command. Only a filament that set at least one tier key pays for the extra cuts; everywhere
-            // else the predicate never fires and the extrusion moves stay byte for byte what they were.
-            // The tier keys answer to the logical filament id, the same column the cooling buffer reads
-            // them at, not to the variant-expanded column FILAMENT_CONFIG goes through.
-            const unsigned int tier_filament_id = m_writer.filament()->id();
-            tiered_overhang_fan = FILAMENT_CONFIG(enable_overhang_bridge_fan) && m_enable_cooling_markers &&
-                (m_config.overhang_fan_speed_1_4.get_at(tier_filament_id) >= 0 ||
-                 m_config.overhang_fan_speed_2_4.get_at(tier_filament_id) >= 0 ||
-                 m_config.overhang_fan_speed_3_4.get_at(tier_filament_id) >= 0 ||
-                 m_config.overhang_fan_speed_4_4.get_at(tier_filament_id) >= 0);
-            if (tiered_overhang_fan && path.role() != erBridgeInfill) {
-                requires_segmented_extrusion = requires_segmented_extrusion ||
-                    std::adjacent_find(new_points.begin(), new_points.end(),
-                        [fan_overlap_threshold](const ProcessedPoint &previous, const ProcessedPoint &current) {
-                            // Outside the per-point activation (bridges and overhang perimeters sit under
-                            // no overlap threshold) every point counts as activated, the way the path-wide
-                            // activation treats those roles.
-                            const bool previous_active =
-                                fan_overlap_threshold >= 0.f ? previous.overlap <= fan_overlap_threshold : true;
-                            const bool current_active =
-                                fan_overlap_threshold >= 0.f ? current.overlap <= fan_overlap_threshold : true;
-                            return previous_active && current_active &&
-                                   overhang_fan_tier(previous.overlap) != overhang_fan_tier(current.overlap);
-                        }) != new_points.end();
-            }
     }
 
     double F = speed * 60;  // convert mm/sec to mm/min
@@ -10517,20 +10469,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     }
 
 
-    auto overhang_fan_threshold = FILAMENT_CONFIG(overhang_fan_threshold);
-    auto enable_overhang_bridge_fan = FILAMENT_CONFIG(enable_overhang_bridge_fan);
-
-    if (enable_overhang_bridge_fan &&
-        (path.role() == erBridgeInfill || path.role() == erOverhangPerimeter ||
-         (overhang_fan_threshold == Overhang_threshold_none && is_external_perimeter(path.role()))))
-        path_overhang_fan_active = true;
-
-    //    { "0%", Overhang_threshold_none },
-    //    { "10%", Overhang_threshold_1_4 },
-    //    { "25%", Overhang_threshold_2_4 },
-    //    { "50%", Overhang_threshold_3_4 },
-    //    { "75%", Overhang_threshold_4_4 },
-    //    { "95%", Overhang_threshold_bridge }
+    path_overhang_fan_active = enable_overhang_bridge_fan && bridge_compat_path;
     std::string comment;
     if (m_enable_cooling_markers) {
         comment = ";_EXTRUDE_SET_SPEED";
@@ -10573,54 +10512,30 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                                      ironing_fan_speed >= 0 && path.role() == erIroning);
     };
 
-    // ORCA: Tiered overhang fan speed. The overhang marker, either as the plain role marker the base
-    // flow always wrote or as a `_OVERHANG_<tier>` variant naming the overlap bracket the walls of this
-    // path sit in. Tier markers only exist on a filament that set at least one tier key; everywhere
-    // else this wrapper is exactly the plain call it replaces, byte for byte. A tier region is its own
-    // marker text, so it is closed before another tier (or the plain marker) takes the channel over,
-    // and the plain region a previous filament may have left open is closed before a tier one opens.
-    auto append_overhang_fan_marker = [this, &gcode, &append_role_based_fan_marker, tiered_overhang_fan](bool fan_on, int tier) {
-        // A tier region left open has to close before the channel changes hands, whatever this path
-        // would otherwise emit - also on a path this filament does not speak in tier markers on, such
-        // as a fill the overhang detection never ran on, so the bracket speed never rides a feature it
-        // does not belong to. A print that never set a tier key never opens one, so this never fires.
-        if (m_overhang_tier_fan_open != 0 &&
-            (! tiered_overhang_fan || ! fan_on || tier != m_overhang_tier_fan_open)) {
+    // Positive tier IDs belong to ordinary walls; negative ones are the legacy bridge channel.
+    auto append_overhang_fan_marker = [this, &gcode, &append_role_based_fan_marker, tiered_overhang_fan](
+        bool bridge_fan_on, int bridge_tier, int wall_tier) {
+        const int tier = wall_tier != 0 ? wall_tier : (tiered_overhang_fan && bridge_fan_on ? -bridge_tier : 0);
+        const auto append_tier = [&gcode](int id, bool start) {
             gcode += ";_OVERHANG_";
-            gcode += std::to_string(m_overhang_tier_fan_open);
-            gcode += "_4_FAN_END\n";
-            m_overhang_tier_fan_open  = 0;
+            gcode += std::to_string(std::abs(id));
+            gcode += id > 0 ? "_5_FAN_" : "_4_FAN_";
+            gcode += start ? "START\n" : "END\n";
+        };
+        if (m_overhang_tier_fan_open != 0 && m_overhang_tier_fan_open != tier) {
+            append_tier(m_overhang_tier_fan_open, false);
+            m_overhang_tier_fan_open = 0;
             m_overhang_tier_fan_layer = -1;
         }
-        if (! tiered_overhang_fan) {
-            append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, fan_on);
-            return;
-        }
-        if (fan_on && tier >= 1) {
-            // Hand the plain channel back first: this filament speaks in tier markers from here on,
-            // and a plain region left open by a previous filament must not survive the handover.
-            append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, false);
-            if (m_overhang_tier_fan_open != tier || m_overhang_tier_fan_layer != m_layer_index) {
-                gcode += ";_OVERHANG_";
-                gcode += std::to_string(tier);
-                gcode += "_4_FAN_START\n";
-                m_overhang_tier_fan_open  = tier;
-                m_overhang_tier_fan_layer = m_layer_index;
-            }
-        } else {
-            // Either the walls are not cooled at this point, or their overlap sits outside every tier
-            // bracket: the plain marker keeps the overhang channel exactly as it always did.
-            append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, fan_on);
+        append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, bridge_fan_on && tier == 0);
+        if (tier != 0 && (m_overhang_tier_fan_open != tier || m_overhang_tier_fan_layer != m_layer_index)) {
+            append_tier(tier, true);
+            m_overhang_tier_fan_open = tier;
+            m_overhang_tier_fan_layer = m_layer_index;
         }
     };
 
-    // ORCA: An explicit per-filament external bridge fan speed takes erBridgeInfill over on its own, at any
-    // value from 0 up, while -1 (the default) leaves the bridge on the overhang fan speed resolved
-    // downstream. The value and the forced-cooling switch it answers to are both per-filament, so they are
-    // read at the logical filament id, the index the cooling buffer reads them at: FILAMENT_CONFIG above
-    // goes through the variant-expanded column, which is a different column as soon as one filament prints
-    // with more than one variant (a nozzle group).
-    const unsigned int fan_filament_id        = m_writer.filament()->id();
+    // An explicit external bridge fan value, including 0, takes over only bridge infill here.
     const bool         external_bridge_fan_on = path.role() == erBridgeInfill &&
                                                 m_config.external_bridge_fan_speed.get_at(fan_filament_id) >= 0 &&
                                                 m_config.enable_overhang_bridge_fan.get_at(fan_filament_id);
@@ -10649,6 +10564,141 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
         append_external_bridge_seam_marker(out, line_begin);
     };
 
+    // Fan partitioning runs after the parent motion (including its final E/Z/F) has
+    // been chosen. It does not feed points back into speed/curl, fitting, PA or flow.
+    auto emit_fan_move = [&](const Point &a, const Point &b, const Vec3d &destination, double parent_e,
+                             bool xyz, const std::string &move_description, bool force_no_extrusion = false,
+                             const ArcSegment *arc = nullptr, const Vec2d &original_ij = Vec2d::Zero()) {
+        auto write_original = [&]() {
+            const size_t begin = gcode.size();
+            if (arc != nullptr)
+                m_writer.extrude_arc_to_xy(gcode, destination.head<2>(), original_ij, parent_e,
+                                          arc->direction == ArcDirection::Arc_Dir_CCW, move_description, force_no_extrusion);
+            else if (xyz)
+                m_writer.extrude_to_xyz(gcode, destination, parent_e, move_description, force_no_extrusion);
+            else
+                m_writer.extrude_to_xy(gcode, destination.head<2>(), parent_e, move_description, force_no_extrusion);
+            mark_external_bridge_seam(gcode, begin, a, b, arc);
+        };
+        if (!sample_wall_fan || force_no_extrusion || parent_e <= 0.) {
+            write_original();
+            return;
+        }
+
+        const Vec3d writer_start = m_writer.get_position();
+        const bool precise = m_writer.high_precision();
+        const Vec2d plate = m_writer.get_xy_offset().cast<double>();
+        const Vec2d translation = m_origin - EXTRUDER_CONFIG(extruder_offset);
+        auto machine = [&](Vec3d p) -> Vec3d {
+            p.x() -= plate.x(); p.y() -= plate.y();
+            return xyz || m_writer.has_axis_remap() ? m_writer.kinematics().to_machine(p) : p;
+        };
+        const Vec3d offset = machine(Vec3d::Zero());
+        Eigen::Matrix3d mapping;
+        for (int i=0; i<3; ++i) mapping.col(i) = machine(Vec3d::Unit(i))-offset;
+        const Eigen::Matrix3d inverse = mapping.inverse();
+        auto quantized = [&](const Vec3d &p) -> Vec3d {
+            Vec3d q = machine(p);
+            for (int i=0; i<3; ++i) q[i]=GCodeFormatter::quantize_xyz(q[i],precise);
+            return q;
+        };
+        auto actual = [&](const Vec3d &p) -> Vec3d { return inverse*(quantized(p)-offset); };
+        const Vec3d actual_start = actual(writer_start), actual_end = actual(destination);
+        const Vec2d start = actual_start.head<2>()-translation, end = actual_end.head<2>()-translation;
+        Vec2d actual_ij = original_ij;
+        for (int i=0; i<2; ++i) actual_ij[i]=GCodeFormatter::quantize_xyz(actual_ij[i],precise);
+        const auto native = arc == nullptr ? NativeOverhangFan::Move::line(start,end) :
+            NativeOverhangFan::Move::arc(start,end,start+actual_ij,arc->direction == ArcDirection::Arc_Dir_CCW);
+        const auto intervals = NativeOverhangFan::split(m_extrusion_quality_estimator.lower_boundaries(),
+                                                       native,double(path.width),wall_fan_speeds);
+        auto marker = [&](int tier) {
+            append_overhang_fan_marker(false,0,wall_fan_speeds[tier] < 0 ? 0 : tier);
+        };
+        if (intervals.size() == 1) {
+            marker(intervals.front().tier);
+            write_original(); // A uniform arc retains the exact old arguments and total E.
+            return;
+        }
+        auto endpoint = [&](double t) -> Vec3d {
+            if (t == 0.) return writer_start;
+            if (t == 1.) return destination;
+            const Vec2d xy = native.at(t)+translation;
+            return Vec3d(xy.x(),xy.y(),writer_start.z()+t*(destination.z()-writer_start.z()));
+        };
+        // Collapse consecutive identical *machine* coordinates, not object-space or
+        // origin-only coordinates. Choose the same geometric representative in reverse.
+        std::vector<double> cuts {0.};
+        for (const auto &span : intervals) {
+            const double t = span.t1;
+            const Vec3d here = quantized(endpoint(t)), before = quantized(endpoint(cuts.back()));
+            if ((here-before).squaredNorm() == 0.) {
+                if (cuts.size() == 1) continue;
+                if (t == 1. || native.at(t).x() < native.at(cuts.back()).x() ||
+                    (native.at(t).x() == native.at(cuts.back()).x() && native.at(t).y() < native.at(cuts.back()).y()))
+                    cuts.back() = t;
+            } else cuts.push_back(t);
+        }
+        if (cuts.back() != 1.) {
+            if (cuts.size() == 1) cuts.push_back(1.); // Retain an original closed native arc.
+            else cuts.back()=1.;
+        }
+        // A narrow band can disappear when both cuts map to the same machine
+        // coordinate. Reclassify the surviving intervals, then coalesce their
+        // equal requests without reclassifying the merged interval's midpoint.
+        std::vector<NativeOverhangFan::Interval> printable;
+        for (size_t i = 1; i < cuts.size(); ++i) {
+            const double t0 = cuts[i - 1], t1 = cuts[i], middle = .5 * (t0 + t1);
+            const auto owner = std::find_if(intervals.begin(),intervals.end(),
+                                            [middle](const auto &s) { return middle < s.t1; });
+            const int tier = (owner == intervals.end() ? intervals.back() : *owner).tier;
+            if (!printable.empty() && wall_fan_speeds[printable.back().tier] == wall_fan_speeds[tier])
+                printable.back().t1 = t1;
+            else
+                printable.push_back({t0, t1, tier});
+        }
+        if (printable.size() == 1) {
+            marker(printable.front().tier);
+            write_original();
+            return;
+        }
+        double spent_e = 0.;
+        for (size_t i = 0; i < printable.size(); ++i) {
+            const auto [t0, t1, tier] = printable[i];
+            marker(tier);
+            const Vec3d dest = endpoint(t1);
+            const double e = i + 1 == printable.size() ? parent_e - spent_e : parent_e * (t1 - t0);
+            spent_e += e;
+            // Quantize cumulative E at both child endpoints so the standard
+            // relative E words telescope to the original parent's E word.
+            // Keep unrounded E for filament accounting and leave high-precision
+            // relative carry and absolute extrusion to the original Writer.
+            const double e_word_adjustment = !precise && m_writer.config.use_relative_e_distances.value
+                ? GCodeFormatter::quantize_e(parent_e * t1, false) - GCodeFormatter::quantize_e(parent_e * t0, false) - e
+                : 0.;
+            const size_t begin = gcode.size();
+            const Vec3d from = actual(m_writer.get_position()), to = actual(dest);
+            const Point seam_a = Point::new_scale(Vec2d(from.head<2>()-translation));
+            const Point seam_b = Point::new_scale(Vec2d(to.head<2>()-translation));
+            if (arc != nullptr) {
+                const Vec2d ij = native.center+translation-from.head<2>();
+                m_writer.extrude_arc_to_xy(gcode,dest.head<2>(),ij,e,
+                                          arc->direction == ArcDirection::Arc_Dir_CCW,move_description,force_no_extrusion,
+                                          e_word_adjustment);
+                Vec2d emitted_ij;
+                for (int axis=0; axis<2; ++axis) emitted_ij[axis]=GCodeFormatter::quantize_xyz(ij[axis],precise);
+                const Vec2d seam_center = from.head<2>()-translation+emitted_ij;
+                ArcSegment child(Point::new_scale(seam_center),emitted_ij.norm()/SCALING_FACTOR,seam_a,seam_b,arc->direction);
+                child.angle_radians = std::abs(NativeOverhangFan::Move::arc(
+                    unscale(seam_a),unscale(seam_b),seam_center,arc->direction == ArcDirection::Arc_Dir_CCW).sweep);
+                child.length = child.radius*child.angle_radians;
+                mark_external_bridge_seam(gcode,begin,seam_a,seam_b,&child);
+            } else {
+                if (xyz) m_writer.extrude_to_xyz(gcode,dest,e,move_description,force_no_extrusion,e_word_adjustment);
+                else m_writer.extrude_to_xy(gcode,dest.head<2>(),e,move_description,force_no_extrusion,e_word_adjustment);
+                mark_external_bridge_seam(gcode,begin,seam_a,seam_b,nullptr);
+            }
+        }
+    };
     // Farthest-point timelapse inline hook. When the photo head reaches (within 0.5 mm of) the
     // farthest-from-camera point while extruding, take the snapshot in place (skip_pos_pick → M971 inline
     // photo, no travel). Early-returns unless the subsystem is enabled AND the farthest point is on the
@@ -10763,16 +10813,11 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                 if (external_bridge_fan_on)
                     append_role_based_fan_marker(erBridgeInfill, "_EXTERNAL_BRIDGE"sv, true);
 
-                if (enable_overhang_bridge_fan) {
-                    // ORCA: tiered overhang fan speed: name the overlap bracket the walls of this path sit
-                    // in when this filament speaks in tier markers. A path the overhang detection never ran
-                    // on has no overlap to bracket, so it keeps the plain marker.
-                    append_overhang_fan_marker(path_overhang_fan_active,
-                                               new_points.empty() ? 0 : overhang_fan_tier(new_points.front().overlap));
-
-                    // ORCA: Add support for separate internal bridge fan speed control
-                    append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv, path.role() == erInternalBridgeInfill);
-                }
+                append_overhang_fan_marker(path_overhang_fan_active,
+                                           new_points.empty() ? 0 : overhang_fan_tier(new_points.front().overlap),
+                                           0);
+                append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv,
+                                             enable_overhang_bridge_fan && path.role() == erInternalBridgeInfill);
 
                 apply_role_based_fan_speed();
 
@@ -10825,30 +10870,21 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                         if (z < 0.1) {
                             throw RuntimeError("GCode: very low z");
                         }
-                        const size_t seam_line_begin = gcode.size();
-                        m_writer.extrude_to_xyz(gcode, Vec3d(dest2d.x(), dest2d.y(), z), e,
-                                                flow_description.empty() ? description : flow_description);
-                        mark_external_bridge_seam(gcode, seam_line_begin, line.a.to_point(), line.b.to_point(), nullptr);
+                        emit_fan_move(line.a.to_point(), line.b.to_point(), Vec3d(dest2d.x(), dest2d.y(), z), e, true,
+                                      flow_description.empty() ? description : flow_description);
 
                     } else if (sloped == nullptr) {
                         // Normal extrusion
-                        const size_t seam_line_begin = gcode.size();
-                        m_writer.extrude_to_xy(gcode,
-                            this->point_to_gcode(line.b.to_point()),
-                            dE,
-                            flow_description.empty() ? description : flow_description, path.is_force_no_extrusion());
-                        mark_external_bridge_seam(gcode, seam_line_begin, line.a.to_point(), line.b.to_point(), nullptr);
+                        const Vec2d dest2d = this->point_to_gcode(line.b.to_point());
+                        emit_fan_move(line.a.to_point(), line.b.to_point(), Vec3d(dest2d.x(), dest2d.y(), m_writer.get_position().z()),
+                                      dE, false, flow_description.empty() ? description : flow_description, path.is_force_no_extrusion());
                     } else {
                         // Sloped extrusion
                         const auto [z_ratio, e_ratio] = sloped->interpolate(path_length / total_length);
                         Vec2d dest2d = this->point_to_gcode(line.b.to_point());
                         Vec3d dest3d(dest2d(0), dest2d(1), get_sloped_z(z_ratio));
-                        const size_t seam_line_begin = gcode.size();
-                        m_writer.extrude_to_xyz(gcode,
-                            dest3d,
-                            dE * e_ratio,
-                            flow_description.empty() ? description : flow_description, path.is_force_no_extrusion());
-                        mark_external_bridge_seam(gcode, seam_line_begin, line.a.to_point(), line.b.to_point(), nullptr);
+                        emit_fan_move(line.a.to_point(), line.b.to_point(), dest3d, dE * e_ratio, true,
+                                      flow_description.empty() ? description : flow_description, path.is_force_no_extrusion());
                     }
                     check_and_insert_timelapse(line.b.to_point()); // Inline farthest-point snapshot
                 }
@@ -10876,12 +10912,9 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                                     flow_description = description + Slic3r::format(" | Old Flow Value: %0.5f Length: %0.5f",oldE, line_length);
                                 }
                             }
-                            const size_t seam_line_begin = gcode.size();
-                            m_writer.extrude_to_xy(gcode,
-                                this->point_to_gcode(line.b),
-                                dE,
-                                flow_description.empty() ? description : flow_description, path.is_force_no_extrusion());
-                            mark_external_bridge_seam(gcode, seam_line_begin, line.a, line.b, nullptr);
+                            const Vec2d dest2d = this->point_to_gcode(line.b);
+                            emit_fan_move(line.a, line.b, Vec3d(dest2d.x(), dest2d.y(), m_writer.get_position().z()),
+                                          dE, false, flow_description.empty() ? description : flow_description, path.is_force_no_extrusion());
                             check_and_insert_timelapse(line.b); // Inline farthest-point snapshot
                         }
                         break;
@@ -10902,14 +10935,10 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                                 flow_description = description + Slic3r::format(" | Old Flow Value: %0.5f Length: %0.5f",oldE, arc_length);
                             }
                         }
-                        const size_t seam_line_begin = gcode.size();
-                        m_writer.extrude_arc_to_xy(gcode,
-                            this->point_to_gcode(arc.end_point),
-                            center_offset,
-                            dE,
-                            arc.direction == ArcDirection::Arc_Dir_CCW,
-                            flow_description.empty() ? description : flow_description, path.is_force_no_extrusion());
-                        mark_external_bridge_seam(gcode, seam_line_begin, arc.start_point, arc.end_point, &arc);
+                        const Vec2d dest2d = this->point_to_gcode(arc.end_point);
+                        emit_fan_move(arc.start_point, arc.end_point, Vec3d(dest2d.x(), dest2d.y(), m_writer.get_position().z()),
+                                      dE, false, flow_description.empty() ? description : flow_description, path.is_force_no_extrusion(),
+                                      &arc, center_offset);
                         check_and_insert_timelapse(arc.end_point); // Inline farthest-point snapshot
                         break;
                     }
@@ -10935,13 +10964,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
         }
         m_writer.set_speed(gcode, last_set_speed, "", comment);
         Vec3d prev            = this->point_to_gcode_quantized(new_points[0].p);
-        bool pre_fan_enabled = false;
-        bool cur_fan_enabled = false;
-        if( m_enable_cooling_markers && enable_overhang_bridge_fan)
-            pre_fan_enabled = overhang_fan_active(new_points[0].overlap, overhang_fan_threshold, path.role());
-        
-        if(path.role() == erInternalBridgeInfill) // ORCA: Add support for separate internal bridge fan speed control
-            pre_fan_enabled = true;
 
         double path_length = 0.;
         for (size_t i = 1; i < new_points.size(); i++) {
@@ -10949,6 +10971,9 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
             const ProcessedPoint &processed_point = new_points[i];
             const ProcessedPoint &pre_processed_point = new_points[i-1];
             Vec3d                 p                   = this->point_to_gcode_quantized(processed_point.p);
+            const double line_length = (p - prev).norm();
+            if (line_length < EPSILON)
+                continue;
             tag_belt_band(Point3((pre_processed_point.p + processed_point.p) / 2));
             if (m_enable_cooling_markers) {
                 // ORCA: open the external bridge request first so it outranks the overhang one below. It is
@@ -10956,18 +10981,10 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                 if (external_bridge_fan_on)
                     append_role_based_fan_marker(erBridgeInfill, "_EXTERNAL_BRIDGE"sv, true);
 
-                if (enable_overhang_bridge_fan) {
-                    cur_fan_enabled = overhang_fan_active(processed_point.overlap, overhang_fan_threshold, path.role());
-                    // ORCA: tiered overhang fan speed: the marker names the bracket the walls of this move
-                    // sit in when this filament speaks in tier markers, so a tier change inside a live
-                    // region closes one marker and opens the next.
-                    append_overhang_fan_marker(pre_fan_enabled && cur_fan_enabled,
-                                               overhang_fan_tier(processed_point.overlap));
-                    pre_fan_enabled = cur_fan_enabled;
-
-                    // ORCA: Add support for separate internal bridge fan speed control
-                    append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv, path.role() == erInternalBridgeInfill);
-                }
+                append_overhang_fan_marker(path_overhang_fan_active,
+                                           overhang_fan_tier(processed_point.overlap), 0);
+                append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv,
+                                             enable_overhang_bridge_fan && path.role() == erInternalBridgeInfill);
 
                 apply_role_based_fan_speed();
 
@@ -10978,9 +10995,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                     append_role_based_fan_marker(erBridgeInfill, "_EXTERNAL_BRIDGE"sv, false);
             }
 
-            const double line_length = (p - prev).norm();
-            if(line_length < EPSILON)
-                continue;
             path_length += line_length;
             double new_speed = pre_processed_point.speed * 60.0;
             
@@ -11058,22 +11072,18 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                 if (z < 0.1) {
                     throw RuntimeError("GCode: very low z");
                 }
-                const size_t seam_line_begin = gcode.size();
-                m_writer.extrude_to_xyz(gcode, Vec3d(dest2d.x(), dest2d.y(), z), e,
-                                        flow_description.empty() ? description : flow_description);
-                mark_external_bridge_seam(gcode, seam_line_begin, pre_processed_point.p.to_point(), processed_point.p.to_point(), nullptr);
+                emit_fan_move(pre_processed_point.p.to_point(), processed_point.p.to_point(), Vec3d(dest2d.x(), dest2d.y(), z), e, true,
+                              flow_description.empty() ? description : flow_description);
             } else if (sloped == nullptr) {
                 // Normal extrusion
-                const size_t seam_line_begin = gcode.size();
-                m_writer.extrude_to_xy(gcode, p.head<2>(), dE, flow_description.empty() ? description : flow_description);
-                mark_external_bridge_seam(gcode, seam_line_begin, pre_processed_point.p.to_point(), processed_point.p.to_point(), nullptr);
+                emit_fan_move(pre_processed_point.p.to_point(), processed_point.p.to_point(), Vec3d(p.x(), p.y(), m_writer.get_position().z()),
+                              dE, false, flow_description.empty() ? description : flow_description);
             } else {
                 // Sloped extrusion
                 const auto [z_ratio, e_ratio] = sloped->interpolate(path_length / total_length);
                 Vec3d dest3d(p(0), p(1), get_sloped_z(z_ratio));
-                const size_t seam_line_begin = gcode.size();
-                m_writer.extrude_to_xyz(gcode, dest3d, dE * e_ratio, flow_description.empty() ? description : flow_description);
-                mark_external_bridge_seam(gcode, seam_line_begin, pre_processed_point.p.to_point(), processed_point.p.to_point(), nullptr);
+                emit_fan_move(pre_processed_point.p.to_point(), processed_point.p.to_point(), dest3d, dE * e_ratio, true,
+                              flow_description.empty() ? description : flow_description);
             }
 
             // Inline farthest-point snapshot on the segmented emission path. Inert unless the

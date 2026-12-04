@@ -9877,6 +9877,186 @@ TEST_CASE("A disabled filament override is saved and reloaded column by column",
     CHECK(loaded->config.opt_serialize("filament_flow_ratio") == "1,1.1");
 }
 
+TEST_CASE("A saved filament override keeps an explicit layer fan when its parent changes", "[Preset][Bundle][OverhangFanMigration]")
+{
+    ScopedPresetDataDir data_dir;
+    const fs::path folder = data_dir.tmp.path() / PRESET_FILAMENT_NAME;
+    fs::create_directories(folder / "base");
+    const auto write = [&](const char* file, const char* json) {
+        std::ofstream out((folder / file).string());
+        out << json;
+        out.close();
+        REQUIRE(out.good());
+    };
+    write("base/A Parent PLA.json", R"({"type":"filament","name":"A Parent PLA","version":"1.0.0","overhang_fan_speed":["70"],"overhang_fan_speed_4_5":["-1"]})");
+    write("Child PLA.json", R"({"type":"filament","name":"Child PLA","version":"1.0.0","inherits":"A Parent PLA","overhang_fan_threshold":["75%"],"overhang_fan_speed_4_5":["-1"]})");
+    write("Sibling PLA.json", R"({"type":"filament","name":"Sibling PLA","version":"1.0.0","inherits":"A Parent PLA"})");
+
+    const auto load = [&](PresetBundle& bundle) {
+        PresetsConfigSubstitutions substitutions;
+        bundle.filaments.load_presets(data_dir.tmp.path().string(), PRESET_FILAMENT_NAME, substitutions,
+                                     ForwardCompatibilitySubstitutionRule::Disable);
+    };
+    PresetBundle original;
+    load(original);
+    Preset* parent = original.filaments.find_preset("A Parent PLA");
+    Preset* child = original.filaments.find_preset("Child PLA");
+    Preset* sibling = original.filaments.find_preset("Sibling PLA");
+    REQUIRE(parent != nullptr);
+    REQUIRE(child != nullptr);
+    REQUIRE(sibling != nullptr);
+    CHECK(child->config.opt_serialize("overhang_fan_speed_5_5") == "70");
+    REQUIRE(child->save(&parent->config));
+    REQUIRE(sibling->save(&parent->config));
+
+    DynamicPrintConfig saved;
+    std::map<std::string, std::string> file_values;
+    std::string reason;
+    saved.load_from_json(child->file, ForwardCompatibilitySubstitutionRule::Disable, file_values, reason);
+    REQUIRE(reason.empty());
+    const auto* saved_band = saved.option<ConfigOptionInts>("overhang_fan_speed_4_5");
+    CHECK(saved_band != nullptr);
+    if (saved_band)
+        CHECK(saved_band->values == std::vector<int>{ -1 });
+
+    write("base/A Parent PLA.json", R"({"type":"filament","name":"A Parent PLA","version":"1.0.0","overhang_fan_speed":["70"],"overhang_fan_speed_4_5":["55"]})");
+    PresetBundle reopened;
+    load(reopened);
+    const Preset* reopened_child = reopened.filaments.find_preset("Child PLA");
+    const Preset* reopened_sibling = reopened.filaments.find_preset("Sibling PLA");
+    REQUIRE(reopened_child != nullptr);
+    REQUIRE(reopened_sibling != nullptr);
+    CHECK(reopened_child->config.opt_serialize("overhang_fan_speed_4_5") == "-1");
+    CHECK(reopened_sibling->config.opt_serialize("overhang_fan_speed_4_5") == "55");
+}
+
+TEST_CASE("A cloud filament round trip preserves explicit fan bands without pinning inherited bands", "[Preset][Bundle][OverhangFanMigration]")
+{
+    const std::string explicit_fan = GENERATE(std::string("-1"), std::string("0"));
+    CAPTURE(explicit_fan);
+    ScopedPresetDataDir data_dir;
+    const fs::path folder = data_dir.tmp.path() / PRESET_FILAMENT_NAME;
+    fs::create_directories(folder / "base");
+    const auto write = [&](const char* file, const std::string& body) {
+        std::ofstream out((folder / file).string());
+        out << body;
+        out.close();
+        REQUIRE(out.good());
+    };
+    const auto parent_json = [](const std::string& fan) {
+        return std::string(R"({"type":"filament","name":"A Parent PLA","version":"1.0.0","overhang_fan_speed":["70"],"overhang_fan_speed_4_5":[")") + fan + R"("]})";
+    };
+    write("base/A Parent PLA.json", parent_json(explicit_fan));
+    write("Child PLA.json", std::string(R"({"type":"filament","name":"Child PLA","version":"1.0.0","inherits":"A Parent PLA","overhang_fan_threshold":["50%"],"overhang_fan_speed_4_5":[")") + explicit_fan + R"("]})");
+    write("Sibling PLA.json", R"({"type":"filament","name":"Sibling PLA","version":"1.0.0","inherits":"A Parent PLA"})");
+    const auto load = [&](PresetBundle& bundle) {
+        PresetsConfigSubstitutions substitutions;
+        bundle.filaments.load_presets(data_dir.tmp.path().string(), PRESET_FILAMENT_NAME, substitutions,
+                                     ForwardCompatibilitySubstitutionRule::Disable);
+    };
+    PresetBundle original;
+    load(original);
+    Preset* child = original.filaments.find_preset("Child PLA");
+    Preset* sibling = original.filaments.find_preset("Sibling PLA");
+    REQUIRE(child != nullptr);
+    REQUIRE(sibling != nullptr);
+    const auto upload = [&](Preset& preset) {
+        std::map<std::string, std::string> values;
+        REQUIRE(original.filaments.get_differed_values_to_update(preset, values) == 0);
+        values[BBL_JSON_KEY_SETTING_ID] = "fan-test-id";
+        values[BBL_JSON_KEY_USER_ID] = "fan-test-user";
+        return values;
+    };
+    auto child_values = upload(*child);
+    auto sibling_values = upload(*sibling);
+    CHECK(child_values.count("overhang_fan_speed_4_5") == 1);
+    if (const auto value = child_values.find("overhang_fan_speed_4_5"); value != child_values.end())
+        CHECK(value->second == explicit_fan);
+    CHECK(sibling_values.count("overhang_fan_speed_4_5") == 0);
+    CHECK(sibling_values.count("overhang_fan_speed_5_5") == 0);
+
+    write("base/A Parent PLA.json", parent_json("55"));
+    PresetBundle downloaded;
+    load(downloaded);
+    PresetsConfigSubstitutions substitutions;
+    REQUIRE(downloaded.filaments.load_user_preset("Cloud Child PLA", child_values, substitutions, ForwardCompatibilitySubstitutionRule::Disable));
+    REQUIRE(downloaded.filaments.load_user_preset("Cloud Sibling PLA", sibling_values, substitutions, ForwardCompatibilitySubstitutionRule::Disable));
+    Preset* synced = downloaded.filaments.find_preset("Cloud Child PLA");
+    Preset* inherited = downloaded.filaments.find_preset("Cloud Sibling PLA");
+    REQUIRE(synced != nullptr);
+    REQUIRE(inherited != nullptr);
+    CHECK(synced->config.opt_serialize("overhang_fan_speed_4_5") == explicit_fan);
+    CHECK(synced->config.opt_serialize("overhang_fan_speed_5_5") == "70");
+    CHECK(inherited->config.opt_serialize("overhang_fan_speed_4_5") == "55");
+    std::map<std::string, std::string> again;
+    REQUIRE(downloaded.filaments.get_differed_values_to_update(*synced, again) == 0);
+    CHECK(again["overhang_fan_speed_4_5"] == explicit_fan);
+
+    // A historical sparse cloud child carries the threshold but not the projected fifth band.
+    child_values.erase("overhang_fan_speed_5_5");
+    child_values["overhang_fan_speed_4_5"] = explicit_fan;
+    REQUIRE(downloaded.filaments.load_user_preset("Sparse Cloud PLA", child_values, substitutions, ForwardCompatibilitySubstitutionRule::Disable));
+    const Preset* sparse = downloaded.filaments.find_preset("Sparse Cloud PLA");
+    REQUIRE(sparse != nullptr);
+    CHECK(sparse->config.opt_serialize("overhang_fan_speed_4_5") == explicit_fan);
+    CHECK(sparse->config.opt_serialize("overhang_fan_speed_5_5") == "70");
+}
+
+TEST_CASE("Importing a sparse legacy filament preserves its explicit band when the parent changes", "[Preset][Bundle][OverhangFanMigration]")
+{
+    ScopedPresetDataDir data_dir;
+    const fs::path folder = data_dir.tmp.path() / PRESET_FILAMENT_NAME;
+    fs::create_directories(folder / "base");
+    const fs::path parent_path = folder / "base" / "Import Parent PLA.json";
+    const auto write_parent = [&](const char *fan) {
+        std::ofstream out(parent_path.string());
+        out << R"({"type":"filament","name":"Import Parent PLA","version":"1.0.0","overhang_fan_speed":["70"],"overhang_fan_speed_4_5":[")" << fan << R"("]})";
+        out.close();
+        REQUIRE(out.good());
+    };
+    const auto load = [&](PresetBundle &bundle) {
+        PresetsConfigSubstitutions substitutions;
+        bundle.filaments.load_presets(data_dir.tmp.path().string(), PRESET_FILAMENT_NAME, substitutions,
+                                      ForwardCompatibilitySubstitutionRule::Disable);
+    };
+    write_parent("-1");
+    const fs::path input_dir = data_dir.tmp.path() / "import-input";
+    fs::create_directories(input_dir);
+    std::string file = (input_dir / "Imported PLA.json").string();
+    {
+        std::ofstream out(file);
+        out << R"({"type":"filament","name":"Imported PLA","version":"1.0.0","filament_settings_id":["Imported PLA"],"inherits":"Import Parent PLA","overhang_fan_threshold":["50%"],"overhang_fan_speed_4_5":["-1"]})";
+        out.close();
+        REQUIRE(out.good());
+    }
+
+    PresetBundle original;
+    load(original);
+    REQUIRE(original.filaments.find_preset("Import Parent PLA") != nullptr);
+    original.filaments.update_user_presets_directory(data_dir.tmp.path().string(), PRESET_FILAMENT_NAME);
+    PresetsConfigSubstitutions substitutions;
+    int overwrite = 0;
+    std::vector<std::string> imported_files;
+    REQUIRE(original.import_json_presets(substitutions, file, [](const std::string &) { return 1; },
+                                        ForwardCompatibilitySubstitutionRule::Disable, overwrite, imported_files));
+    REQUIRE(imported_files == std::vector<std::string>{ file });
+    const Preset *imported = original.filaments.find_preset("Imported PLA");
+    REQUIRE(imported != nullptr);
+    REQUIRE(fs::exists(imported->file));
+    CHECK_FALSE(fs::equivalent(fs::path(imported->file), fs::path(file)));
+    CHECK(imported->config.opt_serialize("overhang_fan_speed_3_5") == "70");
+    CHECK(imported->config.opt_serialize("overhang_fan_speed_4_5") == "-1");
+    CHECK(imported->config.opt_serialize("overhang_fan_speed_5_5") == "70");
+
+    write_parent("55");
+    PresetBundle reopened;
+    load(reopened);
+    const Preset *restored = reopened.filaments.find_preset("Imported PLA");
+    REQUIRE(restored != nullptr);
+    CHECK(restored->config.opt_serialize("overhang_fan_speed_4_5") == "-1");
+    CHECK(restored->config.opt_serialize("overhang_fan_speed_5_5") == "70");
+}
+
 TEST_CASE("A printer preset saved against its parent keeps its plugin manifest under printer_plugins", "[Preset][Bundle][plugins]")
 {
     ScopedPresetDataDir data_dir;
@@ -10098,4 +10278,176 @@ TEST_CASE("The cloud diff force-emits a disabled override only where the cloud w
     CHECK(key_values["filament_retract_before_wipe"] == "nil");
     // An ironing override defaults to nil: an absent key stays nil, so it is not sent.
     CHECK(key_values.count("filament_ironing_flow") == 0);
+}
+
+TEST_CASE("Embedded legacy filament bands keep explicit values and follow the project parent only when omitted", "[Preset][Bundle][OverhangFanMigration]")
+{
+    const std::string explicit_fan = GENERATE(std::string("-1"), std::string("0"));
+    ScopedPresetDataDir data_dir;
+    const fs::path folder = data_dir.tmp.path() / PRESET_FILAMENT_NAME / "base";
+    fs::create_directories(folder);
+    const auto update_parent = [&](const std::string &value) {
+        std::ofstream out((folder / "Project Parent PLA.json").string());
+        out << R"({"type":"filament","name":"Project Parent PLA","version":"1.0.0","overhang_fan_speed":["70"],"overhang_fan_speed_4_5":[")" << value << R"("]})";
+        out.close();
+        REQUIRE(out.good());
+    };
+    const auto read_parent = [&](PresetBundle &bundle) {
+        PresetsConfigSubstitutions substitutions;
+        bundle.filaments.load_presets(data_dir.tmp.path().string(), PRESET_FILAMENT_NAME, substitutions,
+                                      ForwardCompatibilitySubstitutionRule::Disable);
+        REQUIRE(bundle.filaments.find_preset("Project Parent PLA") != nullptr);
+    };
+    const auto raw_filament = [](const char *name) {
+        auto result = std::make_unique<Preset>(Preset::TYPE_FILAMENT, name, false);
+        result->is_project_embedded = true;
+        result->config.opt_string(BBL_JSON_KEY_INHERITS, true) = "Project Parent PLA";
+        return result;
+    };
+    const auto install = [](PresetBundle &bundle, std::vector<Preset *> presets) {
+        PresetsConfigSubstitutions substitutions;
+        bundle.filaments.load_project_embedded_presets(presets, PRESET_FILAMENT_NAME, substitutions,
+                                                       ForwardCompatibilitySubstitutionRule::Disable);
+    };
+    update_parent(explicit_fan);
+    PresetBundle original;
+    read_parent(original);
+    auto child = raw_filament("Embedded Legacy PLA");
+    child->config.set_deserialize_strict("overhang_fan_threshold", "50%");
+    child->config.set_deserialize_strict("overhang_fan_speed_4_5", explicit_fan);
+    auto sibling = raw_filament("Embedded Inherited PLA");
+    install(original, {child.get(), sibling.get()});
+    const Preset *installed = original.filaments.find_preset("Embedded Legacy PLA", false);
+    REQUIRE(installed != nullptr);
+    CHECK(installed->config.opt_serialize("overhang_fan_speed_3_5") == "70");
+    CHECK(installed->config.opt_serialize("overhang_fan_speed_4_5") == explicit_fan);
+
+    const auto stored = original.filaments.get_project_embedded_presets();
+    std::vector<std::unique_ptr<Preset>> originals;
+    for (Preset *preset : stored)
+        originals.emplace_back(preset);
+    REQUIRE(stored.size() == 2);
+    auto restored_child = raw_filament("Embedded Legacy PLA");
+    auto restored_sibling = raw_filament("Embedded Inherited PLA");
+    for (const auto &preset : originals) {
+        if (preset->name == restored_child->name) {
+            CHECK(preset->config.has("overhang_fan_speed_4_5"));
+            if (preset->config.has("overhang_fan_speed_4_5"))
+                CHECK(preset->config.opt_serialize("overhang_fan_speed_4_5") == explicit_fan);
+            restored_child->config = preset->config;
+        } else {
+            REQUIRE(preset->name == restored_sibling->name);
+            CHECK_FALSE(preset->config.has("overhang_fan_speed_4_5"));
+            restored_sibling->config = preset->config;
+        }
+    }
+    update_parent("55");
+    PresetBundle reopened;
+    read_parent(reopened);
+    install(reopened, {restored_child.get(), restored_sibling.get()});
+    const Preset *explicit_result = reopened.filaments.find_preset("Embedded Legacy PLA", false);
+    const Preset *inherited_result = reopened.filaments.find_preset("Embedded Inherited PLA", false);
+    REQUIRE(explicit_result != nullptr);
+    REQUIRE(inherited_result != nullptr);
+    CHECK(explicit_result->config.opt_serialize("overhang_fan_speed_3_5") == "70");
+    CHECK(explicit_result->config.opt_serialize("overhang_fan_speed_4_5") == explicit_fan);
+    CHECK(inherited_result->config.opt_serialize("overhang_fan_speed_4_5") == "55");
+}
+
+TEST_CASE("Project fan-band overrides are kept per logical filament across receiver refresh and re-export", "[Preset][Bundle][OverhangFanMigration]")
+{
+    auto install_parent = [](PresetBundle &bundle, int fourth) {
+        Preset &parent = add_inmemory_preset(bundle.filaments, "Project fan parent");
+        parent.is_system = true;
+        parent.config.option<ConfigOptionInts>("overhang_fan_speed", true)->values = {93};
+        parent.config.option<ConfigOptionInts>("overhang_fan_speed_3_5", true)->values = {66};
+        parent.config.option<ConfigOptionInts>("overhang_fan_speed_4_5", true)->values = {fourth};
+        parent.config.option<ConfigOptionInts>("overhang_fan_speed_5_5", true)->values = {91};
+        parent.config.option<ConfigOptionInts>("external_bridge_fan_speed", true)->values = {62};
+    };
+    PresetBundle bundle;
+    install_parent(bundle, -1);
+    DynamicPrintConfig project = DynamicPrintConfig::full_print_config();
+    for (const char *key : {"overhang_fan_speed_1_4", "overhang_fan_speed_2_4", "overhang_fan_speed_3_4",
+                            "overhang_fan_speed_1_5", "overhang_fan_speed_2_5", "overhang_fan_speed_3_5", "overhang_fan_speed_5_5"})
+        project.erase(key);
+    project.option<ConfigOptionStrings>("filament_colour", true)->values = {"#FFFFFF", "#000000"};
+    project.option<ConfigOptionStrings>("filament_settings_id", true)->values = {"Fan A", "Fan B"};
+    project.option<ConfigOptionStrings>("inherits_group", true)->values = {"", "Project fan parent", "Project fan parent", ""};
+    project.option<ConfigOptionInts>("filament_self_index", true)->values = {1, 1, 2};
+    project.option<ConfigOptionStrings>("filament_extruder_variant", true)->values =
+        {"Direct Drive Standard", "Direct Drive High Flow", "Direct Drive Standard"};
+    project.option<ConfigOptionInts>("overhang_fan_speed", true)->values = {70, 35};
+    project.option<ConfigOptionInts>("overhang_fan_speed_4_4", true)->values = {-1, 0};
+    project.option<ConfigOptionInts>("overhang_fan_speed_4_5", true)->values = {-1};
+    project.option<ConfigOptionInts>("external_bridge_fan_speed", true)->values = {29, 34};
+    project.option<ConfigOptionStrings>("different_settings_to_system", true)->values =
+        {"", "overhang_fan_speed_4_5;external_bridge_fan_speed", "overhang_fan_speed_4_4;filament_notes", ""};
+    project.option<ConfigOptionStrings>("filament_notes", true)->values = {"", "slot B note"};
+    bundle.load_config_model("fan-project.3mf", std::move(project));
+
+    const auto check = [](const DynamicPrintConfig &config, const char *name, const std::vector<int> &want) {
+        INFO(name);
+        const auto *option = config.option<ConfigOptionInts>(name);
+        REQUIRE(option != nullptr);
+        CHECK(option->values == want);
+    };
+    DynamicPrintConfig replay = bundle.full_config(false);
+    check(replay, "overhang_fan_speed_3_5", {66, 66});
+    check(replay, "overhang_fan_speed_4_5", {-1, 0});
+    check(replay, "overhang_fan_speed_5_5", {91, 0});
+    check(replay, "external_bridge_fan_speed", {29, 62});
+    const auto *notes = replay.option<ConfigOptionStrings>("filament_notes");
+    REQUIRE(notes != nullptr);
+    CHECK(notes->values == std::vector<std::string>{"", "slot B note"});
+    PresetBundle changed_parent;
+    install_parent(changed_parent, 52);
+    changed_parent.load_config_model("fan-project-reexported.3mf", std::move(replay));
+    const DynamicPrintConfig reloaded = changed_parent.full_config(false);
+    check(reloaded, "overhang_fan_speed_4_5", {-1, 0});
+    check(reloaded, "overhang_fan_speed_5_5", {91, 0});
+}
+
+TEST_CASE("Legacy G-code projects fan bands before defaults or partial logical-slot values can hide omissions",
+          "[Preset][Bundle][OverhangFanMigration]")
+{
+    const size_t count = GENERATE(1u, 2u);
+    const bool explicit_follow_layer = GENERATE(false, true);
+    CAPTURE(count, explicit_follow_layer);
+    DynamicPrintConfig block = sender_config(count);
+    for (const char *key : {"overhang_fan_speed_1_5", "overhang_fan_speed_2_5", "overhang_fan_speed_3_5",
+                            "overhang_fan_speed_4_5", "overhang_fan_speed_5_5"})
+        block.erase(key);
+    block.option<ConfigOptionInts>("overhang_fan_speed", true)->values.assign(count, 70);
+    block.set_deserialize_strict("overhang_fan_threshold", count == 1 ? "50%" : "50%,50%");
+    block.option<ConfigOptionInts>("external_bridge_fan_speed", true)->values.assign(count, 29);
+    if (explicit_follow_layer)
+        block.option<ConfigOptionInts>("overhang_fan_speed_4_5", true)->values = {-1};
+
+    ScopedTemporaryFile file(".gcode");
+    {
+        std::ofstream os(file.string());
+        os << "; generated by OrcaSlicer\n; CONFIG_BLOCK_START\n";
+        for (const std::string &key : block.keys())
+            os << "; " << key << " = " << block.opt_serialize(key) << '\n';
+        os << "; CONFIG_BLOCK_END\n";
+        REQUIRE(os.good());
+    }
+    PresetBundle bundle;
+    ConfigSubstitutions substitutions;
+    const DynamicPrintConfig config = bundle.config_from_gcode(file.string(), ForwardCompatibilitySubstitutionRule::Enable, substitutions);
+    const auto check = [&](const char *key, const std::vector<int> &want) {
+        INFO(key);
+        const auto *option = config.option<ConfigOptionInts>(key);
+        REQUIRE(option != nullptr);
+        CHECK(option->values == want);
+    };
+    check("overhang_fan_speed_2_5", std::vector<int>(count, -1));
+    check("overhang_fan_speed_3_5", std::vector<int>(count, 70));
+    std::vector<int> fourth(count, 70);
+    if (explicit_follow_layer)
+        fourth.front() = -1;
+    check("overhang_fan_speed_4_5", fourth);
+    check("overhang_fan_speed_5_5", std::vector<int>(count, 70));
+    check("external_bridge_fan_speed", std::vector<int>(count, 29));
 }

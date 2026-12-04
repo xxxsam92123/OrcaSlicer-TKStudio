@@ -15,6 +15,7 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/OverhangFanMigration.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/ObjectID.hpp"
@@ -2851,7 +2852,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             }
             std::map<std::string, std::string> key_values;
             std::string reason;
-            int ret = config.load_from_json(dest_file, config_substitutions, true, key_values, reason);
+            DynamicPrintConfig project;
+            int ret = project.load_from_json(dest_file, config_substitutions, true, key_values, reason);
             if (ret) {
                 add_error("Error load config from json:"+reason);
                 return;
@@ -2863,8 +2865,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             // is safe (";" + C-style escape), but older projects saved through the buggy
             // export_selections/load_selections path may already carry single-point entries
             // that fail MakerWorld's "curve needs >= 2 points" check.
-            if (auto* curve_opt = config.option<ConfigOptionStrings>("filament_mixed_gradient_curve"))
+            if (auto* curve_opt = project.option<ConfigOptionStrings>("filament_mixed_gradient_curve"))
                 Slic3r::sanitize_mixed_gradient_curve_array(curve_opt->values);
+            OverhangFanSource::materialize_project(project);
+            config.apply(std::move(project));
         }
     }
 

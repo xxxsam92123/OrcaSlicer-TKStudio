@@ -1604,7 +1604,7 @@ TEST_CASE("the filament library's inheritance maps are rebuilt on cache load", "
     PresetBundle out;
     REQUIRE(out.load_vendor_cache(cache.string(), lib, Semver("1.0.0")));
     REQUIRE(out.m_config_maps.count("Generic PLA") == 1);
-    const auto* cost = out.m_config_maps.at("Generic PLA").option<ConfigOptionFloats>("filament_cost");
+    const auto* cost = out.m_config_maps.at("Generic PLA").config.option<ConfigOptionFloats>("filament_cost");
     REQUIRE(cost != nullptr);
     CHECK_THAT(cost->values.front(), WithinAbs(20., 1e-9));
     CHECK(out.m_filament_id_maps.at("Generic PLA") == "GFL99");
@@ -2209,6 +2209,50 @@ TEST_CASE("an included template's keys land on the preset, between the parent's 
     REQUIRE(air != nullptr);
     CHECK(air->values == std::vector<unsigned char>{1, 1});
     CHECK(presets_for(bundle.filaments, "Acme").size() == 2);                  // the template is no preset
+}
+
+TEST_CASE("An included fan value survives vendor JSON and cache loads", "[VendorCache][OverhangFanMigration]")
+{
+    InstallDirs dirs;
+    write_full_vendor_tree(dirs.system, "Acme", "1.0.0");
+    const auto f = dirs.system / "Acme" / "filament";
+    auto put = [&](const char* file, const char* json) {
+        std::ofstream out((f / file).string());
+        out << json;
+        out.close();
+        REQUIRE(out.good());
+    };
+    // The parent sets a nondefault fourth band. The include explicitly returns
+    // it to the layer fan; filtering out default-valued options loses that choice.
+    put("base.json", R"({"type":"filament","name":"Acme Base PLA","from":"system","instantiation":"false","filament_id":"GFA_base","overhang_fan_speed":["70"],"overhang_fan_speed_4_4":["0"],"overhang_fan_speed_4_5":["46"]})");
+    put("template.json", R"({"type":"filament","name":"Acme dual template","from":"system","instantiation":"false","overhang_fan_speed_4_4":["-1"],"overhang_fan_speed_4_5":["-1"]})");
+    put("silk.json", R"({"type":"filament","name":"Acme Silk PLA @0.4","from":"system","instantiation":"true","inherits":"Acme Base PLA","include":["Acme dual template"],"overhang_fan_threshold":["75%"]})");
+
+    auto check = [](PresetBundle& b) {
+        const auto* p = b.filaments.find_preset("Acme Silk PLA @0.4", false);
+        REQUIRE(p != nullptr);
+        REQUIRE(b.error_count() == 0);
+        auto speed = [&](const char* key) {
+            const auto* opt = p->config.option<ConfigOptionInts>(key);
+            REQUIRE(opt != nullptr);
+            REQUIRE_FALSE(opt->values.empty());
+            return opt->values.front();
+        };
+        CHECK(speed("overhang_fan_speed_4_5") == -1);
+        CHECK(speed("overhang_fan_speed_5_5") == 70);
+    };
+    PresetBundle cold;
+    cold.set_generate_vendor_caches(true);
+    cold.load_vendor_configs_from_json(dirs.system.string(), "Acme", PresetBundle::LoadSystem,
+                                       ForwardCompatibilitySubstitutionRule::EnableSilent);
+    REQUIRE(fs::exists(dirs.system / "Acme.opc"));
+    check(cold);
+    REQUIRE(fs::remove(dirs.system / "Acme.json"));
+    REQUIRE(fs::remove_all(dirs.system / "Acme") > 0);
+    PresetBundle hot;
+    hot.load_vendor_configs_from_json(dirs.system.string(), "Acme", PresetBundle::LoadSystem,
+                                      ForwardCompatibilitySubstitutionRule::EnableSilent);
+    check(hot);
 }
 
 TEST_CASE("an include listed after the preset that names it is an error, and the preset loads without it", "[VendorCache]")

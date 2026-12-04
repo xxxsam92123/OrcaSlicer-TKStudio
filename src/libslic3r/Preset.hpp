@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <memory>
 #include <limits>
 #include <set>
 #include <string>
@@ -298,6 +299,10 @@ public:
 
     // Configuration data, loaded from a file, or set from the defaults.
     DynamicPrintConfig  config;
+    // Effective fan inputs, kept separate from the projected config for children.
+    std::shared_ptr<const class OverhangFanSource> overhang_fan_source;
+    // An explicit archived band can equal the installed parent and still be owned by the project.
+    unsigned int project_overhang_fan_bands = 0;
 
     // Alias of the preset
     std::string         alias;

@@ -870,6 +870,16 @@ TEST_CASE("External bridge grid shared walls keep the overhang fan when external
     CHECK(explicit_30.wall_fans == inherited.wall_fans);
     CHECK(explicit_0.wall_fans == inherited.wall_fans);
 
+    DynamicPrintConfig ordinary_wall_fans = inherited_config;
+    ordinary_wall_fans.set_deserialize_strict({ { "overhang_fan_speed_1_5", 0 }, { "overhang_fan_speed_2_5", 0 },
+                                                { "overhang_fan_speed_3_5", 0 }, { "overhang_fan_speed_4_5", 0 },
+                                                { "overhang_fan_speed_5_5", 0 } });
+    const GridWallFanRun independent_tiers = grid_wall_fan_run(ordinary_wall_fans);
+    CHECK(independent_tiers.wall_fans == inherited.wall_fans);
+    CHECK(independent_tiers.bridge_fans == inherited.bridge_fans);
+    CHECK(independent_tiers.wall_moves == inherited.wall_moves);
+    CHECK(independent_tiers.bridge_moves == inherited.bridge_moves);
+
     // Without the grid the same fill pipeline emits no overhang-perimeter path at all, which is what
     // makes the flagged batch the sole source of the role asserted above.
     const GridWallFanRun without_grid = grid_wall_fan_run(grid_wall_fan_config(-1, false));

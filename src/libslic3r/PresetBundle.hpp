@@ -534,8 +534,13 @@ public:
     // and the system profiles will point to the VendorProfile instances owned by PresetBundle::vendors.
     VendorMap                   vendors;
 
+    struct VendorPresetConfig {
+        DynamicPrintConfig config;
+        std::shared_ptr<const OverhangFanSource> fan_source;
+    };
+
     // Orca: for OrcaFilamentLibrary
-    std::map<std::string, DynamicPrintConfig> m_config_maps;
+    std::map<std::string, VendorPresetConfig> m_config_maps;
     std::map<std::string, std::string> m_filament_id_maps;
 
     // Orca: Bundle metadata and cached preset names
@@ -841,8 +846,8 @@ private:
         // include diffs are looked up again.
         std::set<std::string>      inherited;
         std::set<std::string>      included;
-        std::map<std::string, DynamicPrintConfig> config_maps;
-        std::map<std::string, DynamicPrintConfig> include_maps;
+        std::map<std::string, VendorPresetConfig> config_maps;
+        std::map<std::string, VendorPresetConfig> include_maps;
         std::map<std::string, std::string>        filament_id_maps;
         std::unordered_set<std::string>           installed_names;
         size_t                     count { 0 };
@@ -878,10 +883,11 @@ private:
         // the error count as one entry at a time produces them.
         std::vector<std::string> errors;
         // What a base states for the presets that include it, when it is retained.
-        std::optional<DynamicPrintConfig> included;
+        std::optional<VendorPresetConfig> included;
         // The config kept for the entries that inherit this one, or for other
         // vendors when this is the filament library.
-        std::optional<DynamicPrintConfig> retained;
+        std::optional<VendorPresetConfig> retained;
+        std::shared_ptr<const OverhangFanSource> fan_source;
         // Not instantiated, so it contributes a config and no preset.
         bool                     config_only { false };
         // Non-empty when the entry is rejected, and says why.
