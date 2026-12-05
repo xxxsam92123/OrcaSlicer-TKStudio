@@ -4401,27 +4401,22 @@ void PrintObject::bridge_over_infill()
                                     overlap = union_ex(overlap);
                                 }
 
-                                // Create second bridge surface
-                                Surface tmp{*s, {}};
-                                tmp.surface_type = stSecondInternalBridge;
-                                tmp.bridge_angle = bridging_angle_second;
-
-                                // Insert bridging polygons
-                                for (const ExPolygon &ep : overlap) {
-                                    next_new_surfaces.emplace_back(tmp, ep);
+                                // Keep the second bridge within the destination region's bridge domain as well.
+                                ExPolygons second_bridge = intersection_ex(overlap, next_region->fill_internal_bridge_expolygons);
+                                if (second_bridge.empty()) {
+                                    keep_surfaces.push_back(*s);
+                                    continue;
                                 }
+                                // Return clipped bridge material to the original fill, without double coverage.
+                                ExPolygons original_fill = diff_ex(union_ex(overlap, union_safety_offset_ex(leftover)), second_bridge);
 
-                                // Leftover polygons exist. Add them to the new surface maintaining their original attributes
-                                if (!leftover.empty()) {
-                                    ExPolygons unified_leftover = union_safety_offset_ex(leftover);
-                                    for (const ExPolygon &ep : unified_leftover) {
-                                        // keep same type / angle as original
-                                        Surface leftover_surf{*s, {}};
-                                        leftover_surf.surface_type = s->surface_type;
-                                        leftover_surf.bridge_angle = s->bridge_angle;
-                                        next_new_surfaces.emplace_back(leftover_surf, ep);
-                                    }
-                                }
+                                Surface bridge{*s, {}};
+                                bridge.surface_type = stSecondInternalBridge;
+                                bridge.bridge_angle = bridging_angle_second;
+                                for (ExPolygon &ep : second_bridge)
+                                    next_new_surfaces.emplace_back(bridge, std::move(ep));
+                                for (ExPolygon &ep : original_fill)
+                                    next_new_surfaces.emplace_back(*s, std::move(ep));
                             }
                             else { // No overlapping portion found
                                 // keep the surface intact
