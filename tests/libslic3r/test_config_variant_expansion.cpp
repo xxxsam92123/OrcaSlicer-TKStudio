@@ -1072,3 +1072,52 @@ TEST_CASE("Only options sized to the nozzle variant columns count as variant col
     per_extruder.option<ConfigOptionFloats>("nozzle_diameter", true)->values         = {0.4, 0.4};
     REQUIRE_FALSE(is_variant_column_option(per_extruder, "nozzle_diameter", "print_extruder_variant", 1));
 }
+
+TEST_CASE("Every filament gets a variant column of its own", "[Config]")
+{
+    DynamicPrintConfig config;
+    config.option<ConfigOptionInts>("filament_self_index", true)->values          = {1, 2};
+    config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = {"Direct Drive Standard"};
+
+    ensure_filament_variant_columns(config, 2);
+    CHECK(config.option<ConfigOptionInts>("filament_self_index")->values == std::vector<int>({1, 2}));
+    CHECK(config.option<ConfigOptionStrings>("filament_extruder_variant")->values ==
+          std::vector<std::string>({"Direct Drive Standard", "Direct Drive Standard"}));
+}
+
+TEST_CASE("A self index that does not cover every filament is left alone", "[Config]")
+{
+    DynamicPrintConfig config;
+    config.option<ConfigOptionInts>("filament_self_index", true)->values          = {1};
+    config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = {"Direct Drive High Flow"};
+
+    ensure_filament_variant_columns(config, 3);
+    CHECK(config.option<ConfigOptionInts>("filament_self_index")->values == std::vector<int>({1}));
+    CHECK(config.option<ConfigOptionStrings>("filament_extruder_variant")->values ==
+          std::vector<std::string>({"Direct Drive High Flow"}));
+}
+
+TEST_CASE("A self index that gives one filament both columns is left alone", "[Config]")
+{
+    DynamicPrintConfig config;
+    config.option<ConfigOptionInts>("filament_self_index", true)->values          = {1, 1};
+    config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = {"Direct Drive High Flow"};
+
+    ensure_filament_variant_columns(config, 2);
+    CHECK(config.option<ConfigOptionInts>("filament_self_index")->values == std::vector<int>({1, 1}));
+    CHECK(config.option<ConfigOptionStrings>("filament_extruder_variant")->values ==
+          std::vector<std::string>({"Direct Drive High Flow"}));
+}
+
+TEST_CASE("A multi-variant filament layout is left alone", "[Config]")
+{
+    const std::vector<std::string> variants = {"Direct Drive Standard", "Direct Drive High Flow", "Direct Drive Standard",
+                                               "Direct Drive High Flow"};
+    DynamicPrintConfig             config;
+    config.option<ConfigOptionInts>("filament_self_index", true)->values          = {1, 1, 2, 2};
+    config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = variants;
+
+    ensure_filament_variant_columns(config, 2);
+    CHECK(config.option<ConfigOptionInts>("filament_self_index")->values == std::vector<int>({1, 1, 2, 2}));
+    CHECK(config.option<ConfigOptionStrings>("filament_extruder_variant")->values == variants);
+}

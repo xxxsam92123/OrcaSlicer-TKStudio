@@ -1,6 +1,7 @@
 #include "ParamsDialog.hpp"
 #include "ParamsPanel.hpp"
 #include "GUI_App.hpp"
+#include "MainFrame.hpp"
 #include "Plater.hpp"
 #include "Tab.hpp"
 
@@ -16,8 +17,8 @@
 #include <wx/utils.h>
 #include "slic3r/GUI/Event.hpp"
 
-#ifdef __WXMSW__
-#include <wx/msw/wrapwin.h>
+#ifdef _WIN32
+#include <windows.h>
 #endif
 
 class wxWindow;
@@ -33,13 +34,6 @@ ParamsDialog::ParamsDialog(wxWindow * parent)
 	: DPIDialog(parent, wxID_ANY,  "", wxDefaultPosition,
 		wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxRESIZE_BORDER)
 {
-#ifdef __WXMSW__
-    // wxWidgets ignores the still-hidden main window when choosing a dialog owner at creation.
-    // Set the native owner so the dialog stays above the main window while a drop-down is open.
-    if (auto *owner = wxGetTopLevelParent(parent))
-        ::SetWindowLongPtr(static_cast<HWND>(GetHandle()), GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner->GetHandle()));
-#endif
-
 	m_panel = new ParamsPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBK_LEFT | wxTAB_TRAVERSAL);
 	auto* topsizer = new wxBoxSizer(wxVERTICAL);
 	topsizer->Add(m_panel, 1, wxALL | wxEXPAND, 0, NULL);
@@ -51,10 +45,19 @@ ParamsDialog::ParamsDialog(wxWindow * parent)
 	Center();
     Bind(wxEVT_SHOW, [this](auto &event) {
         if (IsShown()) {
+#ifdef _WIN32
+            // Created before the main window is shown, so wx left the dialog without an owner and the main window
+            // could cover it, e.g. when a dropdown opens. Own it only while shown: a hidden owned dialog appears
+            // in the taskbar peek of the main window (#17124).
+            ::SetWindowLongPtr(GetHWND(), GWLP_HWNDPARENT, LONG_PTR(wxGetApp().mainframe->GetHWND()));
+#endif
             m_winDisabler = new wxWindowDisabler(this);
         } else {
             delete m_winDisabler;
             m_winDisabler = nullptr;
+#ifdef _WIN32
+            ::SetWindowLongPtr(GetHWND(), GWLP_HWNDPARENT, 0);
+#endif
         }
     });
 	Bind(wxEVT_CLOSE_WINDOW, [this](auto& event) {
