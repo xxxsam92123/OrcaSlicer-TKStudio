@@ -1532,6 +1532,10 @@ TEST_CASE("Overhang wall overlap changes mixed-surface wall geometry", "[Overhan
         size_t count = 0;
         double length = 0.;
         int64_t coordinate_sum = 0;
+        // Sum of |x| + |y| over the same points. The fixture is arranged on an infinite bed, so its
+        // overhang bands mirror about the plate centre and the signed sum cancels to zero whatever
+        // the wall spacing is; the magnitude sum keeps the signal a moved wall leaves behind.
+        int64_t magnitude_sum = 0;
         int64_t perimeter_coordinate_sum = 0;
         int64_t bridge_coordinate_sum = 0;
     };
@@ -1561,8 +1565,10 @@ TEST_CASE("Overhang wall overlap changes mixed-surface wall geometry", "[Overhan
         OverhangMeasure out;
         const auto account = [&out](const ExtrusionPath &path) {
             for (const Point3 &point : path.polyline.points)
-                if (path.role() == erOverhangPerimeter)
+                if (path.role() == erOverhangPerimeter) {
                     out.coordinate_sum += point.x() + point.y();
+                    out.magnitude_sum  += std::abs(point.x()) + std::abs(point.y());
+                }
                 else if (path.role() == erPerimeter || path.role() == erExternalPerimeter)
                     out.perimeter_coordinate_sum += point.x() + point.y();
                 else if (path.role() == erBridgeInfill || path.role() == erInternalBridgeInfill)
@@ -1593,7 +1599,10 @@ TEST_CASE("Overhang wall overlap changes mixed-surface wall geometry", "[Overhan
     REQUIRE(classic_zero.count > 0);
     REQUIRE(classic_full.count > 0);
     CHECK(classic_zero.coordinate_sum == classic_zero_repeat.coordinate_sum);
-    CHECK(classic_full.coordinate_sum != classic_zero.coordinate_sum);
+    // The arranged fixture mirrors its overhang bands about the plate centre, so the signed sum
+    // cancels to zero whatever the wall spacing is; the magnitude sum is the one that still moves
+    // when the spacing does.
+    CHECK(classic_full.magnitude_sum != classic_zero.magnitude_sum);
     CHECK(std::abs(classic_full.perimeter_coordinate_sum - classic_zero.perimeter_coordinate_sum) <= scaled<int64_t>(0.001));
     CHECK(classic_full.bridge_coordinate_sum == classic_zero.bridge_coordinate_sum);
 
