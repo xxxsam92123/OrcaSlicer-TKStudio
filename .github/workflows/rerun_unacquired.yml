@@ -29,11 +29,18 @@ name: Re-run builds that lost a runner
 # header says more, and says why a refused or unhonoured POST is an annotation
 # rather than a failed job.
 #
-# The schedule only fires on the default branch, so this does nothing until the
-# branch carrying it is merged: a workflow file on a side branch is not on a
-# schedule. Until then it is run by hand with workflow_dispatch, dry-run or not.
+# The schedule only fires on the default branch, and a fork's schedule is
+# throttled to a pass every few hours, so the pass also runs when a Build all
+# run completes: that is the moment a lost runner shows up, and the run is then
+# seconds old rather than hours. The event pass passes --min-age-minutes 0; the
+# run_attempt check, not the age, is what keeps it from asking twice.
 
 on:
+  # workflow_run fires for runs of the default branch's copy of this file only,
+  # so this does nothing until the branch carrying it is merged.
+  workflow_run:
+    workflows: ["Build all"]
+    types: [completed]
   schedule:
     # Every twenty minutes. A pass covers the last six hours, so a run left red
     # by a queue timeout is picked up on the next pass rather than on the next hour.
@@ -62,6 +69,9 @@ jobs:
   rerun:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # A run that finished green has nothing to rerun; the cron pass catches
+    # anything this trigger misses.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,7 +82,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ inputs.dry-run }}
+          # The event pass runs seconds after its run finished, so the age guard
+          # would only make it wait for a later pass that a throttled fork cron
+          # may not hold. run_attempt bounds the asking either way.
+          MIN_AGE: ${{ github.event_name == 'workflow_run' && '0' || '60' }}
         run: |
           flag=""
           if [ "$DRY_RUN" = "true" ]; then flag="--dry-run"; fi
-          python3 -u scripts/ci_rerun_unacquired.py $flag
+          python3 -u scripts/ci_rerun_unacquired.py $flag --min-age-minutes "$MIN_AGE"

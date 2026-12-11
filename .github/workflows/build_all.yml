@@ -192,7 +192,12 @@ jobs:
       matrix:
         arch: ${{ fromJSON(github.event_name == 'pull_request' && '["arm64"]' || '["arm64", "x86_64"]') }}
     # Don't run scheduled builds on forks:
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
+    # In this fork a pull request skips the macOS build unless it carries the
+    # macos-priority label: GitHub cancels a hosted macOS arm64 job that finds no
+    # runner within fifteen minutes, which reddens the run over capacity alone.
+    # Pushes to main still build both arches; label a pull request and push (or
+    # re-run it after the label is on it) to get macOS there.
+    if: ${{ !cancelled() && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') && (github.repository != 'xxxsam92123/OrcaSlicer-TKStudio' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'macos-priority')) }}
     uses: ./.github/workflows/build_check_cache.yml
     with:
       # Keep the fork's x86_64 build off the Apple Silicon queue; the deps cache key includes this label.
