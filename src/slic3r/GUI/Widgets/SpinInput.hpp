@@ -103,6 +103,10 @@ private:
 
     void messureSize();
 
+    // Installs the character filter matching the current range: a range starting below zero also
+    // accepts the minus sign (-1 means "follow the current layer's fan"), otherwise digits only.
+    void updateTextValidator();
+
     Button *createButton(bool inc);
 
     // some useful events

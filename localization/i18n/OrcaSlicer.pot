@@ -14522,6 +14522,18 @@ msgid ""
 "The value is used as it is: a value below the regular fan speed reaches the walls, and 0 prints them with the part cooling fan off. While the fan ramps up to 'Full fan speed at layer' the value is ramped with it, but 0 stays 0."
 msgstr ""
 
+msgid "Overhangs fan speed (5% - 25%)"
+msgstr ""
+
+msgid "Overhangs fan speed (75% - 95%)"
+msgstr ""
+
+msgid "Overhangs fan speed (95% - 100%)"
+msgstr ""
+
+msgid "Part cooling fan speed for ordinary walls in this overhang range. Set to -1 to use the current layer fan speed, or 0 to turn the fan off."
+msgstr ""
+
 msgid "Overhang cooling activation threshold"
 msgstr ""
 
