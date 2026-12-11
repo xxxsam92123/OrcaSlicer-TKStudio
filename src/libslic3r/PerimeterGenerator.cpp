@@ -2516,8 +2516,8 @@ void PerimeterGenerator::process_classic()
             }
             if (!top_fills.empty())
                 internal_bridge = union_ex(internal_bridge, top_infill_exp);
-            if (!one_wall_top_reclaimed.empty())
-                internal_bridge = union_ex(internal_bridge, one_wall_top_reclaimed);
+            if (!one_wall_reclaimed.empty())
+                internal_bridge = union_ex(internal_bridge, one_wall_reclaimed);
             this->fill_internal_bridge->insert(this->fill_internal_bridge->end(), internal_bridge.begin(), internal_bridge.end());
         }
 
