@@ -183,10 +183,12 @@ TEST_CASE("External bridge grid keeps the requested grid on a quantized bridge o
 
     // The partition may lose or gain integer clipping slivers along the outline, never a cell.
     const double residual = std::abs(total_area(cells) - bridge.area());
-    // The rule this replaced measured the residual against max(1, |area| * 1e-9), smaller than
-    // the clipping noise of a quantized outline: this fixture is already above it, so the old
-    // rule could only degrade the requested grid.
-    REQUIRE(residual > std::max(1., std::abs(bridge.area()) * 1e-9));
+    // Clipper2 3.0.0 rounds an intersection to the nearest integer and normalises the direction of
+    // a shared edge, so this quantized outline now partitions exactly and the residual is 0. An
+    // exact partition is the ideal outcome, not a degraded grid, which is why only an upper bound
+    // is asserted here. The rule this check used to carry (residual > max(1, |area| * 1e-9)) is
+    // still asserted on the quantized bridge with a hole below: that fixture still clears the bound
+    // and remains the witness that the old rule would have degraded the requested grid.
     REQUIRE(residual <= outline_length(bridge.expolygon) * area_tolerance_per_outline_unit);
     REQUIRE(residual < scale_(8.) * scale_(8.));
 }
@@ -227,9 +229,11 @@ TEST_CASE("External bridge grid keeps the requested grid when only the hole outl
     // enough to flip. A guard that shallow would only fire while the fixture and the clipping
     // path are both byte-identical, so it is not asserted as a regression. The old rule still
     // degrades this fixture to 52 cells instead of 60, which is what the cells.size() assertion
-    // below holds; the two other quantized fixtures keep the replaced rule in full and clear its
-    // bound by ~5.9x and ~8.0x, and they are the ones that show the old rule failing. The
-    // remaining assertions here are the new budget and the one-cell bound.
+    // below holds; the quantized bridge with a hole keeps the replaced rule in full and still
+    // clears its bound (a residual of 6000000 against that rule's 3446000), and it is now the only
+    // fixture that shows the old rule failing: with Clipper2 3.0.0 the wobbled outline of the
+    // no-hole fixture above partitions exactly. The remaining assertions here are the new budget
+    // and the one-cell bound.
     Surface bridge(stBottomBridge, make_quantized_bridge_with_hole(false));
     bridge.bridge_angle = 0.;
 
