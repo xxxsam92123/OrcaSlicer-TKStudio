@@ -35,6 +35,23 @@ EVT_PAINT(SpinInput::paintEvent)
 
 END_EVENT_TABLE()
 
+namespace {
+
+// Character filter for the text control inside the spin box. wxFILTER_DIGITS silently drops '-',
+// so a range that starts below zero (-1 means "follow the current layer's fan") gets an include
+// list that also accepts the minus sign; non-negative ranges keep the original digits-only filter.
+wxTextValidator createTextValidator(bool allow_negative)
+{
+    if (!allow_negative)
+        return wxTextValidator(wxFILTER_DIGITS);
+
+    wxTextValidator validator(wxFILTER_INCLUDE_CHAR_LIST);
+    validator.SetCharIncludes("0123456789-");
+    return validator;
+}
+
+} // namespace
+
 /*
  * Called by the system of by wxWidgets when the panel needs
  * to be redrawn. You can also trigger this call by
@@ -47,6 +64,7 @@ SpinInput::SpinInput()
 {
     input_corner_radius = true;
     border_width     = 1;
+    text_ctrl        = nullptr; // Installed by Create(); SetRange() may be called before it.
     border_color     = StateColor(std::make_pair(0xDBDBDB, (int) StateColor::Disabled), std::make_pair(0x009688, (int) StateColor::Hovered),
                               std::make_pair(0xDBDBDB, (int) StateColor::Normal));
     background_color = StateColor(std::make_pair(0xF0F0F1, (int) StateColor::Disabled), std::make_pair(*wxWHITE, (int) StateColor::Normal));
@@ -79,7 +97,8 @@ void SpinInput::Create(wxWindow *parent,
     wxWindow::SetLabel(label);
     state_handler.attach({&label_color, &text_color});
     state_handler.update_binds();
-    text_ctrl = new TextCtrl(this, wxID_ANY, text, {20, 4}, wxDefaultSize, style | wxBORDER_NONE | wxTE_PROCESS_ENTER, wxTextValidator(wxFILTER_DIGITS));
+    text_ctrl = new TextCtrl(this, wxID_ANY, text, {20, 4}, wxDefaultSize, style | wxBORDER_NONE | wxTE_PROCESS_ENTER,
+                             createTextValidator(min < 0));
 
 #ifdef __WXGTK__
     Slic3r::GUI::RemoveInputBorder(text_ctrl);
@@ -162,6 +181,17 @@ void SpinInput::SetRange(int min, int max)
 {
     this->min = min;
     this->max = max;
+    updateTextValidator();
+}
+
+// Field.cpp builds the control with the default range and only then applies the real one through
+// SetRange(), so the character filter has to follow the effective range instead of the construction
+// argument. Kept null-safe because the accessors can be reached before Create().
+void SpinInput::updateTextValidator()
+{
+    if (text_ctrl == nullptr)
+        return;
+    text_ctrl->SetValidator(createTextValidator(min < 0));
 }
 
 void SpinInput::DoSetToolTipText(wxString const &tip)

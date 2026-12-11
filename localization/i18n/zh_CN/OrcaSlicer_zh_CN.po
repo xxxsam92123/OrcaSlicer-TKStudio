@@ -16741,6 +16741,22 @@ msgstr ""
 "\n"
 "此值按原样使用：低于常规风扇速度的值也会作用到这些墙体，设为 0 则在关闭部件冷却风扇的情况下打印这些墙体。风扇逐层升至满速的过程中，此值随同一条曲线升速，但 0 始终保持为 0。"
 
+# AI Translated
+msgid "Overhangs fan speed (5% - 25%)"
+msgstr "悬垂风扇速度（5% - 25%）"
+
+# AI Translated
+msgid "Overhangs fan speed (75% - 95%)"
+msgstr "悬垂风扇速度（75% - 95%）"
+
+# AI Translated
+msgid "Overhangs fan speed (95% - 100%)"
+msgstr "悬垂风扇速度（95% - 100%）"
+
+# AI Translated
+msgid "Part cooling fan speed for ordinary walls in this overhang range. Set to -1 to use the current layer fan speed, or 0 to turn the fan off."
+msgstr "此悬垂范围内普通墙的部件冷却风扇速度。设为 -1 时跟随当前层风扇速度，设为 0 时关闭风扇。"
+
 msgid "Overhang cooling activation threshold"
 msgstr "悬垂冷却激活阈值"
 
