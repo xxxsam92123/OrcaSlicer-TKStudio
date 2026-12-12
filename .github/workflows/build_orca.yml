@@ -64,8 +64,12 @@ jobs:
       # hits its own entries. A failed install costs the caching, not the build.
       # cl under the Visual Studio generator takes no launcher, so that build
       # runs without one.
+      # Homebrew publishes no ccache bottle for macOS on x86_64, and installing
+      # one there builds llvm and rust from source, which outlives the 6h job
+      # limit; that leg (macos-15-intel) runs without the cache and compiles in
+      # about the 76 minutes an arm64 leg takes from a cold cache.
       - name: Name the compiler cache leg
-        if: ${{ !inputs.macos-combine-only && !(runner.os == 'Windows' && inputs.compiler != 'clang') }}
+        if: ${{ !inputs.macos-combine-only && !(runner.os == 'Windows' && inputs.compiler != 'clang') && !(runner.os == 'macOS' && runner.arch == 'X64') }}
         shell: bash
         run: |
           leg="${{ runner.os }}-${{ inputs.arch || 'amd64' }}${{ runner.os == 'Windows' && format('-{0}', inputs.compiler) || '' }}"
@@ -107,8 +111,13 @@ jobs:
       # spells it differently on Windows.
       - name: Compiler cache
         id: ccache
-        if: ${{ !inputs.macos-combine-only && !(runner.os == 'Windows' && inputs.compiler != 'clang') }}
+        if: ${{ !inputs.macos-combine-only && !(runner.os == 'Windows' && inputs.compiler != 'clang') && !(runner.os == 'macOS' && runner.arch == 'X64') }}
         continue-on-error: true
+        # A runner where the install falls back to a source build is cut off here
+        # rather than at the 6h job limit: a timed-out step reports its outcome as
+        # failure, so the restore and enable steps below skip and the build runs
+        # uncached instead of the job being cancelled.
+        timeout-minutes: 10
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: ${{ env.CCACHE_LEG }}
