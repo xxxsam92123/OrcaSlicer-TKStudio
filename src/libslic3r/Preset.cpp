@@ -3256,6 +3256,26 @@ static bool profile_print_params_same(const DynamicPrintConfig &cfg_old, const D
     return diff.empty();
 }
 
+// One of the two per-filament compatibility lists. A config without the key restricts nothing, which is what an
+// empty list says too, so both read the same here.
+static const std::vector<std::string> &preset_compat_list(const DynamicPrintConfig &config, const char *key)
+{
+    static const std::vector<std::string> no_restriction;
+    const auto *opt = config.option<ConfigOptionStrings>(key);
+    return opt != nullptr ? opt->values : no_restriction;
+}
+
+// Whether the project's compatibility lists are the ones the preset holds already. profile_print_params_same()
+// ignores both keys, so this comparison is what keeps a project that merely records the lists it loaded - which
+// is what saving a filament without a parent preset writes - from being taken for a project that changed them.
+static bool project_compat_lists_same(const DynamicPrintConfig &preset_config, const DynamicPrintConfig &project_config)
+{
+    for (const char *key : { "compatible_printers", "compatible_prints" })
+        if (preset_compat_list(preset_config, key) != preset_compat_list(project_config, key))
+            return false;
+    return true;
+}
+
 // Load a preset from an already parsed config file, insert it into the sorted sequence of presets
 // and select it, losing previous modifications.
 // Only a single profile could be edited at at the same time, which introduces complexity when loading
@@ -3280,6 +3300,10 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
     // apply_filament_compat_lists() marks that in "different_settings_list"). Such a project differs from
     // the installed preset in them, so an installed preset that matches otherwise must not be reused as it
     // is: that is exactly how a list the user changed in the Dependencies tab was dropped again on load.
+    // Only a list the preset does not hold already blocks the reuse below, though: a project that records
+    // the lists it loaded - which is what saving a filament without a parent preset writes, since it has
+    // nothing to compare against - carries them without changing anything, and refusing the reuse there
+    // re-embedded the preset under "<preset>(<file>)" on every reopen.
     const bool project_owns_compat = m_type == Preset::TYPE_FILAMENT &&
         (different_settings_list.count("compatible_printers") != 0 || different_settings_list.count("compatible_prints") != 0);
     const bool from_project = boost::algorithm::iends_with(name, ".3mf") || is_gcode_file(name);
@@ -3369,7 +3393,7 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         // Some filament profile has been selected and modified already.
         // Check whether this profile is equal to the modified edited profile.
         const Preset &edited = this->get_edited_preset();
-        if (! project_owns_compat && project_fan_bands == 0 && (edited.name == original_name || edited.name == inherits) && profile_print_params_same(edited.config, cfg)) {
+        if ((! project_owns_compat || project_compat_lists_same(edited.config, cfg)) && project_fan_bands == 0 && (edited.name == original_name || edited.name == inherits) && profile_print_params_same(edited.config, cfg)) {
             // Just point to that already selected and edited profile.
             //BBS: add config related logs
             BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" Just point to that already selected and edited profile %1%")%edited.name;
@@ -3384,9 +3408,9 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         it = this->find_preset_renamed(original_name);
         found = it != m_presets.end();
     }*/
-    if (found && ! project_owns_compat && project_fan_bands == 0 && profile_print_params_same(it->config, cfg)) {
+    if (found && (! project_owns_compat || project_compat_lists_same(it->config, cfg)) && project_fan_bands == 0 && profile_print_params_same(it->config, cfg)) {
         // The preset exists and it matches the values stored inside config. (A project that carries this
-        // filament's compatibility lists is not a match: see project_owns_compat above.)
+        // filament's compatibility lists is a match unless it changes them: see project_owns_compat above.)
         if (select == LoadAndSelect::Always)
             this->select_preset(it - m_presets.begin());
         //BBS: set the preset to visible
@@ -3408,9 +3432,10 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         if (it == m_presets.end() || it->name != inherits)
             it = this->find_preset_renamed(inherits);
         found = it != m_presets.end();
-        if (found && ! project_owns_compat && project_fan_bands == 0 && profile_print_params_same(it->config, cfg)) {
+        if (found && (! project_owns_compat || project_compat_lists_same(it->config, cfg)) && project_fan_bands == 0 && profile_print_params_same(it->config, cfg)) {
             // The system preset exists and it matches the values stored inside config. (A project that
-            // carries this filament's compatibility lists is not a match: see project_owns_compat above.)
+            // carries this filament's compatibility lists is a match unless it changes them: see
+            // project_owns_compat above.)
             if (select == LoadAndSelect::Always)
                 this->select_preset(it - m_presets.begin());
             //BBS: set the preset to visible
