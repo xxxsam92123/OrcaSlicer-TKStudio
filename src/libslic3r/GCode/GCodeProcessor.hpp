@@ -2204,9 +2204,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         int get_last_filament_id(bool force_initialize = true) const;
         //get current used extruder
         int get_extruder_id(bool force_initialize = true)const;
-        // Temperature slots are addressed in hotend space (see get_temperature_target_id_for_extruder);
-        // the per-vertex reader and the writers (the every-hotend branch fills the table directly) go
-        // through this pair so they cannot disagree.
+        // Temperature slots are addressed in hotend space on physical-hotend machines (see
+        // get_temperature_target_id_for_extruder), and by filament everywhere else; the per-vertex
+        // reader and the writers go through this pair so they cannot disagree.
+        bool  temperature_slots_are_physical_hotends() const;
         int   get_temperature_target_id_for_extruder(int extruder_id) const;
         bool  set_hotend_temperature(int slot, float temperature);
         float hotend_temperature(int slot) const;
