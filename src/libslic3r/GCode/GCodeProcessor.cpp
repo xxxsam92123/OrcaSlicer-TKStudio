@@ -3484,6 +3484,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
     for (size_t idx = 0; idx < config.nozzle_volume.size(); ++idx)
         m_nozzle_volume[idx] = config.nozzle_volume.values[idx];
 
+    m_is_imex = config.is_imex.value;
     // Multi-nozzle context state, consumed by the multi-nozzle time model and pre-heat injector.
     m_extruder_max_nozzle_count = config.extruder_max_nozzle_count.values;
 
@@ -3695,6 +3696,8 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     if (physical_extruder_map != nullptr) {
         m_physical_extruder_map = physical_extruder_map->values;
     }
+    if (const ConfigOptionBool* is_imex = config.option<ConfigOptionBool>("is_imex"); is_imex != nullptr)
+        m_is_imex = is_imex->value;
 
     // Multi-nozzle context state, consumed by the multi-nozzle time model and pre-heat injector.
     const ConfigOptionIntsNullable* extruder_max_nozzle_count = config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count");
@@ -4163,6 +4166,7 @@ void GCodeProcessor::reset()
     m_last_filament_id = std::vector<unsigned char>(MAXIMUM_EXTRUDER_NUMBER, static_cast<unsigned char>(-1));
     m_extruder_id = static_cast<unsigned char>(-1);
     m_single_extruder_multi_material = false;
+    m_selected_tool = -1;
     // clear the multi-nozzle occupancy tracker between slices (the richer hotend-change model's only
     // mutable state). Inert for the single-nozzle fleet (never populated).
     m_nozzle_status_recorder = MultiNozzleUtils::NozzleStatusRecorder{};
@@ -4179,6 +4183,7 @@ void GCodeProcessor::reset()
     }
 
     m_physical_extruder_map.clear();
+    m_is_imex = false;
     m_extruder_max_nozzle_count = { 1 };
 
     // reset pre-heat / pre-cool injector estimator inputs to defaults. Repopulated by apply_config
@@ -7186,6 +7191,23 @@ void GCodeProcessor::process_M104(const GCodeReader::GCodeLine& line)
         set_hotend_temperature(get_temperature_target_id_for_extruder(get_extruder_id()), new_temp);
 }
 
+// Kept for parity with upstream's M104/M109 refactor; the fork routes both codes through
+// set_hotend_temperature(), so this helper currently has no caller.
+void GCodeProcessor::set_nozzle_temperature(const GCodeReader::GCodeLine& line, float temperature)
+{
+    const int filament_id = get_filament_id();
+    float     tool;
+    // Bambu firmware numbers its physical extruders and IDEX printers their heads, so T is not read there.
+    if (s_IsBBLPrinter || m_is_imex || !line.has_value('T', tool) ||
+        static_cast<int>(tool) == (m_selected_tool >= 0 ? m_selected_tool : filament_id)) {
+        m_extruder_temps[filament_id] = temperature;
+        return;
+    }
+    // Another tool: it heats the filament of the same number, if there is one.
+    if (tool >= 0.f && static_cast<size_t>(tool) < m_extruder_temps.size())
+        m_extruder_temps[static_cast<size_t>(tool)] = temperature;
+}
+
 void GCodeProcessor::process_VM104(const GCodeReader::GCodeLine& line)
 {
     process_M104(line);
@@ -7794,6 +7816,7 @@ void GCodeProcessor::process_T(const std::string_view command, int nozzle_id)
                 BOOST_LOG_TRIVIAL(error) << "Invalid T command (" << command << ").";
         }
         else {
+            m_selected_tool = static_cast<int>(eid);
             if (eid >= m_result.filaments_count) {
                 BOOST_LOG_TRIVIAL(error) << "Invalid T command (" << command << ").";
                 return;

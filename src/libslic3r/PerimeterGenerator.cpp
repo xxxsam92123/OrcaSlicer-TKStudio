@@ -3209,6 +3209,9 @@ void PerimeterGenerator::process_arachne()
                 loop_number = 0;
 
             Arachne::WallToolPathsParams input_params_tmp = input_params;
+            // These walls are all the island prints, so keep their last line however short. The inner walls generated
+            // below use input_params: they sit inside an outer wall that is already printed.
+            input_params_tmp.keep_last_printed_line = true;
             const bool apply_overhang_wall_overlap = config->overhang_wall_overlap.value > 0. &&
                                                      !m_lower_slices_polygons.empty() && !surface.is_bridge();
             const coord_t overhang_spacing_reduction = apply_overhang_wall_overlap
@@ -3340,8 +3343,9 @@ void PerimeterGenerator::process_arachne()
                             inner_region_with_overhang = union_(diff(inner_region, overhang_area), intersection(grown, overhang_area));
                         }
                     }
-                    Arachne::WallToolPaths inner_wall_tool_paths(inner_region_with_overhang, perimeter_spacing, perimeter_spacing, coord_t(inner_loop_number + 1), 0, layer_height, input_params_tmp,
+                    Arachne::WallToolPaths inner_wall_tool_paths(inner_region_with_overhang, perimeter_spacing, perimeter_spacing, coord_t(inner_loop_number + 1), 0, layer_height, input_params,
                                                                  supported_area, overhang_spacing_reduction);
+
                     std::vector<Arachne::VariableWidthLines> inner_perimeters = inner_wall_tool_paths.getToolPaths();
 
                     // A wall cut for a bottom surface can reach past it; the fill takes all it leaves.
