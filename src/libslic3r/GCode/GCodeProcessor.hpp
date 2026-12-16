@@ -1696,6 +1696,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<unsigned char> m_last_filament_id;
         std::vector<unsigned char> m_filament_id;
         unsigned char m_extruder_id;
+        // Number of the last T command, even one naming a tool with no filament; -1 before any.
+        int m_selected_tool{-1};
+        bool m_is_imex{false};
         // Cached get_machine_config_idx() value; its inputs (active extruder + recorder occupancy)
         // change only on filament-change events, where it is recomputed.
         int m_machine_config_idx{0};
@@ -2009,6 +2012,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Set extruder temperature
         void process_M104(const GCodeReader::GCodeLine& line);
+        // Store the nozzle temperature an M104 or M109 sets for the tool its T names
+        void set_nozzle_temperature(const GCodeReader::GCodeLine& line, float temperature);
 
         // Process virtual command of M104, in order to help gcodeviewer work
         void process_VM104(const GCodeReader::GCodeLine& line);
@@ -2199,9 +2204,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         int get_last_filament_id(bool force_initialize = true) const;
         //get current used extruder
         int get_extruder_id(bool force_initialize = true)const;
-        // Temperature slots are addressed in hotend space (see get_temperature_target_id_for_extruder);
-        // the per-vertex reader and the writers (the every-hotend branch fills the table directly) go
-        // through this pair so they cannot disagree.
+        // Temperature slots are addressed in hotend space on physical-hotend machines (see
+        // get_temperature_target_id_for_extruder), and by filament everywhere else; the per-vertex
+        // reader and the writers go through this pair so they cannot disagree.
+        bool  temperature_slots_are_physical_hotends() const;
         int   get_temperature_target_id_for_extruder(int extruder_id) const;
         bool  set_hotend_temperature(int slot, float temperature);
         float hotend_temperature(int slot) const;

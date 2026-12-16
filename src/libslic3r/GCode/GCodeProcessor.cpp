@@ -3484,6 +3484,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
     for (size_t idx = 0; idx < config.nozzle_volume.size(); ++idx)
         m_nozzle_volume[idx] = config.nozzle_volume.values[idx];
 
+    m_is_imex = config.is_imex.value;
     // Multi-nozzle context state, consumed by the multi-nozzle time model and pre-heat injector.
     m_extruder_max_nozzle_count = config.extruder_max_nozzle_count.values;
 
@@ -3695,6 +3696,8 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     if (physical_extruder_map != nullptr) {
         m_physical_extruder_map = physical_extruder_map->values;
     }
+    if (const ConfigOptionBool* is_imex = config.option<ConfigOptionBool>("is_imex"); is_imex != nullptr)
+        m_is_imex = is_imex->value;
 
     // Multi-nozzle context state, consumed by the multi-nozzle time model and pre-heat injector.
     const ConfigOptionIntsNullable* extruder_max_nozzle_count = config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count");
@@ -4163,6 +4166,7 @@ void GCodeProcessor::reset()
     m_last_filament_id = std::vector<unsigned char>(MAXIMUM_EXTRUDER_NUMBER, static_cast<unsigned char>(-1));
     m_extruder_id = static_cast<unsigned char>(-1);
     m_single_extruder_multi_material = false;
+    m_selected_tool = -1;
     // clear the multi-nozzle occupancy tracker between slices (the richer hotend-change model's only
     // mutable state). Inert for the single-nozzle fleet (never populated).
     m_nozzle_status_recorder = MultiNozzleUtils::NozzleStatusRecorder{};
@@ -4179,6 +4183,7 @@ void GCodeProcessor::reset()
     }
 
     m_physical_extruder_map.clear();
+    m_is_imex = false;
     m_extruder_max_nozzle_count = { 1 };
 
     // reset pre-heat / pre-cool injector estimator inputs to defaults. Repopulated by apply_config
@@ -7177,13 +7182,55 @@ void GCodeProcessor::process_M104(const GCodeReader::GCodeLine& line)
         return;
     }
 
-    float target_extruder;
-    if (line.has_value('T', target_extruder))
-        // Clamp before the float -> int conversion: an out-of-range T value is undefined behaviour and
-        // would otherwise reach the setter as an arbitrary index.
-        set_hotend_temperature(static_cast<int>(std::clamp(target_extruder, -1.0f, 254.0f)), new_temp);
-    else
-        set_hotend_temperature(get_temperature_target_id_for_extruder(get_extruder_id()), new_temp);
+    if (targets_every_hotend(line)) {
+        std::fill(m_extruder_temps.begin(), m_extruder_temps.end(), new_temp);
+        return;
+    }
+
+    set_nozzle_temperature(line, new_temp);
+}
+
+// Whether a command without T heats every filament sharing the active extruder, or only the
+// active filament. Upstream keeps one slot per filament and resolves the active one on read;
+// this fork's physical-hotend mode resolves the active hotend instead (see
+// temperature_slots_are_physical_hotends).
+void GCodeProcessor::set_nozzle_temperature(const GCodeReader::GCodeLine& line, float temperature)
+{
+    float tool;
+    const bool has_tool = line.has_value('T', tool);
+    // Clamp before the float -> int conversion: an out-of-range T value is undefined behaviour and
+    // would otherwise reach the setter as an arbitrary index.
+    const int tool_id = has_tool ? static_cast<int>(std::clamp(tool, -1.0f, 254.0f)) : -1;
+
+    if (temperature_slots_are_physical_hotends()) {
+        // T names the physical hotend; a command without T heats the active hotend.
+        if (has_tool)
+            set_hotend_temperature(tool_id, temperature);
+        else
+            set_hotend_temperature(get_temperature_target_id_for_extruder(get_extruder_id()), temperature);
+        return;
+    }
+
+    // Filament-addressed slots, matching upstream's preview contract: Bambu firmware numbers its
+    // physical extruders and IDEX printers their heads, so T does not choose a filament there.
+    const int filament_id   = get_filament_id();
+    const int selected_tool = m_selected_tool >= 0 ? m_selected_tool : filament_id;
+    if (s_IsBBLPrinter || m_is_imex || !has_tool || tool_id == selected_tool) {
+        if (!has_tool) {
+            // No T heats the active hotend, shared by every filament routed through its extruder.
+            const int active_extruder = get_extruder_id();
+            for (size_t i = 0; i < m_extruder_temps.size(); ++i) {
+                const bool on_active_extruder = i < m_filament_maps.size() && m_filament_maps[i] == active_extruder;
+                if (on_active_extruder || static_cast<int>(i) == filament_id)
+                    m_extruder_temps[i] = temperature;
+            }
+            return;
+        }
+        set_hotend_temperature(filament_id, temperature);
+        return;
+    }
+    // Another tool: it heats the filament of the same number, if there is one.
+    set_hotend_temperature(tool_id, temperature);
 }
 
 void GCodeProcessor::process_VM104(const GCodeReader::GCodeLine& line)
@@ -7340,11 +7387,7 @@ void GCodeProcessor::process_M109(const GCodeReader::GCodeLine& line)
         return;
     }
 
-    float target_extruder;
-    if (line.has_value('T', target_extruder))
-        set_hotend_temperature(static_cast<int>(std::clamp(target_extruder, -1.0f, 254.0f)), new_temp);
-    else
-        set_hotend_temperature(get_temperature_target_id_for_extruder(get_extruder_id()), new_temp);
+    set_nozzle_temperature(line, new_temp);
 }
 
 void GCodeProcessor::process_VM109(const GCodeReader::GCodeLine& line)
@@ -7794,6 +7837,7 @@ void GCodeProcessor::process_T(const std::string_view command, int nozzle_id)
                 BOOST_LOG_TRIVIAL(error) << "Invalid T command (" << command << ").";
         }
         else {
+            m_selected_tool = static_cast<int>(eid);
             if (eid >= m_result.filaments_count) {
                 BOOST_LOG_TRIVIAL(error) << "Invalid T command (" << command << ").";
                 return;
@@ -8181,7 +8225,9 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
     const bool has_y = delta_y > 0.0f;
     const bool has_z = delta_z > 0.0f;
     const bool has_e = delta_e > 0.0f;
-    const float temperature = hotend_temperature(get_temperature_target_id_for_extruder(get_extruder_id()));
+    const float temperature = hotend_temperature(temperature_slots_are_physical_hotends()
+                                                     ? get_temperature_target_id_for_extruder(get_extruder_id())
+                                                     : get_filament_id());
     const float move_acceleration =
         (type == EMoveType::Travel) ? get_travel_acceleration(normal_mode) :
         ((type == EMoveType::Retract || type == EMoveType::Unretract) ? get_retract_acceleration(normal_mode) :
@@ -9090,11 +9136,18 @@ int GCodeProcessor::get_temperature_target_id_for_extruder(int extruder_id) cons
     if (extruder_id < 0)
         return -1;
 
-    if (m_single_extruder_multi_material && temperature_ids_address_physical_hotends(m_physical_extruder_map) &&
-        extruder_id < static_cast<int>(m_physical_extruder_map.size()))
+    if (temperature_slots_are_physical_hotends() && extruder_id < static_cast<int>(m_physical_extruder_map.size()))
         return m_physical_extruder_map[extruder_id];
 
     return extruder_id;
+}
+
+// True when temperature slots are physical hotend ids: multi-hotend machines whose
+// physical_extruder_map is non-uniform, where the emission side writes T<hotend>. Every other
+// printer addresses slots by filament, like upstream.
+bool GCodeProcessor::temperature_slots_are_physical_hotends() const
+{
+    return m_single_extruder_multi_material && temperature_ids_address_physical_hotends(m_physical_extruder_map);
 }
 
 bool GCodeProcessor::set_hotend_temperature(int slot, float temperature)
