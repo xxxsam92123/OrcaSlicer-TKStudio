@@ -38,6 +38,7 @@
 #include <miniz.h>
 
 // Print now includes tbb, and tbb includes Windows. This breaks compilation of wxWidgets if included before wx.
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Utils.hpp"
@@ -226,7 +227,7 @@ void BackgroundSlicingProcess::process_fff()
 {
     assert(m_print == m_fff_print);
     PresetBundle& preset_bundle   = *GUI::wxGetApp().preset_bundle;
-    m_fff_print->is_BBL_printer() = preset_bundle.is_bbl_vendor();
+    m_fff_print->set_machine(Machine::from_bambu_flag(preset_bundle.is_bbl_vendor()));
     // BBS: add the logic to process from an existed gcode file
     // The export step being done is not enough: for a plate whose slicing state was released, apply()
     // restores that step as "the rebuild was the release coming back" (PrintApply.cpp), which is only
@@ -812,7 +813,7 @@ StringObjectException BackgroundSlicingProcess::validate(std::vector<StringObjec
     assert(m_print != nullptr);
     assert(m_print == m_fff_print);
 
-    m_fff_print->is_BBL_printer() = GUI::wxGetApp().preset_bundle->is_bbl_vendor();
+    m_fff_print->set_machine(Machine::from_bambu_flag(GUI::wxGetApp().preset_bundle->is_bbl_vendor()));
     return m_print->validate(warnings, collison_polygons, height_polygons);
 }
 
