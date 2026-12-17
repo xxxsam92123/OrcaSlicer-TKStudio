@@ -72,6 +72,8 @@ static const std::set<std::string> custom_keys = {
     "inherits_group",
     "different_settings_to_system",
     "print_compatible_printers",
+    "filament_compatible_printers",
+    "filament_compatible_prints",
     "upward_compatible_machine",
     "preset_names",
     "filament_settings_id",
