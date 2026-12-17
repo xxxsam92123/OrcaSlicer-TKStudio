@@ -10,6 +10,7 @@
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
@@ -922,9 +923,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             Outer_Overhang_Wall,
         };
 
-        static const std::string& reserved_tag(ETags tag) { return s_IsBBLPrinter ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
-        // checks the given gcode for reserved tags and returns true when finding the 1st (which is returned into found_tag) 
-        static bool contains_reserved_tag(const std::string& gcode, std::string& found_tag);
+        static const std::string& reserved_tag(ETags tag, bool bbl_tags) { return bbl_tags ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
         // checks the given gcode for reserved tags and returns true when finding any
         // (the first max_count found tags are returned into found_tag)
         static bool contains_reserved_tags(const std::string& gcode, unsigned int max_count, std::vector<std::string>& found_tag, bool is_bbl_printer);
@@ -935,14 +934,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         static const float Wipe_Width;
         static const float Wipe_Height;
-
-        // Process-wide, and written from more than one thread: the slicing pipeline sets it on the
-        // background worker (GCode.cpp, WipeTower), the GUI sets it before it processes a file on
-        // the UI thread. Atomic, so a parse reading it concurrently sees one of the two values
-        // rather than a torn or stale one. That a later write also changes the reserved tags of a
-        // parse already running is a property of the process-wide design, not something the type
-        // can prevent.
-        static std::atomic<bool> s_IsBBLPrinter;
 
     private:
         using AxisCoords = std::array<double, 4>;
@@ -1724,6 +1715,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         size_t m_last_default_color_id;
         bool m_detect_layer_based_on_tag {false};
         int m_seams_count;
+        // Not cleared by reset(): G-code export and the cooling buffer both call it after setting this.
+        Machine m_machine{Machine::from_bambu_flag(true)};
         bool m_measure_g29_time {false};
         bool m_g29_time_added {false};
         bool m_single_extruder_multi_material = false;
@@ -1920,8 +1913,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // Orca: if true, only change new layer if ETags::Layer_Change occurs
         // otherwise when we got a lift of z during extrusion, a new layer will be added
         void detect_layer_based_on_tag(bool enabled) { m_detect_layer_based_on_tag = enabled; }
+        const Machine& machine() const { return m_machine; }
+        void set_machine(const Machine& machine) { m_machine = machine; }
 
     private:
+        const std::string& machine_tag(ETags tag) const { return reserved_tag(tag, m_machine.is_bambu()); }
         void register_commands();
         void apply_config(const DynamicPrintConfig& config);
         void apply_config_simplify3d(const std::string& filename);

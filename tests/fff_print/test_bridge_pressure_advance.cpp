@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 
@@ -366,7 +367,7 @@ TEST_CASE("Bambu Lab printers get the bridge override in the M900 L1000 form", "
          {"enable_bridge_pressure_advance", "1"},
          {"adaptive_pressure_advance_bridges", config.bridges},
          {"gcode_flavor", config.flavor}});
-    print.is_BBL_printer() = true;
+    print.set_machine(Slic3r::Machine::from_bambu_flag(true));
 
     const std::string gcode = Test::gcode(print);
 

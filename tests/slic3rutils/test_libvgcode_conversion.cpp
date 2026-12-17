@@ -17,6 +17,7 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libvgcode/include/GCodeInputData.hpp"
@@ -43,14 +44,6 @@ void process_gcode(const std::string &gcode, GCodeProcessorResult &result)
     Slic3r::FullPrintConfig config;
     config.gcode_flavor.value = Slic3r::gcfMarlinFirmware;
 
-    // "; FEATURE: " role tags are the BBL flavour, which selects the prepare stage here.
-    struct BblPrinterFlag
-    {
-        const bool saved = Slic3r::GCodeProcessor::s_IsBBLPrinter;
-        BblPrinterFlag() { Slic3r::GCodeProcessor::s_IsBBLPrinter = true; }
-        ~BblPrinterFlag() { Slic3r::GCodeProcessor::s_IsBBLPrinter = saved; }
-    } const bbl_printer_flag;
-
     ScopedTemporaryFile temp(".gcode");
     {
         std::ofstream output(temp.string());
@@ -58,6 +51,8 @@ void process_gcode(const std::string &gcode, GCodeProcessorResult &result)
     }
 
     Slic3r::GCodeProcessor processor;
+    // "; FEATURE: " role tags are the BBL flavour, which selects the prepare stage here.
+    processor.set_machine(Slic3r::Machine::from_bambu_flag(true));
     processor.apply_config(config);
     processor.process_file(temp.string());
     result = std::move(processor.extract_result());
