@@ -16,6 +16,7 @@ add_executable(${_TEST_NAME}_tests
 	test_fill.cpp
 	test_external_bridge_grid.cpp
 	test_internal_solid_grid.cpp
+	test_filament_grouping.cpp
 	test_flow.cpp
 	test_small_area_infill_flow_compensation.cpp
 	test_gcode_processor.cpp
