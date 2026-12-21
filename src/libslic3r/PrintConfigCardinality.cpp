@@ -111,6 +111,12 @@ static const std::set<std::string> custom_keys = {
     "imex_mode_active_tools",
     "imex_mode_gcodes",
 
+    // ZAA role speeds: vector-shaped process options sized by their consumer, not per-N.
+    "zaa_outer_wall_speed",
+    "zaa_inner_wall_speed",
+    "zaa_top_surface_speed",
+    "zaa_ironing_speed",
+
     // --- LATENT per-N: currently Custom to preserve behavior, but each is really per-N. Promote in a follow-up. ---
     "extruder_variant_list",        // per-extruder
     "physical_extruder_map",        // per-extruder
