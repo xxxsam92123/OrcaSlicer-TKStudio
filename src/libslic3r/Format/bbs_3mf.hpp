@@ -7,6 +7,7 @@
 #include "libslic3r/Semver.hpp"
 #include "libslic3r/ProjectTask.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -103,7 +104,10 @@ struct PlateData
     std::string     nozzle_volume_types;
     std::string     gcode_file;
     std::string     gcode_file_md5;
-    // The G-code's statistics as JSON, stored with the G-code when not empty.
+    // The G-code's statistics as JSON, stored with the G-code when not empty. Read back from the
+    // archive on load (Metadata/plate_N.statistics.json), so a plate of a project saved with
+    // statistics does not have to be summed from its G-code again; see
+    // GCodeProcessorResult::statistics_json.
     std::string     statistics;
     std::string     thumbnail_file;
     std::string     no_light_thumbnail_file;
@@ -127,6 +131,7 @@ struct PlateData
     bool            toolpath_outside {false};
     bool            is_label_object_enabled {false};
     int             timelapse_warning_code = 0; // 1<<0 sprial vase, 1<<1 by object
+    int             pause_count = 0; // pause tags in the sliced G-code (slice_info pause_count)
     std::vector<int>          filament_maps;   // 1 base
     using LayerFilaments = std::unordered_map<std::vector<unsigned int>, std::vector<std::pair<int, int>>, GCodeProcessorResult::FilamentSequenceHash>;
     LayerFilaments layer_filaments;
@@ -231,6 +236,8 @@ struct StoreParams
     std::vector<PlateBBoxData*> id_bboxes;
     BBLProject* project = nullptr;
     BBLProfile* profile = nullptr;
+    // The printer the project is for: it decides how slice_info names the objects.
+    Machine machine = Machine::from_bambu_flag(true);
 
     StoreParams() {}
 };

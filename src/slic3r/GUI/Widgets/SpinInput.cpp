@@ -4,6 +4,7 @@
 #include "TextCtrl.h"
 
 #include "slic3r/GUI/Widgets/StaticBox.hpp"
+#include <algorithm>
 #include <utility>
 #include "slic3r/GUI/Widgets/StateHandler.hpp"
 #include <wx/containr.h>
@@ -34,6 +35,23 @@ EVT_PAINT(SpinInput::paintEvent)
 
 END_EVENT_TABLE()
 
+namespace {
+
+// Character filter for the text control inside the spin box. wxFILTER_DIGITS silently drops '-',
+// so a range that starts below zero (-1 means "follow the current layer's fan") gets an include
+// list that also accepts the minus sign; non-negative ranges keep the original digits-only filter.
+wxTextValidator createTextValidator(bool allow_negative)
+{
+    if (!allow_negative)
+        return wxTextValidator(wxFILTER_DIGITS);
+
+    wxTextValidator validator(wxFILTER_INCLUDE_CHAR_LIST);
+    validator.SetCharIncludes("0123456789-");
+    return validator;
+}
+
+} // namespace
+
 /*
  * Called by the system of by wxWidgets when the panel needs
  * to be redrawn. You can also trigger this call by
@@ -44,8 +62,9 @@ SpinInput::SpinInput()
     : label_color(std::make_pair(0x6B6B6B, (int) StateColor::Disabled), std::make_pair(0x6B6B6B, (int) StateColor::Normal))
     , text_color(std::make_pair(0x6B6B6B, (int) StateColor::Disabled), std::make_pair(0x262E30, (int) StateColor::Normal))
 {
-    radius = 0;
+    input_corner_radius = true;
     border_width     = 1;
+    text_ctrl        = nullptr; // Installed by Create(); SetRange() may be called before it.
     border_color     = StateColor(std::make_pair(0xDBDBDB, (int) StateColor::Disabled), std::make_pair(0x009688, (int) StateColor::Hovered),
                               std::make_pair(0xDBDBDB, (int) StateColor::Normal));
     background_color = StateColor(std::make_pair(0xF0F0F1, (int) StateColor::Disabled), std::make_pair(*wxWHITE, (int) StateColor::Normal));
@@ -73,11 +92,13 @@ void SpinInput::Create(wxWindow *parent,
                      int min, int max, int initial, int step)
 {
     StaticBox::Create(parent, wxID_ANY, pos, size);
+    apply_input_corner_radius();
     SetFont(Label::Body_12);
     wxWindow::SetLabel(label);
     state_handler.attach({&label_color, &text_color});
     state_handler.update_binds();
-    text_ctrl = new TextCtrl(this, wxID_ANY, text, {20, 4}, wxDefaultSize, style | wxBORDER_NONE | wxTE_PROCESS_ENTER, wxTextValidator(wxFILTER_DIGITS));
+    text_ctrl = new TextCtrl(this, wxID_ANY, text, {20, 4}, wxDefaultSize, style | wxBORDER_NONE | wxTE_PROCESS_ENTER,
+                             createTextValidator(min < 0));
 
 #ifdef __WXGTK__
     Slic3r::GUI::RemoveInputBorder(text_ctrl);
@@ -86,7 +107,12 @@ void SpinInput::Create(wxWindow *parent,
     text_ctrl->SetFont(Label::Body_14);
     text_ctrl->SetBackgroundColour(background_color.colorForStates(state_handler.states()));
     text_ctrl->SetForegroundColour(text_color.colorForStates(state_handler.states()));
-    text_ctrl->SetInitialSize(text_ctrl->GetBestSize());
+    wxSize best_size = text_ctrl->GetBestSize();
+#ifdef __WXGTK__
+    // ORCA: See TextInput::Create(): GTK reports the theme entry height, not the one from RemoveInputBorder() and Body_14.
+    best_size.y = Slic3r::GUI::GetInputTextHeight(text_ctrl);
+#endif
+    text_ctrl->SetInitialSize(best_size);
     state_handler.attach_child(text_ctrl);
     text_ctrl->Bind(wxEVT_KILL_FOCUS, &SpinInput::onTextLostFocus, this);
     text_ctrl->Bind(wxEVT_TEXT_ENTER, &SpinInput::onTextEnter, this);
@@ -104,12 +130,6 @@ void SpinInput::Create(wxWindow *parent,
     SetValue(initial);
     SetStep(step);
     messureSize();
-}
-
-void SpinInput::SetCornerRadius(double radius)
-{
-    this->radius = radius;
-    Refresh();
 }
 
 void SpinInput::SetLabel(const wxString &label)
@@ -161,6 +181,17 @@ void SpinInput::SetRange(int min, int max)
 {
     this->min = min;
     this->max = max;
+    updateTextValidator();
+}
+
+// Field.cpp builds the control with the default range and only then applies the real one through
+// SetRange(), so the character filter has to follow the effective range instead of the construction
+// argument. Kept null-safe because the accessors can be reached before Create().
+void SpinInput::updateTextValidator()
+{
+    if (text_ctrl == nullptr)
+        return;
+    text_ctrl->SetValidator(createTextValidator(min < 0));
 }
 
 void SpinInput::DoSetToolTipText(wxString const &tip)
@@ -173,6 +204,7 @@ void SpinInput::Rescale()
 {
     button_inc->Rescale();
     button_dec->Rescale();
+    apply_input_corner_radius();
     messureSize();
 }
 
@@ -236,17 +268,20 @@ void SpinInput::messureSize()
     minSize.x      = GetMinWidth();
     StaticBox::SetSize(size);
     SetMinSize(size);
-    wxSize btnSize = {14, (size.y - 4) / 2};
+    // Keep the buttons inside the border and clear of the rounded corners: they paint over whatever is under them
+    const int btn_x = std::max(3, int(radius));
+    // Clamped, as GTK rejects the negative sizes computed before the control is laid out.
+    wxSize btnSize = {14, std::max((size.y - 6) / 2, 0)};
     btnSize.x = btnSize.x * btnSize.y / 10;
     wxClientDC dc(this);
     labelSize  = dc.GetMultiLineTextExtent(GetLabel());
-    textSize.x = size.x - labelSize.x - btnSize.x - 16;
+    textSize.x = std::max(size.x - labelSize.x - btnSize.x - btn_x - 13, 0);
     text_ctrl->SetSize(textSize);
-    text_ctrl->SetPosition({6 + btnSize.x, (size.y - textSize.y) / 2});
+    text_ctrl->SetPosition({btn_x + 3 + btnSize.x, (size.y - textSize.y) / 2});
     button_inc->SetSize(btnSize);
     button_dec->SetSize(btnSize);
-    button_inc->SetPosition({3, size.y / 2 - btnSize.y - 1});
-    button_dec->SetPosition({3, size.y / 2 + 1});
+    button_inc->SetPosition({btn_x, size.y / 2 - btnSize.y - 1});
+    button_dec->SetPosition({btn_x, size.y / 2 + 1});
 }
 
 Button *SpinInput::createButton(bool inc)

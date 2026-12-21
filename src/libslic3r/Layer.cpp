@@ -1,17 +1,22 @@
 #include "Layer.hpp"
+#include <cstdint>
 #include "ClipperUtils.hpp"
 #include "Polygon.hpp"
 #include "Point.hpp"
 #include "ExPolygon.hpp"
 #include "ExtrusionEntity.hpp"
+#include "ExtrusionEntityCollection.hpp"
+#include "ExternalBridgeSourceKey.hpp"
 #include "Exception.hpp"
 #include "Flow.hpp"
+#include "Polyline.hpp"
 #include "Print.hpp"
 #include "PrintConfig.hpp"
 #include "ShortestPath.hpp"
 #include "SVG.hpp"
 #include "BoundingBox.hpp"
 #include "Surface.hpp"
+#include "SurfaceCollection.hpp"
 #include "libslic3r.h"
 #include "Utils.hpp"
 
@@ -21,7 +26,9 @@
 #include <cstddef>
 #include <utility>
 #include <cassert>
+#include <cmath>
 #include <map>
+#include <numeric>
 #include "Config.hpp"
 #include "MultiMaterialSegmentation.hpp"
 #include "ObjectID.hpp"
@@ -50,6 +57,230 @@ LayerRegion* Layer::add_region(const PrintRegion *print_region)
 {
     m_regions.emplace_back(new LayerRegion(this, print_region));
     return m_regions.back();
+}
+
+// ORCA: external-bridge-seam provenance. Purely a sidecar: nothing here is read by any slicing or
+// printing algorithm, and the whole table is discarded and rebuilt with the perimeter pass.
+void Layer::clear_seam_wall_spans()
+{
+    m_seam_wall_spans.clear();
+    m_next_seam_wall_span_id = 1;
+    m_next_seam_wall_id      = 1;
+    m_seam_stats              = SeamProvenanceStats();
+    // Advancing the generation is what invalidates every key of the previous pass, even when the
+    // new pass publishes nothing at all. 0 is reserved for "no provenance", so skip it on wrap.
+    if (++ m_seam_wall_generation == 0)
+        m_seam_wall_generation = 1;
+}
+
+uint64_t Layer::add_seam_wall_span(SeamWallSpan span)
+{
+    // Never publish a record a consumer could not use: an unknown side or a degenerate line is a
+    // conservative miss, and a miss must never consume a key.
+    if (span.line.points.size() < 2 || span.side == SeamWallSide::Unknown) {
+        ++ m_seam_stats.spans_rejected;
+        return 0;
+    }
+    // Overflow guard: the record id is 32-bit and 0 means "no record", so stop publishing instead of
+    // wrapping onto an existing slot.
+    if (m_next_seam_wall_span_id == 0) {
+        ++ m_seam_stats.spans_rejected;
+        return 0;
+    }
+    // The record carries its own generation, layer and region, so the consumer validates three
+    // independent facts instead of trusting a bare per-layer counter.
+    span.id          = m_next_seam_wall_span_id ++;
+    span.generation  = m_seam_wall_generation;
+    span.layer_id    = int(this->id());
+    m_seam_wall_spans.emplace_back(std::move(span));
+    ++ m_seam_stats.spans_published;
+    return seam_wall_key(m_seam_wall_spans.back().generation, m_seam_wall_spans.back().id);
+}
+
+const SeamWallSpan* Layer::seam_wall_span(uint64_t key) const
+{
+    if (key == 0)
+        return nullptr;
+    const uint32_t generation = uint32_t(key >> 32);
+    const uint32_t id         = uint32_t(key & 0xffffffffu);
+    // A key of a previous generation of this very layer can never resolve, even if its slot number
+    // is still in range: ids restart at 1 on every pass.
+    if (generation == 0 || generation != m_seam_wall_generation || id == 0 ||
+        size_t(id) > m_seam_wall_spans.size())
+        return nullptr;
+    const SeamWallSpan &span = m_seam_wall_spans[size_t(id) - 1];
+    // Records are only appended and ids only grow, so the slot check is the last staleness guard.
+    return span.id == id && span.generation == generation ? &span : nullptr;
+}
+
+// ORCA: external-bridge provenance. Same contract as clear_seam_wall_spans(): a sidecar that is
+// discarded and rebuilt with the perimeter pass, never read by a slicing or printing algorithm. The
+// generation bump is what invalidates every key of the previous pass, even when the new pass
+// publishes nothing.
+void Layer::clear_external_bridge_sources()
+{
+    for (LayerRegion *region : m_regions)
+        if (region != nullptr)
+            region->clear_external_bridge_sources();
+    // 0 is reserved for "no provenance", so skip it on wrap.
+    if (++ m_external_bridge_generation == 0)
+        m_external_bridge_generation = 1;
+}
+
+void LayerRegion::clear_external_bridge_sources()
+{
+    m_external_bridge_sources.clear();
+    m_external_bridge_stats = ExternalBridgeSourceStats();
+    m_next_external_bridge_source_id = 1;
+}
+
+uint64_t LayerRegion::add_external_bridge_source(ExternalBridgeSourceRecord record)
+{
+    // Never publish a record a consumer could not resolve: an unusable region id, an exhausted slot
+    // space or a call outside any generation is a conservative miss, and a miss consumes no key.
+    const int      region_id   = this->region().print_region_id();
+    const uint32_t generation  = m_layer != nullptr ? m_layer->external_bridge_generation() : 0;
+    if (region_id < 0 || uint32_t(region_id) > EXTERNAL_BRIDGE_MAX_REGION_ID || generation == 0 ||
+        m_layer == nullptr) {
+        ++ m_external_bridge_stats.records_rejected;
+        return 0;
+    }
+    if (m_next_external_bridge_source_id > EXTERNAL_BRIDGE_MAX_LOCAL_ID) {
+        ++ m_external_bridge_stats.records_rejected;
+        return 0;
+    }
+    record.id              = m_next_external_bridge_source_id ++;
+    record.generation      = generation;
+    record.layer_id        = int(m_layer->id());
+    record.print_region_id = region_id;
+    const uint64_t key = external_bridge_source_key(record.generation, uint32_t(region_id), record.id);
+    m_external_bridge_sources.emplace_back(std::move(record));
+    ++ m_external_bridge_stats.records_published;
+    return key;
+}
+
+// The regions of one layer are generated in parallel, so a record is only ever looked up in the
+// table of the region whose id the key carries. Nothing is resolved by position in any other table.
+static const LayerRegion *external_bridge_source_region_of(const Layer &layer, uint32_t print_region_id)
+{
+    for (const LayerRegion *region : layer.regions())
+        if (region != nullptr && region->region().print_region_id() == int(print_region_id))
+            return region;
+    return nullptr;
+}
+
+const ExternalBridgeSourceRecord *Layer::external_bridge_source(int layer_id, ExternalBridgeSourceKey key) const
+{
+    // The pair contract: a key resolved against a layer that did not publish it is a miss, even when
+    // a same-numbered slot happens to exist there.
+    if (layer_id != int(this->id()) || key == 0)
+        return nullptr;
+    const uint32_t generation = external_bridge_source_generation(key);
+    // A key of a previous generation of this very layer can never resolve, even if its slot number
+    // is still in range: ids restart at 1 on every pass.
+    if (generation == 0 || generation != m_external_bridge_generation)
+        return nullptr;
+    const uint32_t region_id = external_bridge_source_region(key);
+    const uint32_t local_id  = external_bridge_source_local_id(key);
+    if (local_id == 0)
+        return nullptr;
+    const LayerRegion *region = external_bridge_source_region_of(*this, region_id);
+    if (region == nullptr || size_t(local_id) > region->external_bridge_sources().size())
+        return nullptr;
+    // Records are only appended and ids only grow, so this is the last staleness guard.
+    const ExternalBridgeSourceRecord &record = region->external_bridge_sources()[size_t(local_id) - 1];
+    return record.id == local_id && record.generation == generation &&
+           record.layer_id == int(this->id()) && record.print_region_id == int(region_id) ? &record
+                                                                                          : nullptr;
+}
+
+ExternalBridgeSourceRecord *Layer::mutable_external_bridge_source(int layer_id, ExternalBridgeSourceKey key)
+{
+    // Reuse the const resolver, then drop const on the very record it just validated.
+    const ExternalBridgeSourceRecord *record =
+        static_cast<const Layer *>(this)->external_bridge_source(layer_id, key);
+    if (record == nullptr)
+        return nullptr;
+    const uint32_t region_id = external_bridge_source_region(key);
+    LayerRegion *region = nullptr;
+    for (LayerRegion *candidate : m_regions)
+        if (candidate != nullptr && candidate->region().print_region_id() == int(region_id)) {
+            region = candidate;
+            break;
+        }
+    if (region == nullptr)
+        return nullptr;
+    std::vector<ExternalBridgeSourceRecord> &records = region->mutable_external_bridge_sources();
+    const uint32_t local_id = external_bridge_source_local_id(key);
+    if (local_id == 0 || size_t(local_id) > records.size())
+        return nullptr;
+    return &records[size_t(local_id) - 1];
+}
+
+ExternalBridgeSourceStats Layer::external_bridge_source_stats() const
+{
+    ExternalBridgeSourceStats total;
+    for (const LayerRegion *region : m_regions) {
+        if (region == nullptr)
+            continue;
+        const ExternalBridgeSourceStats &stats = region->external_bridge_source_stats();
+        total.records_published += stats.records_published;
+        total.records_rejected  += stats.records_rejected;
+        total.seeds             += stats.seeds;
+        total.expanded          += stats.expanded;
+        total.grid_cells        += stats.grid_cells;
+        total.natives           += stats.natives;
+        total.ambiguous         += stats.ambiguous;
+        total.unknown           += stats.unknown;
+        total.overlap_native_only          += stats.overlap_native_only;
+        total.growth_accepted              += stats.growth_accepted;
+        total.growth_absent                += stats.growth_absent;
+        total.growth_rejected_ambiguous    += stats.growth_rejected_ambiguous;
+        total.wall_band_missing            += stats.wall_band_missing;
+        total.grid_area_missing            += stats.grid_area_missing;
+        total.paths_tagged                 += stats.paths_tagged;
+        total.paths_rejected               += stats.paths_rejected;
+    }
+    return total;
+}
+
+bool LayerRegion::is_spiral_vase_active() const
+{
+    const PrintConfig       &print_config  = this->layer()->object()->print()->config();
+    const PrintRegionConfig &region_config = this->region().config();
+    if (print_config.spiral_mode)
+        return this->layer()->id() >= size_t(region_config.bottom_shell_layers.value) &&
+               this->layer()->print_z >= region_config.bottom_shell_thickness - EPSILON;
+    if (!region_config.range_spiral_mode)
+        return false;
+
+    const PrintObjectRegions *shared_regions = this->layer()->object()->shared_regions();
+    if (shared_regions == nullptr)
+        return false;
+
+    // Native height modifiers select regions at the slicing plane, not at the
+    // layer's upper extrusion height. These differ by half a layer height.
+    const double z = this->layer()->slice_z;
+    for (const PrintObjectRegions::LayerRangeRegions &layer_range : shared_regions->layer_ranges) {
+        if (!layer_z_in_height_range(z, layer_range.layer_height_range))
+            continue;
+        if (!dynamic_config_range_spiral_mode(layer_range.config))
+            continue;
+        // Other bands may have a different PrintRegion (for example a different
+        // entry flow). Empty regions from those bands must not supply parameters.
+        for (const auto &volume_region : layer_range.volume_regions)
+            if (volume_region.region == &this->region())
+                return true;
+    }
+    return false;
+}
+
+bool Layer::any_spiral_vase_active() const
+{
+    for (const LayerRegion *layerm : m_regions)
+        if (layerm->is_spiral_vase_active())
+            return true;
+    return false;
 }
 
 // merge all regions' slices to get islands
@@ -158,6 +389,27 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 {
     const PrintRegionConfig& config       = a.config();
     const PrintRegionConfig& other_config = b.config();
+    // The overhang speed-up switch and the 0-10% overhang speed change how a wall prints only with overhang speed
+    // on, so regions that both have it off share their walls whatever these are. That is checked at each nozzle that
+    // prints walls: the outer wall's and, where there may be inner walls, the inner wall's. Besides more than one wall
+    // loop, an extra wall on alternate layers adds one to a single loop over sparse infill. Shared walls are generated
+    // with the settings of the region with the densest infill, which of two may be either, so the extra wall counts
+    // where either region has it on with some infill. Filament ids are one-based, while get_extruder_id() takes a
+    // zero-based one. Two regions that share walls with a third need not share them with each other, so
+    // make_perimeters() puts a region in one group only, of regions that can each share walls with it.
+    const auto same_overhang_speedup_at = [&](int filament_id) {
+        const size_t nozzle = print.get_extruder_id(std::max(filament_id, 1) - 1);
+        return (!config.enable_overhang_speed.get_at(nozzle) && !other_config.enable_overhang_speed.get_at(nozzle)) ||
+               (config.allow_overhang_speedup.get_at(nozzle) == other_config.allow_overhang_speedup.get_at(nozzle) &&
+                config.overhang_0_4_speed.get_at(nozzle) == other_config.overhang_0_4_speed.get_at(nozzle));
+    };
+    const auto extra_wall = [](const PrintRegionConfig &region_config) {
+        return region_config.alternate_extra_wall.value && region_config.sparse_infill_density.value > 0.;
+    };
+    const bool inner_walls = config.wall_loops.value > 1 ||
+        (config.wall_loops.value == 1 && (extra_wall(config) || extra_wall(other_config)));
+    const bool same_overhang_speedup = same_overhang_speedup_at(config.outer_wall_filament_id.value) &&
+        (!inner_walls || same_overhang_speedup_at(config.inner_wall_filament_id.value));
 
         return config.outer_wall_filament_id       == other_config.outer_wall_filament_id
 		&& config.inner_wall_filament_id       == other_config.inner_wall_filament_id
@@ -167,8 +419,20 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 		&& config.inner_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.inner_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
 		&& config.outer_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.outer_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
 		&& config.small_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.small_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
-		&& config.small_support_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.small_support_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
         && config.gap_infill_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.gap_infill_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        // Overhang walls print at the bridge speed, and partly overhanging walls at the overhang speeds.
+        && config.bridge_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.bridge_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.enable_overhang_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.enable_overhang_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && same_overhang_speedup
+        && config.overhang_1_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_1_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.overhang_2_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_2_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.overhang_3_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_3_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.overhang_4_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.overhang_4_4_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+        && config.slowdown_for_curled_perimeters.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.slowdown_for_curled_perimeters.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+		&& config.inner_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.inner_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+		&& config.outer_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.outer_wall_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+		&& config.gap_infill_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.gap_infill_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
+		&& config.bridge_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.bridge_volumetric_flow.get_at(print.get_extruder_id(config.outer_wall_filament_id))
         // Orca: the Z contouring (ZAA) role speeds are per region too; merging regions that disagree on
         // them would print both at the initiating region's speeds.
         && config.zaa_outer_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.zaa_outer_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
@@ -192,6 +456,7 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
         // generator. If two regions disagree on any of them, merging their slices into one shared make_perimeters
         // call would silently use the first region's flag for both.
         && config.only_one_wall_first_layer == other_config.only_one_wall_first_layer
+        && config.only_one_wall_bottom      == other_config.only_one_wall_bottom
         && config.only_one_wall_top         == other_config.only_one_wall_top
         && config.min_width_top_surface     == other_config.min_width_top_surface
         && config.seam_slope_type         == other_config.seam_slope_type
@@ -207,12 +472,194 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
         && config.seam_slope_inner_walls  == other_config.seam_slope_inner_walls;
 }
 
+// Orca: The parts of `slices` over the void wide enough to be bridged. Narrower ones, as the overhang a sloped wall
+// leaves on each layer, are printed by the walls.
+static ExPolygons bridged_overhangs(const Layer &layer, const ExPolygons &slices, coord_t wall_width)
+{
+    return layer.lower_layer == nullptr ? ExPolygons() : opening_ex(diff_ex(slices, layer.lower_layer->lslices), float(wall_width));
+}
+
+// Orca: Each region of a multi-material object, painted or a part of its own, is printed within its own outline, so a
+// bridge segmented into a region of its own ends at its neighbours, where a single-material bridge reaches on over the
+// supported area around it. Move a strip of the supported neighbours, as wide as their outer wall, to the bridge to
+// anchor on, which the infill and the bridge detection then see. The walls of the neighbours are still generated over
+// the strip, which is then left to the bridge, see Layer::make_perimeters().
+void Layer::anchor_bridges_in_neighbours()
+{
+    // On the last layer every anchor would be a top surface.
+    if (m_regions.size() < 2 || lower_layer == nullptr || upper_layer == nullptr)
+        return;
+    for (LayerRegion *bridge : m_regions) {
+        const float      width     = float(bridge->flow(frExternalPerimeter).scaled_width());
+        const ExPolygons slices    = to_expolygons(bridge->slices.surfaces);
+        const ExPolygons overhangs = bridged_overhangs(*this, slices, coord_t(width));
+        if (overhangs.empty())
+            continue;
+        // A top surface of a neighbour would show the bridge's filament. The slivers narrower than a wall the outline of
+        // a sloped object leaves uncovered are not surfaces to see.
+        const ExPolygons top = opening_ex(diff_ex(lslices, upper_layer->lslices), width / 2);
+        // The strip replaces the outer wall of the neighbour, which it keeps along the outline of the object.
+        ExPolygons anchors;
+        for (const LayerRegion *neighbour : m_regions)
+            if (neighbour != bridge && ! neighbour->slices.empty()) {
+                const float neighbour_width = float(neighbour->flow(frExternalPerimeter).scaled_width());
+                Polygons    reach           = intersection(offset(overhangs, neighbour_width), offset(lslices, -neighbour_width));
+                if (! top.empty())
+                    reach = diff(reach, top);
+                append(anchors, intersection_ex(intersection_ex(neighbour->slices.surfaces, lower_layer->lslices), reach));
+            }
+        if (anchors.empty())
+            continue;
+        const Polygons inside = offset(lslices, -width);
+        // The gaps narrower than a wall the anchors leave in the bridge, as of a thin line of a neighbour between two
+        // bridges or of a crack between two regions, go to the bridge too, or they would be walled.
+        const ExPolygons anchored = union_ex(slices, anchors);
+        ExPolygons gaps = intersection_ex(diff_ex(closing_ex(anchored, width / 2), anchored), intersection(offset(anchors, width), inside));
+        // A gap is kept or left whole: cutting it would leave a crack along the bridge, which would be walled.
+        if (! top.empty())
+            gaps.erase(std::remove_if(gaps.begin(), gaps.end(), [&top](const ExPolygon &gap) { return ! intersection_ex(gap, top).empty(); }),
+                       gaps.end());
+        append(anchors, std::move(gaps));
+        for (LayerRegion *neighbour : m_regions)
+            if (neighbour != bridge && ! neighbour->slices.empty())
+                neighbour->slices.set(diff_ex(neighbour->slices.surfaces, anchors), stInternal);
+        bridge->slices.set(union_ex(slices, anchors), stInternal);
+    }
+}
+
+// Orca: The parts of the other regions of `layer` within reach of the walls of `layerms` along their overhangs. A bridge
+// segmented into a region of its own would be walled in mid air along its neighbours, where a single-material bridge
+// has no walls. Generating its walls over these parts too and removing what lands on them leaves the walls to the
+// outline of the object, as on a single-material bridge.
+static ExPolygons neighbours_along_overhangs(const Layer &layer, const LayerRegionPtrs &layerms)
+{
+    const LayerRegion &layerm     = *layerms.front();
+    const int          wall_loops = layerm.region().config().wall_loops.value;
+    if (layer.lower_layer == nullptr || wall_loops <= 0)
+        return {};
+    ExPolygons own;
+    ExPolygons others;
+    for (const LayerRegion *region : layer.regions())
+        append(std::find(layerms.begin(), layerms.end(), region) == layerms.end() ? others : own, to_expolygons(region->slices.surfaces));
+    const coord_t    wall_width = layerm.flow(frExternalPerimeter).scaled_width();
+    const ExPolygons overhangs  = others.empty() ? ExPolygons() : bridged_overhangs(layer, own, wall_width);
+    if (overhangs.empty())
+        return {};
+    // Far enough for the walls along the far side of these parts to stay off the anchor of the bridge, and for the
+    // extra perimeters on overhangs to find the bridge anchored there, as on a single-material object.
+    const float walls = float(wall_width + wall_loops * layerm.flow(frPerimeter).scaled_spacing());
+    ExPolygons  out   = intersection_ex(others, offset(overhangs, walls + float(wall_width + scale_(EXTERNAL_INFILL_MARGIN))));
+    // Only the neighbours the overhangs hang from, past the strip they may have handed over to anchor on.
+    const Polygons along = offset(overhangs, float(2 * wall_width));
+    out.erase(std::remove_if(out.begin(), out.end(), [&along](const ExPolygon &expoly) { return intersection(along, expoly).empty(); }), out.end());
+    // Along the outline of the object, the neighbours may be thinner than the walls. Add the void past their outline,
+    // so that the walls along it are removed too. The void past the outline of these regions keeps their walls.
+    if (! out.empty())
+        append(out, diff_ex(offset(out, walls), union_(to_polygons(layer.lslices), offset(own, float(wall_width / 2)))));
+    return out;
+}
+
+// Orca: The runs of `polyline` outside `area`, in the order and the direction it is extruded in. Clipping a polyline
+// crossing the boundary of `area` does not keep those, so it is clipped segment by segment.
+static Polylines runs_outside(const Polyline &polyline, const Polygons &area)
+{
+    if (const Polylines whole = diff_pl(polyline, area); whole.empty() || std::abs(total_length(whole) - polyline.length()) < SCALED_EPSILON)
+        return whole.empty() ? Polylines() : Polylines{ polyline };
+    Polylines runs;
+    for (size_t i = 1; i < polyline.size(); ++ i) {
+        const Point &a      = polyline.points[i - 1];
+        const Point &b      = polyline.points[i];
+        const Vec2d  dir    = (b - a).cast<double>();
+        Polylines    pieces = diff_pl(Polyline{ a, b }, area);
+        for (Polyline &piece : pieces)
+            if (dir.dot((piece.last_point() - piece.first_point()).cast<double>()) < 0.)
+                piece.reverse();
+        std::sort(pieces.begin(), pieces.end(), [&a, &dir](const Polyline &l, const Polyline &r) {
+            return dir.dot((l.first_point() - a).cast<double>()) < dir.dot((r.first_point() - a).cast<double>());
+        });
+        for (Polyline &piece : pieces) {
+            if (! runs.empty() && runs.back().last_point() == piece.first_point())
+                runs.back().append(piece.last_point());
+            else
+                runs.emplace_back(std::move(piece));
+        }
+    }
+    return runs;
+}
+
+// Orca: Removes the parts of the extrusions over `area`. One crossing its boundary is split into the runs left outside.
+static void remove_extrusions_over(ExtrusionEntityCollection &collection, const Polygons &area)
+{
+    ExtrusionEntitiesPtr kept;
+    for (ExtrusionEntity *entity : collection.entities) {
+        if (auto *child = dynamic_cast<ExtrusionEntityCollection*>(entity)) {
+            remove_extrusions_over(*child, area);
+            if (child->empty())
+                delete child;
+            else
+                kept.emplace_back(child);
+            continue;
+        }
+        ExtrusionPaths paths;
+        if (auto *loop = dynamic_cast<ExtrusionLoop*>(entity))
+            paths = loop->paths;
+        else if (auto *multi_path = dynamic_cast<ExtrusionMultiPath*>(entity))
+            paths = multi_path->paths;
+        else if (auto *path = dynamic_cast<ExtrusionPath*>(entity))
+            paths.emplace_back(*path);
+        std::vector<ExtrusionPaths> runs;
+        double                      length = 0.;
+        for (const ExtrusionPath &path : paths)
+            for (Polyline &run : runs_outside(path.polyline.to_polyline(), area)) {
+                length += run.length();
+                if (runs.empty() || runs.back().back().last_point() != run.first_point())
+                    runs.emplace_back();
+                runs.back().emplace_back(Polyline3(run), path);
+            }
+        if (paths.empty() || std::abs(length - entity->length()) < SCALED_EPSILON) {
+            kept.emplace_back(entity);
+            continue;
+        }
+        // A loop cut away from its start runs on from its last run into its first one.
+        if (entity->is_loop() && runs.size() > 1 && runs.back().back().last_point() == runs.front().front().first_point()) {
+            append(runs.back(), std::move(runs.front()));
+            runs.front() = std::move(runs.back());
+            runs.pop_back();
+        }
+        for (ExtrusionPaths &run : runs) {
+            const double run_length = std::accumulate(run.begin(), run.end(), 0., [](double l, const ExtrusionPath &p) { return l + p.length(); });
+            // A stub no longer than it is wide would only leave a blob.
+            if (run_length <= scale_(run.front().width))
+                continue;
+            ExtrusionEntity *clipped;
+            if (run.size() == 1) {
+                clipped = new ExtrusionPath(std::move(run.front()));
+            } else {
+                auto *multi_path  = new ExtrusionMultiPath();
+                multi_path->paths = std::move(run);
+                clipped           = multi_path;
+            }
+            clipped->inset_idx = entity->inset_idx;
+            kept.emplace_back(clipped);
+        }
+        delete entity;
+    }
+    collection.entities = std::move(kept);
+}
+
 // Here the perimeters are created cummulatively for all layer regions sharing the same parameters influencing the perimeters.
 // The perimeter paths and the thin fills (ExtrusionEntityCollection) are assigned to the first compatible layer region.
 // The resulting fill surface is split back among the originating regions.
 void Layer::make_perimeters()
 {
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id();
+
+    // ORCA: the seam provenance of a previous generation must not survive into this one, even if
+    // this pass ends up producing no walls at all.
+    this->clear_seam_wall_spans();
+    // ORCA: the same holds for the external bridge provenance: fill_surfaces and the records they
+    // refer to are rebuilt in this pass, so a key of the previous pass must not resolve.
+    this->clear_external_bridge_sources();
 
     const auto clear_generated_extrusions = [](LayerRegion *layer_region) {
         layer_region->perimeters.clear();
@@ -241,8 +688,13 @@ void Layer::make_perimeters()
 	        // find compatible regions
 	        LayerRegionPtrs layerms;
 	        layerms.push_back(*layerm);
+	        // Orca: A region joins a group only if it can share walls with each region in it, and a region already in
+	        // an earlier group stays there. is_perimeter_compatible() leaves out settings where they change nothing, so
+	        // a region may share walls with two regions that cannot share them with each other. In a group with all
+	        // three, the walls of one of the two could be generated with the settings of the other; in both of their
+	        // groups, the region would get its walls twice, or lose them.
 	        for (LayerRegionPtrs::const_iterator it = layerm + 1; it != m_regions.end(); ++it)
-	            if (! (*it)->slices.empty()) {
+	            if (! (*it)->slices.empty() && ! done[it - m_regions.begin()]) {
 		            LayerRegion* other_layerm = *it;
 		            const PrintRegion &other_region = other_layerm->region();
                     // Per-part gradient tags a region with its owning ModelVolume; merging two
@@ -251,7 +703,19 @@ void Layer::make_perimeters()
                     // this is a no-op for every other configuration.
                     if (this_region.gradient_volume_id() != other_region.gradient_volume_id())
                         continue;
-                    if (is_perimeter_compatible(*m_object->print(), this_region, other_region))
+                    // Other than for the overhang speed-up settings, is_perimeter_compatible() compares regions for
+                    // equality, so a member with the same speed-up settings as the candidate can share walls with it,
+                    // as both can with the first region. Only members whose speed-up settings differ are checked in
+                    // full.
+                    const PrintRegionConfig &other_config = other_region.config();
+                    const auto can_share_walls = [&](const LayerRegion *member) {
+                        const PrintRegionConfig &config = member->region().config();
+                        return (config.allow_overhang_speedup == other_config.allow_overhang_speedup &&
+                                config.overhang_0_4_speed == other_config.overhang_0_4_speed) ||
+                            is_perimeter_compatible(*m_object->print(), member->region(), other_region);
+                    };
+                    if (is_perimeter_compatible(*m_object->print(), this_region, other_region) &&
+                        std::all_of(layerms.begin() + 1, layerms.end(), can_share_walls))
                     {
                         clear_generated_extrusions(other_layerm);
                         layerms.push_back(other_layerm);
@@ -259,8 +723,22 @@ void Layer::make_perimeters()
                     }
 		        }
 
-	        if (layerms.size() == 1) {  // optimization
+	        // Orca: The walls of these regions are generated over the neighbours along their bridges and over the strips they
+	        // handed to bridges of other regions to anchor on, then removed from there.
+	        ExPolygons clipped = neighbours_along_overhangs(*this, layerms);
+	        Polygons   group_slices;
+	        for (const LayerRegion *l : layerms)
+	            polygons_append(group_slices, to_polygons(l->slices.surfaces));
+	        for (const LayerRegion *l : layerms)
+	            if (const ExPolygons slices = to_expolygons(l->slices.surfaces); slices != l->raw_slices)
+	                // A strip handed to a region of this group keeps the walls they share.
+	                append(clipped, diff_ex(l->raw_slices, group_slices));
+	        clipped = union_ex(clipped);
+	        if (layerms.size() == 1 && clipped.empty()) {  // optimization
+	            // The perimeter generator appends to these, so perimeters made again (other walls) start from none, as a first
+	            // slice does.
 	            (*layerm)->fill_surfaces.surfaces.clear();
+	            (*layerm)->fill_no_overlap_expolygons.clear();
                 (*layerm)->make_perimeters((*layerm)->slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons, &(*layerm)->fill_internal_bridge_expolygons, &(*layerm)->external_bridge_fill_expolygons, &(*layerm)->external_bridge_wall_boundary);
 	            (*layerm)->fill_expolygons = to_expolygons((*layerm)->fill_surfaces.surfaces);
 	        } else {
@@ -280,6 +758,8 @@ void Layer::make_perimeters()
 	                    if (layerm->region().config().sparse_infill_density > layerm_config->region().config().sparse_infill_density)
 	                    	layerm_config = layerm;
 	                }
+	                for (const ExPolygon &expoly : clipped)
+	                    slices.begin()->second.emplace_back(slices.begin()->second.front(), expoly);
 	                // merge the surfaces assigned to each group
 	                for (std::pair<const unsigned short,Surfaces> &surfaces_with_extra_perimeters : slices)
 	                    new_slices.append(offset_ex(surfaces_with_extra_perimeters.second, ClipperSafetyOffset), surfaces_with_extra_perimeters.second.front());
@@ -293,8 +773,18 @@ void Layer::make_perimeters()
                 ExPolygons external_bridge_fill;
                 Polylines external_bridge_wall_boundary;
             layerm_config->make_perimeters(new_slices, layerms, &fill_surfaces, &fill_no_overlap, &fill_internal_bridge, &external_bridge_fill, &external_bridge_wall_boundary);
+            if (! clipped.empty()) {
+                // The fill there is dropped below, with the fill outside the slices of these regions.
+                remove_extrusions_over(layerm_config->perimeters, to_polygons(clipped));
+                remove_extrusions_over(layerm_config->thin_fills, to_polygons(clipped));
+            }
 
-	            // assign fill_surfaces to each layer
+	            // assign fill_surfaces to each layer, clearing those of a previous run first, which an empty fill would keep
+	            for (LayerRegion *l : layerms) {
+	                l->fill_expolygons.clear();
+	                l->fill_surfaces.clear();
+	                l->fill_no_overlap_expolygons.clear();
+	            }
 	            if (!fill_surfaces.surfaces.empty()) {
 	                for (LayerRegionPtrs::iterator l = layerms.begin(); l != layerms.end(); ++l) {
 	                    // Separate the fill surfaces.
@@ -317,6 +807,7 @@ void Layer::make_perimeters()
 	                    Polygons all_region_slices_p;
 	                    for (LayerRegion *l : layerms)
 	                        polygons_append(all_region_slices_p, to_polygons(l->slices.surfaces));
+	                    polygons_append(all_region_slices_p, to_polygons(clipped));
 	                    ExPolygons extra_fill = diff_ex(fill_surfaces.surfaces, all_region_slices_p, ApplySafetyOffset::Yes);
 	                    if (!extra_fill.empty()) {
 	                        append(layerms.front()->fill_expolygons, extra_fill);

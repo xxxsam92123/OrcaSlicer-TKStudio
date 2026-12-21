@@ -2,16 +2,19 @@
 
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
 
 #include "test_utils.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <fstream>
 #include <initializer_list>
 #include <string>
+#include <vector>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -38,7 +41,63 @@ float processed_belt_tilt(const std::string &gcode)
 
 constexpr const char *body = "G1 X10 Y10 Z0.2 F3000\nG1 X20 Y10 E1 F1200\n";
 
+// Time of a piece of G-code as the preview estimates it, in seconds.
+double processed_time(const std::string &gcode)
+{
+    ScopedTemporaryFile temp(".gcode");
+    {
+        std::ofstream os(temp.string());
+        os << gcode;
+    }
+    GCodeProcessor proc;
+    proc.apply_config(FullPrintConfig{});
+    proc.process_file(temp.string());
+    return proc.get_time(PrintEstimatedStatistics::ETimeMode::Normal);
+}
+
+// A 13.6 mm tube's perimeter as four G3 arcs, printed where `G92` says the head is. The raw coordinates are
+// absolute, so moving the tube on the bed moves every coordinate in the file and leaves the geometry alone.
+std::string arc_circle_gcode(double x, double y)
+{
+    constexpr double radius = 6.796;
+    constexpr double half_turn = 0.5 * 3.14159265358979323846;
+    constexpr double center_dy = radius; // the circle sits above the stated head position
+    const double center_x = x;
+    const double center_y = y + center_dy;
+
+    std::string out = "G90\nM83\nG1 Z0.2 F6000\n";
+    out += "G92 X" + std::to_string(x) + " Y" + std::to_string(y) + " Z0.2 E0\n";
+    double extrusion = 0.;
+    for (int loop = 0; loop < 2; ++loop) {
+        for (int quadrant = 0; quadrant < 4; ++quadrant) {
+            const double a0 = half_turn * quadrant;
+            const double a1 = half_turn * (quadrant + 1);
+            const double start_x = center_x + radius * std::cos(a0);
+            const double start_y = center_y + radius * std::sin(a0);
+            const double end_x   = center_x + radius * std::cos(a1);
+            const double end_y   = center_y + radius * std::sin(a1);
+            extrusion += 0.35;
+            out += "G3 X" + std::to_string(end_x) + " Y" + std::to_string(end_y) + " I" + std::to_string(center_x - start_x) +
+                   " J" + std::to_string(center_y - start_y) + " E" + std::to_string(extrusion) + " F6600\n";
+        }
+    }
+    return out;
+}
+
 } // namespace
+
+// A G92 origin must not change the time of an arc: the arc's discretised segments are handed back to
+// process_G1(), which applies the origin to the values it is given, so process_G2_G3() has to undo it first.
+// Miss that and the first segment of every arc starts from -m_origin, i.e. an arc printed at the bed centre is
+// timed as a travel across the whole bed -- a 13.6 mm tube at (170, 160) came out at 200~300 s per layer
+// instead of 1.2 s, which made "slow down if layer print time is below" switch itself off.
+TEST_CASE("An arc's time does not depend on the G92 origin", "[GCodeProcessor][arc][Regression]")
+{
+    const double at_bed_centre = processed_time(arc_circle_gcode(170., 160.));
+    const double at_the_origin = processed_time(arc_circle_gcode(0., 0.));
+    REQUIRE(at_the_origin > 0.);
+    CHECK_THAT(at_bed_centre, Catch::Matchers::WithinRel(at_the_origin, 0.01));
+}
 
 TEST_CASE("The config block's belt angle does not mark G-code as belt G-code", "[GCodeProcessor][belt]")
 {
@@ -129,12 +188,6 @@ TEST_CASE("Non-belt start G-code moves keep the first-layer Z in the processor",
     // the historical behaviour: a prepare-stage move is pinned to the first-layer height
     // so the preview does not draw the start sequence's travel. The gate is the belt
     // header, so a file without one, whatever its config block says, takes this path.
-    struct BBLPrinterGuard {
-        bool prev = GCodeProcessor::s_IsBBLPrinter;
-        BBLPrinterGuard()  { GCodeProcessor::s_IsBBLPrinter = false; }
-        ~BBLPrinterGuard() { GCodeProcessor::s_IsBBLPrinter = prev; }
-    } bbl_guard;
-
     const std::string gcode =
         "G90\n"
         "G21\n"
@@ -148,6 +201,7 @@ TEST_CASE("Non-belt start G-code moves keep the first-layer Z in the processor",
         "; CONFIG_BLOCK_START\n; belt_printer = 0\n; belt_slice_rotation_angle = 45\n; CONFIG_BLOCK_END\n";
 
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     FullPrintConfig config;
     config.initial_layer_print_height.value = 0.3;
     processor.apply_config(config);
@@ -165,4 +219,42 @@ TEST_CASE("Non-belt start G-code moves keep the first-layer Z in the processor",
     // first-layer height.
     CHECK_THAT(result.moves[first_extrude].position.z(),     WithinAbs(50., 1e-3));
     CHECK_THAT(result.moves[first_extrude - 1].position.z(), WithinAbs(0.3, 1e-3));
+}
+
+TEST_CASE("Object labels of every style give the moves their object id", "[GCodeProcessor]")
+{
+    const std::string gcode =
+        "G90\nG21\nM83\n"
+        ";TYPE:Custom\n"
+        "G1 Z0.2 F12000\n"
+        ";TYPE:Outer wall\n"
+        "G1 X1 Y0 E0.05 F1800\n"
+        "; printing object part: v2.stl id:3 copy 0\n"
+        "G1 X2 Y0 E0.05\n"
+        "; stop printing object part: v2.stl id:3 copy 0\n"
+        "G1 X3 Y0 E0.05\n"
+        "; printing object other.stl id:4 copy 1\n"
+        "; start printing object, unique label id: 12\n"
+        "G1 X4 Y0 E0.05\n"
+        "; stop printing object, unique label id: 12\n"
+        "G1 X5 Y0 E0.05\n";
+
+    GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
+    FullPrintConfig config;
+    config.initial_layer_print_height.value = 0.2;
+    processor.apply_config(config);
+    processor.process_buffer(gcode);
+    const GCodeProcessorResult &result = processor.get_result();
+
+    std::vector<int> ids;
+    for (const GCodeProcessorResult::MoveVertex &move : result.moves)
+        if (move.type == EMoveType::Extrude)
+            ids.push_back(move.object_label_id);
+    REQUIRE(ids.size() == 5);
+    CHECK(ids[0] == -1);
+    CHECK(ids[1] == 3);
+    CHECK(ids[2] == -1);
+    CHECK(ids[3] == 12);
+    CHECK(ids[4] == -1);
 }

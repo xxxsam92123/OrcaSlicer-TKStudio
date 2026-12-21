@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <memory>
 #include <limits>
 #include <set>
 #include <string>
@@ -298,6 +299,10 @@ public:
 
     // Configuration data, loaded from a file, or set from the defaults.
     DynamicPrintConfig  config;
+    // Effective fan inputs, kept separate from the projected config for children.
+    std::shared_ptr<const class OverhangFanSource> overhang_fan_source;
+    // An explicit archived band can equal the installed parent and still be owned by the project.
+    unsigned int project_overhang_fan_bands = 0;
 
     // Alias of the preset
     std::string         alias;
@@ -480,6 +485,9 @@ protected:
 
     Preset() = default;
 };
+
+void extend_parent_extruders_to_child(DynamicPrintConfig& parent_config, const DynamicPrintConfig& child_config, Preset::Type type);
+void pad_printer_variant_vectors(DynamicPrintConfig &config);
 
 bool is_compatible_with_print  (const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_print, const PresetWithVendorProfile &active_printer);
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer, const DynamicPrintConfig *extra_config);
@@ -722,6 +730,11 @@ public:
     // All presets are marked as not modified and the new preset is activated.
     //BBS: add project embedded preset logic
     void            save_current_preset(const std::string &new_name, bool detach = false, bool save_to_project = false, Preset* _curr_preset = nullptr);
+    // Runs on the config save_current_preset is about to store, with the selected (saved) preset's
+    // config for context, so values derived from others stay in step whichever dialog saves. The GUI
+    // installs it (plugin_hooks::install); without one, configs are saved as they are.
+    using BeforeSaveFn = std::function<void(Preset::Type type, DynamicPrintConfig &config, const DynamicPrintConfig &selected)>;
+    static void     set_before_save_fn(BeforeSaveFn fn) { s_before_save_fn = std::move(fn); }
     // Insert a standalone user preset holding the full resolved config (no inheritance,
     // no vendor links): the libslic3r equivalent of "Detach from parent". Takes a
     // resolved config, clears parent/vendor/alias metadata, stamps filament_settings_id.
@@ -845,9 +858,9 @@ public:
     
     size_t first_visible_idx() const;
     // Return the index of the first visible, compatible, system base preset
-    // matching the given filament_type.  Falls back to base type, then any visible.
+    // matching the given filament_type, falling back to its base type; size_t(-1) when neither is found.
     size_t first_visible_idx_by_type(const std::string& filament_type) const;
-    // Return the filament_id of the best-matching visible preset for the given filament type.
+    // Return the filament_id of the best-matching visible preset for the given filament type; empty when none.
     std::string filament_id_by_type(const std::string& filament_type) const;
     // Return index of the first compatible preset. Certainly at least the '- default -' preset shall be compatible.
     // If one of the prefered_alternates is compatible, select it.
@@ -986,6 +999,8 @@ protected:
     void            set_custom_preset_alias(Preset &preset);
 
 private:
+    static BeforeSaveFn s_before_save_fn;
+
     // A preset file and its .info as read from disk, std::nullopt for one that is missing.
     struct PresetFilesOnDisk
     {
@@ -1016,14 +1031,20 @@ private:
         // Both files as they were before the preset was read from them. Resolve runs
         // without the instance lock, so commit compares this with the disk under it.
         PresetFilesOnDisk on_disk;
-        // Counted and logged by commit, in the order the directory listed the files.
+        // Counted and logged by commit. A missing parent is reported only once the retry in
+        // load_presets() gives up, so these no longer follow the order of the files.
         std::vector<std::string>   errors;
         PresetsConfigSubstitutions substitutions;
+        // ORCA: the named parent was not in the collection. It may still be a sibling of
+        // this pass, so load_presets() publishes the pass and retries, for as many passes as
+        // keep resolving something.
+        bool        missing_parent { false };
     };
 
     // Read and flatten one preset file. It reads only, and resolves against the presets
     // loaded before this pass, never another file of the same pass, so the files of a
-    // pass are independent of each other.
+    // pass are independent of each other. A file whose parent is a sibling is retried by
+    // load_presets() in a later pass, once that parent has joined the collection.
     UserPresetLoad  resolve_user_preset(const boost::filesystem::path &file, const std::string &canonical_name,
                                         const PresetOrigin &load_origin, ForwardCompatibilitySubstitutionRule substitution_rule,
                                         const std::string &extruder_id_name, const std::string &extruder_variant_name,

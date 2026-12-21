@@ -186,6 +186,7 @@ void FillPlanePath::_fill_surface_single(
 
     if (polyline.size() >= 2) {
         polylines = intersection_pl(std::move(polylines), expolygon);
+        join_cut_outlines(polylines, params);
         if (!polylines.empty()) {
             // Drop the tiny tangency slivers the spiral leaves along the faceted rim (ported from
             // BambuStudio). Clipping makes every piece start and end on a fresh boundary crossing,
@@ -425,7 +426,8 @@ template<typename GenerateFn>
 static void generate_path(InfillPolylineOutput &output, const FillParams &params, const double resolution, GenerateFn generate)
 {
     // The path runs in units of the line spacing, as the resolution passed in does.
-    const CornerSmoothing smoothing{ params.smooth_factor, resolution };
+    const double          unit = unscaled(output.scale_out());
+    const CornerSmoothing smoothing{ params.smooth_factor, corner_smoothing_tolerance(resolution * unit) / unit };
     auto run = [&smoothing, &generate](auto &out) {
         if (sanitize_smooth_factor(smoothing.factor) == 0.) {
             generate(out);

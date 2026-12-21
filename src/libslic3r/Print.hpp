@@ -19,6 +19,7 @@
 #include "Flow.hpp"
 #include "Point.hpp"
 #include "PrintConfig.hpp"
+#include "MachineTopology.hpp"
 #include "Slicing.hpp"
 #include "TriangleMesh.hpp"
 #include "TriangleMeshSlicer.hpp"
@@ -27,6 +28,7 @@
 #include "GCode/WipeTower2.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "GCode/GCodeProcessor.hpp"
+#include "Machine.hpp"
 #include "MultiMaterialSegmentation.hpp"
 #include "BeltBrim.hpp"
 #include "BeltTransform.hpp"
@@ -39,9 +41,12 @@
 #include <cstddef>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <atomic>
 #include <memory>
 #include <map>
+#include <mutex>
 #include <math.h>
 #include <optional>
 #include <set>
@@ -405,6 +410,10 @@ public:
     // The height is snug.
     coord_t 				     height() const         { return m_size.z(); }
     double                      max_z() const         { return m_max_z; }
+    // Top of the printed object above the bed, scaled: object_print_z_max of the slicing parameters, so the
+    // raft and the Z shrinkage compensation count, as in the printable-height check of Print::validate().
+    // On a belt printer that is the height in the tilted slicing frame, so the model's own top is used there.
+    double                      print_z_max() const;
     // Centering offset of the sliced mesh from the scaled and rotated mesh of the model.
     const Point& 			     center_offset() const  { return m_center_offset; }
     const AdaptiveInfillField*       adaptive_infill_field(AdaptiveInfillMode mode) const { return m_adaptive_infill_fields[size_t(mode)].get(); }
@@ -432,8 +441,8 @@ public:
     // Brim filament for this object's belt brim, returned in the 1-based domain of
     // PrintRegion::outer_wall_filament_id and the raw values pushed into
     // LayerTools::extruders in ToolOrdering::collect_extruders (ToolOrdering reindexes
-    // the whole list to 0-based afterwards).  Lowest positive outer_wall_filament_id
-    // over the printing regions, 1 if none is explicitly set.
+    // the whole list to 0-based afterwards).  brim_filament_id when set, else the lowest
+    // positive outer_wall_filament_id over the printing regions, 1 if none is explicitly set.
     unsigned int                 belt_brim_filament() const;
     const std::vector<ExtrusionEntityCollection>& belt_brim_by_layer()       const { return m_belt_brim_by_layer; }
     const std::vector<BeltBrimBand>&              belt_brim_prologue()       const { return m_belt_brim_prologue; }
@@ -494,6 +503,8 @@ public:
     // The slicing parameters are dependent on various configuration values
     // (layer height, first layer height, raft settings, print nozzle diameter etc).
     const SlicingParameters&    slicing_parameters() const { return m_slicing_params; }
+    // Orca: whether precise Z height shapes the layers of this object; see Print::precise_z_height_overridden().
+    bool                        precise_z_height() const;
     // Orca: XYZ shrinkage compensation has introduced the const Vec3d &object_shrinkage_compensation parameter to the function below
     static SlicingParameters    slicing_parameters(const DynamicPrintConfig &full_config, const ModelObject &model_object, float object_max_z, const Vec3d &object_shrinkage_compensation, std::vector<int> variant_index = std::vector<int>());
 
@@ -1077,6 +1088,27 @@ public:
     // In case the following methods need to modify data processed by process() or export_gcode(),
     // a cancellation callback is executed to stop the background processing before the operation.
     void                clear() override;
+    // Gives back what slicing the plate produced - the PrintObjects with their layers, supports,
+    // fill and extrusion paths, and the first-layer adhesion geometry - while keeping what a
+    // finished plate still reports: the statistics, the support-used flag, the used filaments, the
+    // config, the plate origin and the model snapshot apply() diffs against. A batch that slices
+    // plate after plate exports each plate's G-code and then calls this, so a project's live set
+    // does not grow with the number of plates it has already left behind. The print stays
+    // consistent: a later apply() rebuilds the objects from that snapshot, the way it does for a
+    // print whose slicing was invalidated by a config change.
+    // The slicing state is the worker thread's input, so the caller has to have stopped the
+    // background processing that owns this print. That is checked, not assumed: the call refuses,
+    // deletes nothing and returns false while any step of this print is still running, and it
+    // invalidates the steps without running the cancellation callback (which belongs to whoever
+    // started the print, see BackgroundSlicingProcess::start()).
+    bool                release_slicing_state();
+    // Statistics document of `result`'s G-code file, summed by parsing it. For a plate whose
+    // preview payload was released and whose document was never cached - a project opened from a
+    // sliced 3MF only gets the file, not the moves. The document is a function of that file alone,
+    // so it is cached in `result.statistics_json` and served from there afterwards: parsing a full
+    // bed's G-code takes seconds, and every later 3MF export asks for the same document again.
+    // Throws when the file cannot be processed.
+    std::string         gcode_statistics_from_file(GCodeProcessorResult &result) const;
     bool                empty() const override { return m_objects.empty(); }
     // List of existing PrintObject IDs, to remove notifications for non-existent IDs.
     std::vector<ObjectID> print_object_ids() const override;
@@ -1086,7 +1118,12 @@ public:
     void                process(long long *time_cost_with_cache = nullptr, bool use_cache = false) override;
     // Exports G-code into a file name based on the path_template, returns the file path of the generated G-code file.
     // If preview_data is not null, the preview_data is filled in for the G-code visualization (not used by the command line Slic3r).
-    std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    // `preview_payload` false says the caller will not render this result's preview: the per-move
+    // payload is then not stored (the statistics and the M73 time lines still are), and the preview
+    // is rebuilt from the file when something does ask for it. See
+    // GCodeProcessor::set_preview_payload_wanted(). Defaults to true.
+    std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr,
+                                     bool preview_payload = true);
     //return 0 means successful
     int                 export_cached_data(const std::string& dir_path, bool with_space=false) override;
     int                 load_cached_data(const std::string& directory) override;
@@ -1128,6 +1165,8 @@ public:
     std::vector<unsigned int> extruders(bool conside_custom_gcode = false) const;
     double              max_allowed_layer_height() const;
     bool                has_support_material() const;
+    // Global spiral vase or any print region with per-height-range range_spiral_mode enabled.
+    bool                has_spiral_mode() const;
     // Make sure the background processing has no access to this model_object during this call!
     void                auto_assign_extruders(ModelObject* model_object) const;
 
@@ -1188,8 +1227,26 @@ public:
 
     // Wipe tower support.
     bool                        has_wipe_tower() const;
+    // Orca: has_wipe_tower() only says the prime tower is enabled for a plate that may change filaments.
+    // This says the plate prints a tower whatever slicing finds; when false, whether it does depends on
+    // the support that slicing generates.
+    bool                        wipe_tower_certain_before_slicing() const;
+    // Orca: the layering a prime tower needs, all objects sharing their layers. Empty if they do.
+    StringObjectException       validate_wipe_tower_layering() const;
     // Belt purge prism (belt-mode replacement for the wipe tower).
     bool                        has_belt_purge_tower() const;
+    // Orca: precise Z height fits the last layers of each object to its own height. With a prime tower
+    // and variable layer height on objects of different heights, that puts the last layers of a lower
+    // object between the layers of the others. The tower can still print them, each joined to the tower
+    // layer below (ToolOrdering::fill_wipe_tower_partitions()), but a joined layer holds the purges of
+    // both, which makes the tower deeper. So precise Z height is left out of the whole print instead:
+    // the objects stay on the same layers, and the last layer of a lower object ends where the shared
+    // layers do, a fraction of a layer off its own top.
+    // It keys on has_wipe_tower(), which reads the config, so it also applies when the tower turns out
+    // not to be needed after slicing, such as support in another filament that no object needs. Keying
+    // it on wipe_tower_certain_before_slicing() would keep precise Z there, but a plate whose support
+    // does need the tower would then be refused after slicing.
+    bool                        precise_z_height_overridden() const { return m_precise_z_height_overridden; }
     const WipeTowerData&        wipe_tower_data(size_t filaments_cnt = 0) const;
     const ToolOrdering& 		tool_ordering() const { return m_tool_ordering; }
 
@@ -1224,7 +1281,7 @@ public:
     std::shared_ptr<MultiNozzleUtils::LayeredNozzleGroupResult> get_layered_nozzle_group_result() const { return m_layered_nozzle_group_result; }
 
     // True only when the project opts into the per-layer filament selector
-    // (enable_filament_dynamic_map) in auto-for-flush mode on a multi-extruder machine. Gates the
+    // (enable_filament_dynamic_map) in auto-for-flush mode on a Bambu two-extruder machine. Gates the
     // dynamic (per-layer) regroup branch in ToolOrdering::reorder_extruders_for_minimum_flush_volume,
     // the sequential (by-object) plan stitching in Print::process, and GCode's use of the cached
     // sequential plans. No profile sets the flag, so the static grouping path (byte-identical
@@ -1238,7 +1295,13 @@ public:
     const std::map<const PrintObject*, ToolOrdering>& sequential_dynamic_orderings() const { return m_sequential_dynamic_orderings; }
 
     const std::vector<std::vector<DynamicPrintConfig>>& get_extruder_filament_info() const { return m_extruder_filament_info; }
-    void set_extruder_filament_info(const std::vector<std::vector<DynamicPrintConfig>>& filament_info) { m_extruder_filament_info = filament_info; }
+    // Two-phase: the setter only stashes the payload, so Print::apply() can invalidate the grouping
+    // steps once the inventory actually changed.
+    void set_extruder_filament_info(const std::vector<std::vector<DynamicPrintConfig>>& filament_info)
+    {
+        m_pending_extruder_filament_info = filament_info;
+        m_extruder_filament_info_pending = true;
+    }
 
     void set_geometric_unprintable_filaments(const std::vector<std::set<int>> &unprintables_filament_ids) { m_geometric_unprintable_filaments = unprintables_filament_ids; }
     std::vector<std::set<int>> get_geometric_unprintable_filaments() const { return m_geometric_unprintable_filaments;}
@@ -1311,7 +1374,20 @@ public:
     //BBS: export gcode from previous gcode file from 3mf
     void set_gcode_file_ready();
     void set_gcode_file_invalidated();
+    // For the background thread that exported the G-code, when a step that then edits the file in place
+    // (post-processing scripts or plugins) failed and may have left it half edited: the next run exports
+    // the G-code again instead of reusing it.
+    void invalidate_gcode_export_from_worker() { this->invalidate_step_from_worker(psGCodeExport); }
     void export_gcode_from_previous_file(const std::string& file, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    // Whether `result`'s G-code file may be re-read instead of slicing: this print's export step is
+    // done, and the file that result names is still the one this plate exported and still readable
+    // (GCodeProcessorResult::preview_payload_restorable()). The two halves have to be asked
+    // together, because only the pair means "the file holds this print's G-code": the export step
+    // alone is what apply() restores for a released print whose objects it just rebuilt
+    // (PrintApply.cpp), and that claim outlives the file it rests on - a released plate's file is a
+    // temp file, and a temp cleanup, an unmounted drive or another instance's cleanup can take it
+    // away between the release and the plate being selected again.
+    bool can_process_previous_gcode_file(const GCodeProcessorResult* result) const;
     // Re-reads the moves and line offsets of `result` from its G-code file after the file was rewritten in
     // place (post-processing scripts or plugins), so the preview and its G-code window follow the file on
     // disk. Everything else in `result` was computed while slicing and is kept. If the file cannot be
@@ -1343,9 +1419,41 @@ public:
     Points first_layer_wipe_tower_corners(bool check_wipe_tower_existance=true) const;
 
     //SoftFever
-    bool &is_BBL_printer() { return m_isBBLPrinter; }
-    const bool is_BBL_printer() const { return m_isBBLPrinter; }
+    bool is_BBL_printer() const { return m_machine.is_bambu(); }
+    const Machine& machine() const { return m_machine; }
+    void set_machine(const Machine& machine) { m_machine = machine; }
     WipeTowerType wipe_tower_type() const { return is_BBL_printer() ? WipeTowerType::Type1 : m_config.wipe_tower_type.value; }
+    // The printer's multi-material hardware, built by apply() from the config and the reported capabilities. A reader
+    // keeps the pointer while it reads, because apply() swaps in a new topology when the hardware changes.
+    std::shared_ptr<const MachineTopology> topology() const { return std::atomic_load(&m_topology); }
+    // What a printer agent reports before slicing, or std::nullopt when nothing reports, as offline. Like
+    // set_extruder_filament_info(), the next apply() installs it.
+    void set_reported_capabilities(std::optional<ReportedCapabilities> reported)
+    {
+        m_pending_reported_capabilities = std::move(reported);
+        m_reported_capabilities_pending = true;
+    }
+    // Whether a printer agent reported the printer's capabilities.
+    bool reports_capabilities() const { return m_reports_capabilities.load(); }
+    // Whether the printer reports that it takes a filament_mapping when a print starts.
+    bool takes_filament_mapping() const { return m_takes_filament_mapping.load(); }
+    // Whether filament_map says which extruder prints each filament; if not, filament n prints on extruder n.
+    bool filament_map_assigns_tools() const { return Slic3r::filament_map_assigns_tools(*topology(), is_BBL_printer(), takes_filament_mapping()); }
+    // Whether a toolhead changes between filaments of its own, flushing with its flush volumes in the change G-code
+    // while the tower only primes. It does on a printer with several toolheads that takes a filament_mapping.
+    bool flushes_per_toolhead() const
+    {
+        return takes_filament_mapping() && !m_config.single_extruder_multi_material.value && topology()->tools.size() > 1;
+    }
+    // The diameter and flow type of the nozzle that prints a filament (1-based), with its diameter from
+    // nozzle_diameter_for_filament(), which the line widths use.
+    NozzleKind filament_nozzle(int filament_id) const
+    {
+        const bool assigns_tools = filament_map_assigns_tools();
+        NozzleKind kind          = Slic3r::filament_nozzle(*topology(), starting_filament_map(m_config), assigns_tools, filament_id);
+        kind.diameter            = nozzle_diameter_for_filament(m_config, filament_id, assigns_tools);
+        return kind;
+    }
     CalibMode& calib_mode() { return m_calib_params.mode; }
     const CalibMode calib_mode() const { return m_calib_params.mode; }
     void set_calib_params(const Calib_Params& params);
@@ -1382,7 +1490,7 @@ public:
     static int get_compatible_filament_type(const std::set<int>& types);
 
     bool is_all_objects_are_short() const {
-        return std::all_of(this->objects().begin(), this->objects().end(), [&](PrintObject* obj) { return obj->height() < scale_(this->config().nozzle_height.value); });
+        return std::all_of(this->objects().begin(), this->objects().end(), [&](PrintObject* obj) { return obj->print_z_max() < scale_(this->config().nozzle_height.value); });
     }
 
     // Post-slicing config-slot resolvers: map a (filament, layer) pair to the index of its
@@ -1402,7 +1510,7 @@ public:
     // Returns scaling for each axis representing shrinkage compensations in each axis.
     Vec3d shrinkage_compensation() const { return m_shrinkage_compensation; }
 
-    std::tuple<float, float> object_skirt_offset(double margin_height = 0) const;
+    float object_skirt_offset(const Polygon* hull = nullptr, const PrintObjectConfig* objconfig = nullptr) const;
 
 protected:
     struct FilamentIndexKey
@@ -1497,6 +1605,7 @@ private:
     }
 
     static void append_model_object_extruders(const ModelObject &mo, std::vector<unsigned int> &extruders);
+    static bool append_painted_everywhere_extruders(const PrintObjectConfig &config, const ModelObject &mo, std::vector<unsigned int> &extruders);
     static bool append_support_extruders(const PrintObjectConfig &config, unsigned int num_extruders, std::vector<unsigned int> &extruders);
     void        append_tool_change_extruders(std::vector<unsigned int> &extruders) const;
     void        append_wipe_tower_extruder(std::vector<unsigned int> &extruders) const;
@@ -1510,8 +1619,7 @@ private:
     bool                                    m_same_shrinkage_compensations { false };
     Vec3d                                   m_shrinkage_compensation { Vec3d::Ones() };
     
-    //SoftFever
-    bool m_isBBLPrinter = false;
+    Machine m_machine;
 
     // Ordered collections of extrusion paths to build skirt loops and brim.
     ExtrusionEntityCollection               m_skirt;
@@ -1534,6 +1642,19 @@ private:
     Points                                  m_skirt_convex_hull;
 
     std::vector<std::vector<DynamicPrintConfig>> m_extruder_filament_info;
+    // Payload handed to set_extruder_filament_info(), installed by Print::apply(). See the setter.
+    std::vector<std::vector<DynamicPrintConfig>> m_pending_extruder_filament_info;
+    bool                                       m_extruder_filament_info_pending { false };
+    std::shared_ptr<const MachineTopology>     m_topology { std::make_shared<const MachineTopology>() };
+    // Read and written by apply() only; the slicing reads the two flags after it.
+    std::optional<ReportedCapabilities>        m_reported_capabilities;
+    std::atomic<bool>                          m_reports_capabilities { false };
+    std::atomic<bool>                          m_takes_filament_mapping { false };
+    // What filament_map_assigns_tools() gave when process() last ran, which the objects are sliced with.
+    std::atomic<bool>                          m_map_assigns_tools_sliced { false };
+    // Payload handed to set_reported_capabilities(), installed by Print::apply().
+    std::optional<ReportedCapabilities>        m_pending_reported_capabilities;
+    bool                                       m_reported_capabilities_pending { false };
 
     // Logical (extruder, nozzle) grouping result, set by ToolOrdering during reorder.
     std::shared_ptr<MultiNozzleUtils::NozzleGroupResultBase> m_nozzle_group_result;
@@ -1560,11 +1681,45 @@ private:
     // Following section will be consumed by the GCodeGenerator.
     ToolOrdering 							m_tool_ordering;
     WipeTowerData                           m_wipe_tower_data {m_tool_ordering};
+    // Drops the sliced objects and everything keyed by their pointers, keeping what a finished
+    // plate still reports. The caller holds state_mutex and has already invalidated the steps.
+    void                                    drop_slicing_state_locked();
+    // What DynamicPrintConfig::normalize_fdm_2() has to see when apply() normalizes the incoming
+    // config: the filaments this plate prints with, and how many printable instances it prints
+    // them on (upstream #17918's unit, not the PrintObject count). Both
+    // are derived from the PrintObjects, which a released print no longer has, so apply() cannot
+    // re-derive them on the apply() that rebuilds it - and then the config values that
+    // normalization derives (no prime tower for a single filament, no independent support layer
+    // height under a tower) would not be reproduced, the incoming config would differ from the
+    // one this print normalized while slicing, and a finished plate would be invalidated for it.
+    // The release records them instead (drop_slicing_state_locked()).
+    std::vector<unsigned int> used_filaments_for_normalize() const;
+    unsigned int              num_object_instances_for_normalize() const;
 
     // Estimated print time, filament consumed.
     PrintStatistics                         m_print_statistics;
     bool                                    m_support_used {false};
+    bool                                    m_precise_z_height_overridden {false};
     StatisticsByExtruderCount               m_statistics_by_extruder_count;
+    // Set by release_slicing_state(), consumed by the next apply(): the PrintObjects are gone, so
+    // that apply() rebuilds them, and the rebuild is the release coming back rather than a change.
+    // Atomic because apply() reads and consumes it on its caller's thread while a release may be
+    // running on another one.
+    std::atomic<bool>                       m_slicing_state_released {false};
+    // IDs of the ModelObjects this print's last slice was produced from - one per object of this
+    // plate that had a PrintObject. Kept across release_slicing_state(), which deletes those
+    // objects: the next apply() needs to know which objects of the shared model belong to this
+    // print, or a change to another plate's object would be taken for a change to this plate's.
+    std::vector<ObjectID>                   m_sliced_model_object_ids;
+    // The normalize_fdm_2() inputs of the slice this print's result came from, recorded by
+    // drop_slicing_state_locked() while the PrintObjects that derive them still exist. Read by
+    // used_filaments_for_normalize() / num_object_instances_for_normalize() for as long as the state is
+    // released - i.e. for the apply() that rebuilds it. Protected by m_sliced_inputs_mutex: the
+    // release writes them under state_mutex (holding both), but the apply() that reads them does
+    // not hold state_mutex at that point, so the second lock is what serialises the two.
+    std::vector<unsigned int>               m_sliced_used_filaments;
+    unsigned int                            m_sliced_instance_count {0};
+    mutable std::mutex                      m_sliced_inputs_mutex;
 
     std::vector<unsigned int> m_slice_used_filaments;
     std::vector<unsigned int> m_slice_used_filaments_first_layer;
@@ -1595,6 +1750,7 @@ private:
     // Allow PrintObject to access m_mutex and m_cancel_callback.
     friend class PrintObject;
 
+    int object_skirt_loops(const Polygon* hull) const;
 public:
     //BBS: this was a print config and now seems to be useless so we move it to here
     // ORCA: parameter below is now back to being a user option (min_skirt_length)
@@ -1655,6 +1811,8 @@ struct CompactedTowerClearance
     double far_clearance;
     // The object sits within the toolhead radius, so the head body limits it rather than the rod.
     bool   near_body;
+    // The object sits within the nozzle cone, so it may not rise above the tower at all.
+    bool   near_nozzle;
     // Horizontal clearance this particular object has to keep from the tower: the full toolhead
     // radius once it rises past the nozzle cone, the bare cone while it stays below. It is what the
     // error message quotes and what the plater grows the object outline by.
