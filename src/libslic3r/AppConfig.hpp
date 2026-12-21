@@ -6,13 +6,13 @@
 #include <map>
 #include <string>
 #include "LocalesUtils.hpp"
-#include "nlohmann/json.hpp"
 #include <boost/algorithm/string/trim_all.hpp>
 #include <utility>
 #include <vector>
 
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Semver.hpp"
+#include "libslic3r/UpdateHandoff.hpp"
 #include "calib.hpp"
 
 #define ENV_DEV_HOST		"0"
@@ -48,6 +48,13 @@
 #define SETTING_OPENGL_PHONG_SSAO "opengl_phong_ssao"
 #define SETTING_OPENGL_PHONG_SMOOTH_NORMALS "opengl_phong_smooth_normals"
 #define SETTING_OPENGL_REALISTIC_PREVIEW "opengl_realistic_preview"
+#define SETTING_OPENGL_REALISTIC_GLOSS "opengl_realistic_gloss"
+// "disable" or the file name of an environment map, one of Ops::env_map_files()
+#define SETTING_OPENGL_REALISTIC_ENV_MAP "opengl_realistic_env_map"
+#define SETTING_OPENGL_REALISTIC_ENV_MAP_DISABLED "disable"
+#define SETTING_OPENGL_OUTLINE_PERSISTENT "opengl_outline_persistent"
+#define SETTING_OPENGL_OUTLINE_COLOR "opengl_outline_color"
+#define SETTING_OPENGL_SELECTION_OUTLINE_COLOR "opengl_selection_outline_color"
 
 #define SETTING_PLUGIN_PAGES_VISIBLE_COUNT "plugin_pages_visible_count"
 #define PLUGIN_PAGES_VISIBLE_COUNT_MIN 1
@@ -79,7 +86,7 @@ struct BBLocalMachine
     std::string dev_ip;
     std::string dev_id; /* serial number */
     std::string printer_type; /* model_id */
-    std::string printer_agent_id; /* id of the IPrinterAgent that discovered/bound this device, e.g. "bbl"; empty for entries persisted before this field existed */
+    std::string printer_agent_id; /* id of the IPrinterAgent that discovered/bound this device, e.g. "bbl"; empty for non-Bambu entries persisted before this field existed */
     // Access code, scoped to printer_agent_id above - so a code saved while bound under one
     // printer agent isn't treated as valid for a different, independent agent talking to the
     // same physical dev_id. Empty for entries persisted before this field existed; those fall
@@ -87,11 +94,14 @@ struct BBLocalMachine
     // since BBL was the only agent when they were saved) - see
     // get_access_code_with_legacy_fallback() in DevManager.cpp.
     std::string access_code;
+    // Path of a CA certificate the user chose in the connect dialog, for a printer behind a proxy
+    // with its own CA. Kept per device, never taken from a printer preset.
+    std::string ca_file;
 
     bool operator==(const BBLocalMachine& other) const
     {
         return dev_name == other.dev_name && dev_ip == other.dev_ip && dev_id == other.dev_id && printer_type == other.printer_type &&
-               printer_agent_id == other.printer_agent_id && access_code == other.access_code;
+               printer_agent_id == other.printer_agent_id && access_code == other.access_code && ca_file == other.ca_file;
     }
     bool operator!=(const BBLocalMachine& other) const { return !operator==(other); }
 };
@@ -118,6 +128,10 @@ public:
 	std::string get_language_code();
 	std::string get_hms_host();
 	bool get_stealth_mode();
+	// The user's own setting, without the pre-wizard default.
+	bool get_stealth_mode_setting() { return get_bool("stealth_mode"); }
+	// Session state, not persisted.
+	void set_cloud_logged_in(bool logged_in) { m_cloud_logged_in = logged_in; }
 	bool get_hide_login_side_panel();
 
 	// Clear and reset to defaults.
@@ -160,10 +174,16 @@ public:
 		{ std::string value; this->get(section, key, value); return value; }
 	std::string 		get(const std::string &key) const
 		{ std::string value; this->get("app", key, value); return value; }
+	// The spellings a boolean has in a saved configuration ("1" is the legacy form).
+	static bool			is_true(const std::string &value) { return value == "true" || value == "1"; }
 	bool				get_bool(const std::string &section, const std::string &key) const
-		{ const std::string value = this->get(section, key); return value == "true" || value == "1"; }
+		{ return is_true(this->get(section, key)); }
 	bool				get_bool(const std::string &key) const
 		{ return this->get_bool("app", key); }
+	// Reads one "app" boolean straight from the editor configuration saved in data_dir, for the
+	// few settings that must act before the configuration is loaded. False when the file is
+	// missing, unreadable or has no such key.
+	static bool			peek_bool(const std::string &data_dir, const std::string &key);
 	void			    set(const std::string &section, const std::string &key, const std::string &value)
 	{
 #ifndef NDEBUG
@@ -257,7 +277,7 @@ public:
 	const VendorMap&    vendors() const { return m_vendors; }
 
 	// Orca printer settings
-    typedef std::map<std::string, nlohmann::json> MachineSettingMap;
+    typedef std::map<std::string, std::map<std::string, std::string>> MachineSettingMap;
     bool has_printer_settings(std::string printer) const {
         return m_printer_settings.find(printer) != m_printer_settings.end();
     }
@@ -268,9 +288,7 @@ public:
     bool has_printer_setting(std::string printer, std::string name) {
         if (!has_printer_settings(printer))
             return false;
-        if (!m_printer_settings[printer].contains(name))
-            return false;
-        return true;
+        return m_printer_settings[printer].count(name) != 0;
     }
     std::string get_printer_setting(std::string printer, std::string name) {
         if (!has_printer_setting(printer, name))
@@ -353,6 +371,8 @@ public:
 
 	// Get the default config path from Slic3r::data_dir().
 	std::string			config_path();
+	// The configuration file of the given mode inside data_dir.
+	static std::string	config_path(const std::string &data_dir, EAppMode mode);
 	// Lock file guarding config_path() against other running instances; empty without a data dir.
 	std::string			lock_path();
 
@@ -366,6 +386,22 @@ public:
 
 	// Get the Orca profile update url.
 	std::string 		profile_update_url() const;
+
+	// Update channel the user picked: "stable" or "prerelease". Empty means stable.
+	std::string 		update_channel() const { return this->get("update_channel"); }
+	void 				set_update_channel(const std::string& channel) { this->set("update_channel", channel); }
+
+	// Identity of the build that is installed: the artifact digest it came from and
+	// the channel it came from. Empty until the first in-app update.
+	std::string 		installed_artifact(const std::string& install_root) const
+							{ return this->get(install_identity_key(install_root)); }
+	// Both values are keyed by install root: two copies of the application share one
+	// config file, and one must not be read as the other. The artifact lives under
+	// install_identity_key(root), the channel under that key plus ".channel".
+	std::string 		installed_channel(const std::string& install_root) const;
+	void 				set_installed_build(const std::string& install_root, const std::string& channel, const std::string& artifact);
+	// Moves a build recorded before the identity was keyed by install root into this root's slot.
+	void 				migrate_installed_artifact(const std::string& install_root);
 
 	// Returns the original Slic3r version found in the ini file before it was overwritten
 	// by the current version
@@ -479,6 +515,7 @@ private:
 	Semver                                                      m_orig_version;
 	// Whether the existing version is before system profiles & configuration updating
 	bool                                                        m_legacy_datadir;
+	bool                                                        m_cloud_logged_in{false};
 
 	std::string                                                 m_loading_path;
 

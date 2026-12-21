@@ -6,8 +6,10 @@
 #include <boost/smart_ptr/shared_ptr.hpp>
 #include <boost/log/sinks/sync_frontend.hpp>
 #include <boost/log/keywords/severity.hpp>
+#include <boost/dll/runtime_symbol_info.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/exception.hpp>
+#include <boost/system/error_code.hpp>
 #include <cstdio>
 #include <boost/log/keywords/file_name.hpp>
 #include <boost/log/keywords/rotation_size.hpp>
@@ -15,11 +17,15 @@
 #include <boost/log/expressions/formatters/stream.hpp>
 #include <boost/log/expressions/attr.hpp>
 #include <boost/log/expressions/formatters/date_time.hpp>
+#include <boost/date_time/c_time.hpp>
+#include <boost/date_time/gregorian/conversion.hpp>
+#include <boost/date_time/gregorian/gregorian_types.hpp>
 #include <boost/date_time/posix_time/ptime.hpp>
 #include <boost/log/attributes/current_thread_id.hpp>
 #include <boost/log/expressions/message.hpp>
 #include <boost/log/keywords/auto_flush.hpp>
 #include <initializer_list>
+#include <optional>
 #include <boost/filesystem/file_status.hpp>
 #include <cstdint>
 #include <boost/filesystem/directory.hpp>
@@ -39,6 +45,12 @@
 #include <openssl/md5.h>
 #include <set>
 #include <stdio.h>
+#include <cstdlib>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <pwd.h>
+#include <unistd.h>
+#endif
 #include <filesystem>
 #include <sstream>
 #include <cerrno>
@@ -50,6 +62,7 @@
 #include <system_error>
 #include <string_view>
 #include <vector>
+#include <regex>
 
 #include "Semver.hpp"
 #include "format.hpp"
@@ -113,6 +126,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/nowide/fstream.hpp>
+#include <boost/nowide/iostream.hpp>
 #include <boost/nowide/convert.hpp>
 #include <boost/nowide/cstdio.hpp>
 
@@ -148,6 +162,11 @@ namespace boost::posix_time { class ptime; }
 namespace Slic3r {
 
 static boost::log::trivial::severity_level logSeverity = boost::log::trivial::error;
+
+// Declared up here so that set_logging_file() can keep the sink it installs: flush_logs() and
+// the shutdown path both look at these.
+boost::shared_ptr<boost::log::sinks::synchronous_sink<boost::log::sinks::text_file_backend>> g_log_sink;
+boost::shared_ptr<boost::log::sinks::asynchronous_sink<boost::log::sinks::text_ostream_backend>> g_console_log_sink;
 
 static boost::log::trivial::severity_level level_to_boost(unsigned level)
 {
@@ -186,9 +205,47 @@ void set_logging_level(unsigned int level)
     );
 }
 
+// init_app_config() sets the level first and runs from the GUI_App constructor, which is before
+// GUI_Run assigns the GUI_InitParams.
+static std::optional<unsigned int> g_command_line_log_level;
+
+void set_command_line_logging_level(std::optional<unsigned int> level)
+{
+    g_command_line_log_level = level;
+    if (level.has_value())
+        set_logging_level(*level);
+}
+
+unsigned int command_line_logging_level(unsigned int fallback)
+{
+    return g_command_line_log_level.value_or(fallback);
+}
+
 void set_logging_file(const std::string &file)
 {
-	boost::log::add_file_log(file);
+    // Orca: an empty name keeps boost's default "%5N.log" pattern, i.e. it logs into the cwd.
+    if (file.empty())
+        return;
+    try {
+        g_log_sink = boost::log::add_file_log(file);
+        // Orca: boost opens and rotates the file inside the sink, on the first record, so a bad
+        // location never fails here - it unwinds whichever thread logged and kills the process
+        // (CLI runs from an unwritable cwd died with 0xe06d7363). The sink handler covers the
+        // whole lifetime: open, rotation, full disk, a dropped network share.
+        if (g_log_sink)
+            g_log_sink->set_exception_handler([file]() {
+                static std::atomic<bool> reported{false};
+                if (reported.exchange(true))
+                    return;
+                // Straight to cerr: the log core would route this back into the failed sink.
+                boost::nowide::cerr << "warning: log file \"" << file
+                                    << "\" cannot be written, continuing without a log file" << std::endl;
+            });
+    } catch (const std::exception &ex) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed to install the file sink \"" << file << "\": " << ex.what();
+    } catch (...) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed to install the file sink \"" << file << "\"";
+    }
 }
 
 unsigned int level_string_to_boost(std::string level)
@@ -229,9 +286,6 @@ unsigned get_logging_level()
     default: return 1;
     }
 }
-
-boost::shared_ptr<boost::log::sinks::synchronous_sink<boost::log::sinks::text_file_backend>> g_log_sink;
-boost::shared_ptr<boost::log::sinks::asynchronous_sink<boost::log::sinks::text_ostream_backend>> g_console_log_sink;
 
 // Force set_logging_level(<=error) after loading of the DLL.
 // This is currently only needed if libslic3r is loaded as a shared library into Perl interpreter
@@ -365,6 +419,71 @@ const std::string& data_dir()
 {
     return g_data_dir;
 }
+
+#ifndef _WIN32
+std::string xdg_config_dir(const std::string &app_name)
+{
+    std::string base;
+    if (const char *xdg = ::getenv("XDG_CONFIG_HOME"); xdg != nullptr && *xdg != '\0') {
+        base = xdg;
+    } else {
+        // The same chain as wxGetHomeDir(): $HOME, then the passwd entry of $USER / $LOGNAME,
+        // then the one of the real uid.
+        const char *home = ::getenv("HOME");
+        if (home == nullptr) {
+            const passwd *pw = nullptr;
+            for (const char *var : {"USER", "LOGNAME"})
+                if (const char *user = ::getenv(var); user != nullptr && (pw = ::getpwnam(user)) != nullptr)
+                    break;
+            if (pw == nullptr)
+                pw = ::getpwuid(::getuid());
+            if (pw != nullptr)
+                home = pw->pw_dir;
+        }
+        base = std::string(home != nullptr ? home : "") + "/.config";
+    }
+    return base + "/" + app_name;
+}
+
+bool is_running_in_flatpak()
+{
+    // Only the sandbox has this file, while a host process started from a Flatpak can inherit FLATPAK_ID.
+    return ::access("/.flatpak-info", F_OK) == 0;
+}
+
+bool wayland_socket_available()
+{
+    if (const char *socket_fd = ::getenv("WAYLAND_SOCKET")) {
+        char *end = nullptr;
+        errno = 0;
+        const long fd = std::strtol(socket_fd, &end, 10);
+        return errno == 0 && end != socket_fd && *end == '\0' && ::fcntl(static_cast<int>(fd), F_GETFD) != -1;
+    }
+    const char *name = ::getenv("WAYLAND_DISPLAY");
+    if (name == nullptr)
+        name = "wayland-0";
+    // libwayland uses an empty WAYLAND_DISPLAY as given, and connecting to it fails.
+    if (*name == '\0')
+        return false;
+    if (name[0] == '/')
+        return ::access(name, F_OK) == 0;
+    const char *runtime_dir = ::getenv("XDG_RUNTIME_DIR");
+    return runtime_dir != nullptr && runtime_dir[0] == '/' &&
+           ::access((std::string(runtime_dir) + "/" + name).c_str(), F_OK) == 0;
+}
+#endif
+
+#ifdef __linux__
+std::string default_data_dir()
+{
+    // Runs before any error handling is in place, so a lookup that fails only means no portable dir.
+    boost::system::error_code ec;
+    const boost::filesystem::path portable = boost::dll::program_location(ec).parent_path() / "data_dir";
+    if (!ec && boost::filesystem::exists(portable, ec))
+        return portable.string();
+    return xdg_config_dir(SLIC3R_APP_KEY);
+}
+#endif
 
 std::string custom_shapes_dir()
 {
@@ -1307,6 +1426,37 @@ bool is_shapes_dir(const std::string& dir)
 
 namespace Slic3r {
 
+std::string get_bbl_monitor_end_time_dhm(float time_in_secs, bool use_12h_format, std::time_t now)
+{
+    // Less than a second left, or no estimate: there is no end time to show.
+    if (time_in_secs < 1)
+        return {};
+
+    // Both instants go through the local time zone on their own, so the end time is what the wall clock
+    // will read then, also when a daylight saving change falls in between.
+    // Boost fills the buffer it is given only where the C library has localtime_r; elsewhere, as on Windows, it
+    // returns the library's own buffer instead, so the result is copied from what it returns.
+    const auto local_tm = [](std::time_t t) {
+        std::tm buffer{};
+        return *boost::date_time::c_time::localtime(&t, &buffer);
+    };
+    const std::time_t end    = now + static_cast<std::time_t>(time_in_secs);
+    const std::tm     now_tm = local_tm(now);
+    const std::tm     end_tm = local_tm(end);
+
+    std::string result = format_clock_time(end_tm.tm_hour, end_tm.tm_min, use_12h_format);
+
+    const long day_offset = (boost::gregorian::date_from_tm(end_tm) - boost::gregorian::date_from_tm(now_tm)).days();
+    if (day_offset != 0)
+        result += " +" + std::to_string(day_offset);
+    return result;
+}
+
+std::string get_bbl_monitor_end_time_dhm(float time_in_secs, bool use_12h_format)
+{
+    return get_bbl_monitor_end_time_dhm(time_in_secs, use_12h_format, std::time(nullptr));
+}
+
 size_t get_utf8_sequence_length(const std::string& text, size_t pos)
 {
 	assert(pos < text.size());
@@ -1884,6 +2034,29 @@ size_t total_physical_memory()
 #endif
 }
 
+// Returns how many bytes the process may still commit (RAM plus pagefile), or 0 when the platform
+// cannot report it. total_physical_memory() answers "how big is this machine", which is not the same
+// question: a machine can have most of its RAM free and still have almost no commit charge left, and
+// that is the limit a reserve() of several gigabytes runs into.
+size_t available_commit_memory()
+{
+#if defined(_WIN32) && (defined(__CYGWIN__) || defined(__CYGWIN32__))
+	// Cygwin under Windows. ------------------------------------
+	// The 64-bit MEMORYSTATUSEX is not available there, and the 32-bit MEMORYSTATUS carries no
+	// pagefile figure, so the caller falls back to physical memory.
+	return 0;
+#elif defined(_WIN32)
+	MEMORYSTATUSEX status;
+	status.dwLength = sizeof(status);
+	if (GlobalMemoryStatusEx( &status ))
+		return (size_t)status.ullAvailPageFile;
+	return 0;
+#else
+	// No portable figure for the commit limit; the caller falls back to physical memory.
+	return 0;
+#endif
+}
+
 bool makedir(const std::string path) {
 	// if dir doesn't exist, make it
 #ifdef WIN32
@@ -2295,6 +2468,30 @@ boost::filesystem::path extended_path(const boost::filesystem::path& path) {
 #else
     return path;
 #endif
+}
+
+bool is_printables_link(const std::string& url)
+{
+    const std::regex url_regex("(http|https)://printables.com", std::regex_constants::icase);
+    return std::regex_match(url, url_regex);
+}
+
+bool is_makerworld_link(const std::string& url)
+{
+    const std::regex url_regex("(http|https)://makerworld.com", std::regex_constants::icase);
+    return std::regex_match(url, url_regex);
+}
+
+bool is_thingiverse_link(const std::string& url)
+{
+    const std::regex url_regex("(http|https)://www.thingiverse.com", std::regex_constants::icase);
+    return std::regex_match(url, url_regex);
+}
+
+std::string sanitize_filename(const std::string &filename)
+{
+    const std::regex special_chars("[/\\\\:*?\"<>|]");
+    return std::regex_replace(filename, special_chars, "_");
 }
 
 }; // namespace Slic3r

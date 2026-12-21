@@ -6,8 +6,10 @@
 #include "Polygon.hpp"
 #include "Polyline.hpp"
 
+#include <algorithm>
 #include <assert.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <cstddef>
 #include <string_view>
@@ -156,12 +158,18 @@ public:
     virtual double length() const = 0;
     virtual double total_volume() const = 0;
     
-    // Orca: Used for inner/outer/inner mode - classic perimeter generator
+    // Orca: Wall index set by the perimeter generators, 0 for the outer wall, -1 if unset
     int inset_idx = -1;
 
     static std::string role_to_string(ExtrusionRole role);
     static ExtrusionRole string_to_role(const std::string_view role);
 };
+
+// Orca: Overhang paths share one role on every wall, so the inset index tells inner walls apart where set.
+inline bool is_inner_wall(const ExtrusionEntity &entity)
+{
+    return entity.inset_idx >= 0 ? entity.inset_idx > 0 : entity.role() == erPerimeter;
+}
 
 typedef std::vector<ExtrusionEntity*> ExtrusionEntitiesPtr;
 
@@ -179,6 +187,27 @@ public:
     float height;
     double smooth_speed = 0;
     bool z_contoured = false;
+    // ORCA: Observational external-bridge-seam provenance. Zero means "no provenance".
+    // A non-zero value is a generation-scoped lookup key, `(generation << 32) | record id`, into
+    // the owning Layer's read-only seam wall span table (Layer::seam_wall_span()). The generation
+    // half makes a key of a previous perimeter pass of the same layer unusable, so a bare per-layer
+    // counter restarting at 1 can never alias another generation. It is value metadata only: it
+    // never changes geometry, roles, flow, overlap or ordering, and it is preserved verbatim across
+    // copy/move/split/reverse so that a downstream consumer can refuse a move it cannot certify.
+    // The layer id and the print region are validated separately against the record.
+    uint64_t wall_span_key = 0;
+    // ORCA: observational external-bridge *fill* source provenance. Zero means "no provenance".
+    // A non-zero value is only half of the lookup contract: it resolves through
+    // Layer::external_bridge_source(layer_id, key) on the layer that published it, and a lookup on
+    // any other layer must miss (the key alone does not identify a layer). It is a different
+    // namespace from
+    // `wall_span_key` above: the wall key describes a wall span, this key describes the single
+    // external bridge surface this path was filled from, and neither ever overwrites the other.
+    // Metadata only: it never changes geometry, roles, flow, overlap or ordering, and it is
+    // preserved verbatim across copy/move/split/reverse so that a consumer can refuse a move it
+    // cannot certify. Only paths whose surface carried a *single* proved source are tagged;
+    // ambiguous, unknown and non-bridge paths stay at 0.
+    uint64_t bridge_source_key = 0;
 
     ExtrusionPath() : mm3_per_mm(-1), width(-1), height(-1), m_role(erNone), m_no_extrusion(false) {}
     ExtrusionPath(ExtrusionRole role) : mm3_per_mm(-1), width(-1), height(-1), m_role(role), m_no_extrusion(false) {}
@@ -193,6 +222,8 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -206,6 +237,8 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -219,6 +252,8 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -232,6 +267,8 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , wall_span_key(rhs.wall_span_key)
+        , bridge_source_key(rhs.bridge_source_key)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -246,6 +283,8 @@ public:
         this->height = rhs.height;
         this->smooth_speed = rhs.smooth_speed;
         this->z_contoured = rhs.z_contoured;
+        this->wall_span_key = rhs.wall_span_key;
+        this->bridge_source_key = rhs.bridge_source_key;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
         this->polyline = rhs.polyline;
@@ -260,6 +299,8 @@ public:
         this->height = rhs.height;
         this->smooth_speed = rhs.smooth_speed;
         this->z_contoured = rhs.z_contoured;
+        this->wall_span_key = rhs.wall_span_key;
+        this->bridge_source_key = rhs.bridge_source_key;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
         this->polyline = std::move(rhs.polyline);
@@ -395,21 +436,23 @@ public:
     ExtrusionPaths paths;
 
     ExtrusionMultiPath() {}
-    ExtrusionMultiPath(const ExtrusionMultiPath &rhs) : paths(rhs.paths), m_can_reverse(rhs.m_can_reverse) {}
-    ExtrusionMultiPath(ExtrusionMultiPath &&rhs) : paths(std::move(rhs.paths)), m_can_reverse(rhs.m_can_reverse) {}
+    ExtrusionMultiPath(const ExtrusionMultiPath &rhs) : ExtrusionEntity(rhs), paths(rhs.paths), m_can_reverse(rhs.m_can_reverse) {}
+    ExtrusionMultiPath(ExtrusionMultiPath &&rhs) : ExtrusionEntity(rhs), paths(std::move(rhs.paths)), m_can_reverse(rhs.m_can_reverse) {}
     ExtrusionMultiPath(const ExtrusionPaths &paths) : paths(paths) {}
     ExtrusionMultiPath(const ExtrusionPath &path) {this->paths.push_back(path); m_can_reverse = path.can_reverse(); }
 
     ExtrusionMultiPath &operator=(const ExtrusionMultiPath &rhs)
     {
-        this->paths   = rhs.paths;
-        m_can_reverse = rhs.m_can_reverse;
+        this->paths     = rhs.paths;
+        m_can_reverse   = rhs.m_can_reverse;
+        this->inset_idx = rhs.inset_idx;
         return *this;
     }
     ExtrusionMultiPath &operator=(ExtrusionMultiPath &&rhs)
     {
-        this->paths   = std::move(rhs.paths);
-        m_can_reverse = rhs.m_can_reverse;
+        this->paths     = std::move(rhs.paths);
+        m_can_reverse   = rhs.m_can_reverse;
+        this->inset_idx = rhs.inset_idx;
         return *this;
     }
 
@@ -464,6 +507,13 @@ public:
     // nothing to lean on until this layer is bridged, so the G-code writer holds it back until the
     // infill is down. See defer_unsupported_loops() in PerimeterGenerator.cpp.
     bool print_after_infill = false;
+    // ORCA: The centerline of this loop before surface texturing (fuzzy skin), or null. The perimeter generator sets
+    // it on an external loop whose points the texture changed; Precise Seam reconstructs the model surface from it.
+    // Copying, moving, reversing or turning the start of the same geometry keeps it, and so does simplifying or
+    // arc fitting the paths: that is still the same textured loop. Giving the loop other geometry must reset it.
+    // Kept whether or not Precise Seam is used, since adding its helpers does not regenerate perimeters. The
+    // storage could be optimized later.
+    std::shared_ptr<const Polygon> untextured;
 
     ExtrusionLoop(ExtrusionLoopRole role = elrDefault) : m_loop_role(role) {}
     ExtrusionLoop(const ExtrusionPaths &paths, ExtrusionLoopRole role = elrDefault) : paths(paths), m_loop_role(role) {}
@@ -546,6 +596,14 @@ public:
 private:
     ExtrusionLoopRole m_loop_role;
 };
+
+// Orca: A fully overhanging outer loop has no outer wall paths but keeps inset index 0. Not the negation of
+// is_inner_wall(), which goes by the first path while the inset index is unset.
+inline bool is_outer_wall(const ExtrusionLoop &loop)
+{
+    return loop.inset_idx == 0 ||
+           std::any_of(loop.paths.begin(), loop.paths.end(), [](const ExtrusionPath &path) { return path.role() == erExternalPerimeter; });
+}
 
 class ExtrusionLoopSloped : public ExtrusionLoop
 {

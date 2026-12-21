@@ -9,6 +9,7 @@
 #include "Print.hpp"
 #include "BeltTransform.hpp"
 #include "FilamentMixer.hpp"
+#include "MachineTopology.hpp"
 #include "Slicing.hpp"
 #include "libslic3r.h"
 #include "PrintConfig.hpp"
@@ -18,7 +19,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <boost/log/trivial.hpp>
+#include <boost/format.hpp>
 #include <cassert>
 #include <cfloat>
 #include <utility>
@@ -27,12 +30,14 @@
 #include <initializer_list>
 #include <iterator>
 #include <set>
+#include <string>
 #include <cstdlib>
 #include <functional>
 #include <memory>
 #include <unordered_set>
 #include <unordered_map>
 #include <mutex>
+#include "FilamentGroupUtils.hpp"
 #include "MultiNozzleUtils.hpp"
 #include "ObjectID.hpp"
 #include "PlaceholderParser.hpp"
@@ -120,6 +125,9 @@ static inline void model_volume_list_copy_configs(ModelObject &model_object_dst,
         mv_dst.mmu_segmentation_facets.assign(mv_src.mmu_segmentation_facets);
         assert(mv_dst.fuzzy_skin_facets.id() == mv_src.fuzzy_skin_facets.id());
         mv_dst.fuzzy_skin_facets.assign(mv_src.fuzzy_skin_facets);
+        assert(mv_dst.painted_modifier_facets.id() == mv_src.painted_modifier_facets.id());
+        mv_dst.painted_modifier_facets.assign(mv_src.painted_modifier_facets);
+        mv_dst.painted_modifier_depth = mv_src.painted_modifier_depth;
         //FIXME what to do with the materials?
         // mv_dst.m_material_id = mv_src.m_material_id;
         ++ i_src;
@@ -243,6 +251,109 @@ static bool layer_height_ranges_equal(const t_layer_config_ranges &lr1, const t_
             std::abs(kvp1.first.second - kvp2.first.second) > EPSILON ||
             (check_layer_height && std::abs(kvp1.second.option("layer_height")->getFloat() - kvp2.second.option("layer_height")->getFloat()) > EPSILON))
             return false;
+    }
+    return true;
+}
+
+// The ModelObject `id` names in `model`, or nullptr. Objects are matched by ID rather than by
+// position, because apply() reorders the shared model when another plate's object comes or goes.
+static const ModelObject* find_model_object_by_id(const Model &model, const ObjectID &id)
+{
+    for (const ModelObject *object : model.objects)
+        if (object->id() == id)
+            return object;
+    return nullptr;
+}
+
+// Whether `model` still describes the same printable input as `applied` - the snapshot apply()
+// keeps of the model it last sliced - for the objects `sliced_object_ids` names, which are the
+// objects this print's result was produced from. A released print has no PrintObjects left, so the
+// rebuild in step 4 cannot tell "nothing changed, this is the release coming back" from "the model
+// moved": every step it would invalidate is already invalid and every PrintObject it would compare
+// is gone. The caller uses this to prove the former before it keeps a plate's G-code result.
+// Only this print's objects are compared. apply() is handed the shared model of the whole project,
+// so another plate's object moving or losing a volume is not a change to this plate's G-code; a
+// comparison over all objects would invalidate every finished plate after any edit anywhere.
+// It is deliberately conservative: it compares what apply() compares (object config, layer
+// profile and ranges, origin, the four painted-data sets, brim points, volumes, instances) plus the
+// mesh identity, which a copy shares, so a replaced mesh is caught; anything it cannot compare
+// counts as changed. A false "changed" only costs a re-slice, a false "unchanged" would keep a
+// result that no longer describes the plate.
+static bool model_inputs_unchanged(const Model &applied, const Model &model, const std::vector<ObjectID> &sliced_object_ids)
+{
+    if (applied.id() != model.id())
+        return false;
+    // A released print without a recorded object set is not provably unchanged.
+    if (sliced_object_ids.empty())
+        return false;
+    // Only this plate's custom G-codes reach the print: apply() copies the entry of the plate it
+    // is applied for and leaves the other plates' entries alone.
+    {
+        const auto it_applied = applied.plates_custom_gcodes.find(model.curr_plate_index);
+        const auto it_model   = model.plates_custom_gcodes.find(model.curr_plate_index);
+        const bool has_applied = it_applied != applied.plates_custom_gcodes.end();
+        const bool has_model   = it_model != model.plates_custom_gcodes.end();
+        if (has_applied != has_model)
+            return false;
+        if (has_applied && it_applied->second != it_model->second)
+            return false;
+    }
+    for (const ObjectID &object_id : sliced_object_ids) {
+        const ModelObject *pa = find_model_object_by_id(applied, object_id);
+        const ModelObject *pb = find_model_object_by_id(model, object_id);
+        // An object this plate's result was produced from is gone from one of the two models: the
+        // result cannot describe the plate any more.
+        if (pa == nullptr || pb == nullptr)
+            return false;
+        const ModelObject &a = *pa;
+        const ModelObject &b = *pb;
+        if (! a.config.timestamp_matches(b.config))
+            return false;
+        if (! a.layer_height_profile.timestamp_matches(b.layer_height_profile))
+            return false;
+        if (! layer_height_ranges_equal(a.layer_config_ranges, b.layer_config_ranges, b.layer_height_profile.empty()))
+            return false;
+        if (! a.origin_translation.isApprox(b.origin_translation))
+            return false;
+        // The volumes first, and one by one: the four painted-data helpers below call
+        // model_property_changed(), which asserts that the volume lists match. Comparing the whole
+        // lists here also covers model_volume_list_changed() for every volume type apply() filters
+        // on (model parts, modifiers, supports, precise seam), so the assert holds.
+        if (a.volumes.size() != b.volumes.size() || a.instances.size() != b.instances.size())
+            return false;
+        for (size_t j = 0; j < a.volumes.size(); ++j) {
+            const ModelVolume &va = *a.volumes[j];
+            const ModelVolume &vb = *b.volumes[j];
+            if (va.id() != vb.id() || va.type() != vb.type())
+                return false;
+            if (! va.config.timestamp_matches(vb.config))
+                return false;
+            if (! va.get_matrix().isApprox(vb.get_matrix()))
+                return false;
+            // Copies share the mesh, so a replaced mesh is a different pointer. A mesh edited in
+            // place keeps it - the same blind spot model_volume_list_changed() has, which compares
+            // ids and matrices rather than the triangles.
+            if (va.mesh_ptr() != vb.mesh_ptr())
+                return false;
+        }
+        // The painted data does not live in the mesh, the volume config or the volumes' matrices,
+        // so nothing above can see it. apply() invalidates a step for each of these four sets, and
+        // each of them changes the exported G-code: supports, per-facet filament (colours), fuzzy
+        // skin and seam placement. They are pairwise independent TriangleSelectors.
+        if (model_custom_supports_data_changed(a, b) ||
+            model_mmu_segmentation_data_changed(a, b) ||
+            model_fuzzy_skin_data_changed(a, b) ||
+            model_custom_seam_data_changed(a, b) ||
+            model_brim_points_data_changed(a, b))
+            return false;
+        for (size_t j = 0; j < a.instances.size(); ++j) {
+            const ModelInstance &ia = *a.instances[j];
+            const ModelInstance &ib = *b.instances[j];
+            if (ia.id() != ib.id() || ia.printable != ib.printable)
+                return false;
+            if (! ia.get_transformation().get_matrix().isApprox(ib.get_transformation().get_matrix()))
+                return false;
+        }
     }
     return true;
 }
@@ -426,10 +537,12 @@ public:
     };
 
     LayerRanges() = default;
-    LayerRanges(const t_layer_config_ranges &in) { this->assign(in); }
+    LayerRanges(const t_layer_config_ranges &in, double shrinkage_compensation_z) { this->assign(in, shrinkage_compensation_z); }
 
     // Convert input config ranges into continuous non-overlapping sorted vector of intervals and their configs.
-    void assign(const t_layer_config_ranges &in) {
+    // The input ranges are uncompensated print heights, the intervals are scaled by the Z shrinkage compensation
+    // like the PrintObject trafo the regions are generated in.
+    void assign(const t_layer_config_ranges &in, double shrinkage_compensation_z) {
         m_ranges.clear();
         m_ranges.reserve(in.size());
         // Input ranges are sorted lexicographically. First range trims the other ranges.
@@ -453,6 +566,11 @@ public:
             m_ranges.back().layer_height_range.second = DBL_MAX;
         else
             m_ranges.push_back({ t_layer_height_range(m_ranges.back().layer_height_range.second, DBL_MAX) });
+        for (LayerRange &range : m_ranges) {
+            range.layer_height_range.first *= shrinkage_compensation_z;
+            if (range.layer_height_range.second != DBL_MAX)
+                range.layer_height_range.second *= shrinkage_compensation_z;
+        }
     }
 
     const DynamicPrintConfig* config(const t_layer_height_range &range) const {
@@ -615,7 +733,8 @@ private:
 static inline bool model_volume_solid_or_modifier(const ModelVolume &mv)
 {
     ModelVolumeType type = mv.type();
-    return type == ModelVolumeType::MODEL_PART || type == ModelVolumeType::NEGATIVE_VOLUME || type == ModelVolumeType::PARAMETER_MODIFIER;
+    return type == ModelVolumeType::MODEL_PART || type == ModelVolumeType::NEGATIVE_VOLUME || type == ModelVolumeType::PARAMETER_MODIFIER ||
+           type == ModelVolumeType::PAINTED_MODIFIER;
 }
 
 static inline Transform3f trafo_for_bbox(const Transform3d &object_trafo, const Transform3d &volume_trafo)
@@ -833,10 +952,10 @@ bool verify_update_print_object_regions(
         // Remember whether a given modifier ModelVolume was visited already.
         auto it_model_volume_modifier_last = model_volumes.end();
         for (PrintObjectRegions::VolumeRegion &region : layer_range.volume_regions)
-            if (region.model_volume->is_model_part() || region.model_volume->is_modifier()) {
+            if (region.model_volume->is_model_part() || region.model_volume->is_region_modifier()) {
                 auto it_model_volume = lower_bound_by_predicate(model_volumes.begin(), model_volumes.end(), [&region](const ModelVolume *l){ return l->id() < region.model_volume->id(); });
                 assert(it_model_volume != model_volumes.end() && (*it_model_volume)->id() == region.model_volume->id());
-                if (region.model_volume->is_modifier() && it_model_volume != it_model_volume_modifier_last) {
+                if (region.model_volume->is_region_modifier() && it_model_volume != it_model_volume_modifier_last) {
                     // A modifier ModelVolume is visited for the first time.
                     // A visited modifier may not have had parent volume_regions created overlapping with some model parts or modifiers,
                     // if the visited modifier did not modify their properties. Now the visited modifier's configuration may have changed,
@@ -848,7 +967,7 @@ bool verify_update_print_object_regions(
                     for (int parent_region_id = next_region_id - 1; parent_region_id >= 0; -- parent_region_id) {
                         const PrintObjectRegions::VolumeRegion &parent_region = layer_range.volume_regions[parent_region_id];
                         assert(parent_region.model_volume != region.model_volume);
-                        if (parent_region.model_volume->is_model_part() || parent_region.model_volume->is_modifier()) {
+                        if (parent_region.model_volume->is_model_part() || parent_region.model_volume->is_region_modifier()) {
                             // volume_regions are produced in decreasing order of parent volume_regions ids.
                             // Some regions may not have been generated the last time by generate_print_object_regions().
                             assert(next_region_id == int(layer_range.volume_regions.size()) ||
@@ -1062,6 +1181,12 @@ static PrintObjectRegions* generate_print_object_regions(
     all_regions.clear();
 
     bool reuse_old = print_object_regions_old && !print_object_regions_old->layer_ranges.empty();
+    if (reuse_old && ! std::equal(model_layer_ranges.begin(), model_layer_ranges.end(), layer_ranges_regions.begin(), layer_ranges_regions.end(),
+            [](const LayerRanges::LayerRange &range, const PrintObjectRegions::LayerRangeRegions &r) { return range.layer_height_range == r.layer_height_range; })) {
+        // The ranges carry the Z shrinkage compensation, which may have changed together with the volumes.
+        out->clear();
+        reuse_old = false;
+    }
 
     if (reuse_old) {
         // Reuse old bounding boxes of some ModelVolumes and their ranges.
@@ -1171,14 +1296,14 @@ static PrintObjectRegions* generate_print_object_regions(
                         // Add a negative (subtractor) volume. Such volume has neither region nor parent volume assigned.
                         layer_range.volume_regions.push_back({ &volume, -1, nullptr, bbox });
                     } else {
-                        assert(volume.is_modifier());
+                        assert(volume.is_region_modifier());
                         // Modifiers may be chained one over the other. Check for overlap, merge DynamicPrintConfigs.
                         bool added = false;
                         int  parent_model_part_id = -1;
                         for (int parent_region_id = int(layer_range.volume_regions.size()) - 1; parent_region_id >= 0; -- parent_region_id) {
                             const PrintObjectRegions::VolumeRegion &parent_region = layer_range.volume_regions[parent_region_id];
                             const ModelVolume                      &parent_volume = *parent_region.model_volume;
-                            if (parent_volume.is_model_part() || parent_volume.is_modifier())
+                            if (parent_volume.is_model_part() || parent_volume.is_region_modifier())
                                 if (PrintObjectRegions::BoundingBox parent_bbox = find_modifier_volume_extents(layer_range, parent_region_id); parent_bbox.intersects(*bbox)) {
                                     // Only create new region for a modifier, which actually modifies config of it's parent.
                                     if (PrintRegionConfig config = region_config_from_model_volume(parent_region.region->config(), nullptr, volume, num_extruders, variant_index);
@@ -1203,7 +1328,7 @@ static PrintObjectRegions* generate_print_object_regions(
         for (unsigned int painted_extruder_id : painting_extruders)
             for (int parent_region_id = 0; parent_region_id < int(layer_range.volume_regions.size()); ++ parent_region_id)
                 if (const PrintObjectRegions::VolumeRegion &parent_region = layer_range.volume_regions[parent_region_id];
-                    parent_region.model_volume->is_model_part() || parent_region.model_volume->is_modifier()) {
+                    parent_region.model_volume->is_model_part() || parent_region.model_volume->is_region_modifier()) {
                     PrintRegionConfig cfg = parent_region.region->config();
                     cfg.outer_wall_filament_id.value = painted_extruder_id;
                     cfg.inner_wall_filament_id.value = painted_extruder_id;
@@ -1227,7 +1352,7 @@ static PrintObjectRegions* generate_print_object_regions(
             // FuzzySkinPaintedRegion can override different parts of the Layer than PaintedRegions,
             // so FuzzySkinPaintedRegion has to point to both VolumeRegion and PaintedRegion.
             for (int parent_volume_region_id = 0; parent_volume_region_id < int(layer_range.volume_regions.size()); ++parent_volume_region_id) {
-                if (const PrintObjectRegions::VolumeRegion &parent_volume_region = layer_range.volume_regions[parent_volume_region_id]; parent_volume_region.model_volume->is_model_part() || parent_volume_region.model_volume->is_modifier()) {
+                if (const PrintObjectRegions::VolumeRegion &parent_volume_region = layer_range.volume_regions[parent_volume_region_id]; parent_volume_region.model_volume->is_model_part() || parent_volume_region.model_volume->is_region_modifier()) {
                     PrintRegionConfig cfg = parent_volume_region.region->config();
                     if (cfg.fuzzy_skin.value != FuzzySkinType::Disabled_fuzzy) cfg.fuzzy_skin.value = FuzzySkinType::All;
                     layer_range.fuzzy_skin_painted_regions.push_back({FuzzySkinParentType::VolumeRegion, parent_volume_region_id, get_create_region(std::move(cfg))});
@@ -1296,8 +1421,13 @@ void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int>
     for (const ModelObject *model_object : m_model.objects) {
         if (std::none_of(model_object->instances.begin(), model_object->instances.end(), [](const ModelInstance *mi) { return mi->is_printable(); }))
             continue;
+        const PrintObjectConfig object_config = PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, variant_index);
+        if (PrintObject::has_support_material(object_config))
+            append_support_extruders(object_config, (unsigned int)num_extruders, extruders);
+        if (append_painted_everywhere_extruders(object_config, *model_object, extruders))
+            continue;
         std::vector<const ModelVolume*> modifiers;
-        std::copy_if(model_object->volumes.begin(), model_object->volumes.end(), std::back_inserter(modifiers), [](const ModelVolume *mv) { return mv->is_modifier(); });
+        std::copy_if(model_object->volumes.begin(), model_object->volumes.end(), std::back_inserter(modifiers), [](const ModelVolume *mv) { return mv->is_region_modifier(); });
         for (const ModelVolume *part : model_object->volumes) {
             if (! part->is_model_part())
                 continue;
@@ -1311,9 +1441,6 @@ void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int>
             }
         }
         append_model_object_extruders(*model_object, extruders);
-        const PrintObjectConfig object_config = PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, variant_index);
-        if (PrintObject::has_support_material(object_config))
-            append_support_extruders(object_config, (unsigned int)num_extruders, extruders);
     }
     this->append_tool_change_extruders(extruders);
     // A mixed slot prints with its physical components.
@@ -1332,6 +1459,44 @@ void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int>
         set_compensation(extruders.front());
 }
 
+// The released marker of a print whose slicing state is gone is what makes the next apply() read
+// its rebuild as that release coming back rather than as a change. apply() consumes it before the
+// rebuild, and the rebuild is where a memory-short run fails: PrintObjects, their configs and their
+// regions are all allocated there. A marker that says "live" in front of an empty or half rebuilt
+// object list is a state no later apply() can tell from a changed model, so it reports the plate's
+// finished result as invalidated and nothing records the release again. Restoring the marker on the
+// way out leaves the print as the release left it, which is what the state still is; the exception
+// itself is left to propagate.
+class ScopedReleasedStateRestore
+{
+public:
+    // `armed` is the release this apply() consumed and proved to be coming back: a print that was
+    // not released has nothing to restore, and neither does a change that arrived while it was
+    // released, because apply() has then already rewritten the snapshot that proof was made
+    // against. A normal apply() failing in the middle must not turn the print into a released one.
+    ScopedReleasedStateRestore(std::atomic<bool> &released, bool armed) : m_released(released), m_armed(armed) {}
+    ScopedReleasedStateRestore(const ScopedReleasedStateRestore&) = delete;
+    ScopedReleasedStateRestore& operator=(const ScopedReleasedStateRestore&) = delete;
+    // Plain member data on purpose: arming this guard must not allocate, because it is armed to make
+    // a failed allocation survivable.
+    ~ScopedReleasedStateRestore()
+    {
+        if (m_armed)
+            // Pairs with the acquire loads of used_filaments_for_normalize() and
+            // num_object_instances_for_normalize(). Not an exchange: apply() is the only place that clears
+            // this flag, and it is the call unwinding here.
+            m_released.store(true, std::memory_order_release);
+    }
+    // Step 4 gave every rebuilt PrintObject its regions - or the rebuild turned out to reproduce a
+    // different object set than the release recorded: the state is live again, so the marker stays
+    // consumed exactly as it does for any other apply() from here on.
+    void disarm() { m_armed = false; }
+
+private:
+    std::atomic<bool> &m_released;
+    bool               m_armed;
+};
+
 Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_config, bool extruder_applied)
 {
 #ifdef _DEBUG
@@ -1346,7 +1511,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 	new_full_config.option("printer_settings_id",          true);
 
     // BBS
-    std::vector <unsigned int> used_filaments = this->extruders(true);
+    // Not this->extruders() directly: a released print has no PrintObject left to derive this from
+    // and the release recorded what the slice used. See used_filaments_for_normalize().
+    std::vector <unsigned int> used_filaments = this->used_filaments_for_normalize();
     std::unordered_set <unsigned int> used_filament_set(used_filaments.begin(), used_filaments.end());
 
     // A mixed slot is virtual: the filaments actually consumed are its components, so add them
@@ -1362,7 +1529,17 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 
     //new_full_config.normalize_fdm(used_filaments);
     new_full_config.normalize_fdm_1();
-    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(objects().size(), used_filaments.size());
+    // Orca: used_filaments and objects() still describe the previous model. The check after the
+    // region update normalizes this copy again by the current ones.
+    DynamicPrintConfig unnormalized_config = new_full_config;
+    // Upstream #17918: normalize_fdm_2() derives the prime-tower decisions from the printable
+    // instance count, not the object count - print-by-object copies of one multicolor object kept
+    // a tower Prepare no longer shows. Not num_object_instances() alone, though: a released print
+    // has no PrintObject left to count, and reading the live list while a release may be
+    // running would race it - the state is checked first, and the release recorded the same
+    // printable-instance unit the live count uses. See num_object_instances_for_normalize().
+    int object_count = (int)this->num_object_instances_for_normalize();
+    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(object_count, (int)used_filaments.size());
     if (changed_keys.size() > 0) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got changed_keys, size=%1%")%changed_keys.size();
         for (int i = 0; i < changed_keys.size(); i++)
@@ -1405,6 +1582,30 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", has_scarf_joint_seam:" << has_scarf_joint_seam;
     }
 
+    // A plate's filament maps can be longer than the filament list after a printer switch removes filaments.
+    if (const auto* diameter_opt = new_full_config.option<ConfigOptionFloats>("filament_diameter"); diameter_opt && !diameter_opt->values.empty())
+        for (const char* key : {"filament_map", "filament_volume_map", "filament_nozzle_map"})
+            if (auto* map_opt = new_full_config.option<ConfigOptionInts>(key); map_opt && map_opt->values.size() > diameter_opt->values.size())
+                map_opt->values.resize(diameter_opt->values.size());
+
+    // A value outside [1, nozzle count] means nozzle 1. Normalize it here so the slicing engine
+    // (Extruder::extruder_id(), the machine envelope, the variant expansion and the snapshot below)
+    // only sees in-range values. This works on this print's copy of the config; readers of the
+    // plate/project config are not changed.
+    if (auto* filament_map_opt = new_full_config.option<ConfigOptionInts>("filament_map")) {
+        const auto* nozzle_diameter_opt = new_full_config.option<ConfigOptionFloats>("nozzle_diameter");
+        const int   nozzle_count        = nozzle_diameter_opt ? std::max(1, static_cast<int>(nozzle_diameter_opt->values.size())) : 1;
+        bool        out_of_range        = false;
+        for (int& nozzle : filament_map_opt->values)
+            if (nozzle < 1 || nozzle > nozzle_count) {
+                nozzle       = 1;
+                out_of_range = true;
+            }
+        if (out_of_range)
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": filament_map names a nozzle outside 1.." << nozzle_count
+                                     << ", using nozzle 1 for those filaments";
+    }
+
     //apply extruder related values
     std::vector<int> print_variant_index;
     std::vector<std::vector<NozzleVolumeType>> nozzle_volume_types;
@@ -1413,6 +1614,17 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // Filled only when the filament arrays are rebuilt from a persisted selector result below;
     // print_config_diffs then keys the retract overrides per expanded slot.
     std::vector<int> dynamic_slot_indices;
+
+    // The expansion below reads these through get_at(), so none may be empty.
+    new_full_config.size_empty_expansion_inputs();
+
+    // The readers cut one filaments x filaments block per nozzle out of the flush matrix without checking its shape.
+    if (const t_config_option_keys repaired = new_full_config.size_flush_volumes_matrix(); !repaired.empty()) {
+        std::string keys;
+        for (const std::string &key : repaired)
+            keys += (keys.empty() ? "" : ", ") + key;
+        BOOST_LOG_TRIVIAL(warning) << "The flush volumes did not match the printer's nozzles and the project's filaments; resized: " << keys;
+    }
 
     different_extruder = new_full_config.support_different_extruders(extruder_count);
     extruder_volume_type_count = new_full_config.get_extruder_nozzle_volume_count(extruder_count, nozzle_volume_types);
@@ -1490,6 +1702,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
     }
 
+    // Orca: variant expansion has run, so all per-N counts are final - enforce here.
+    new_full_config.enforce_cardinality();
+
     auto opt_filament_map = new_full_config.option<ConfigOptionInts>("filament_map");
     std::vector<int> filament_maps = opt_filament_map ? opt_filament_map->values : std::vector<int>();
 
@@ -1518,7 +1733,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         if (is_auto_filament_map_mode(map_mode)) {
             if (print_diff_set.find("filament_map") != print_diff_set.end()) {
                 print_diff_set.erase("filament_map");
-                //full_config_diff.erase("filament_map");
+                full_config_diff.erase(std::remove(full_config_diff.begin(), full_config_diff.end(), "filament_map"), full_config_diff.end());
                 ConfigOptionInts* old_opt = m_full_print_config.option<ConfigOptionInts>("filament_map", true);
                 ConfigOptionInts* new_opt = new_full_config.option<ConfigOptionInts>("filament_map", true);
                 old_opt->set(new_opt);
@@ -1526,7 +1741,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             }
             if (print_diff_set.find("filament_volume_map") != print_diff_set.end()) {
                 print_diff_set.erase("filament_volume_map");
-                //full_config_diff.erase("filament_volume_map");
+                full_config_diff.erase(std::remove(full_config_diff.begin(), full_config_diff.end(), "filament_volume_map"), full_config_diff.end());
                 ConfigOptionInts* old_opt = m_full_print_config.option<ConfigOptionInts>("filament_volume_map", true);
                 ConfigOptionInts* new_opt = new_full_config.option<ConfigOptionInts>("filament_volume_map", true);
                 old_opt->set(new_opt);
@@ -1534,7 +1749,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             }
             if (print_diff_set.find("filament_nozzle_map") != print_diff_set.end()) {
                 print_diff_set.erase("filament_nozzle_map");
-                //full_config_diff.erase("filament_nozzle_map");
+                full_config_diff.erase(std::remove(full_config_diff.begin(), full_config_diff.end(), "filament_nozzle_map"), full_config_diff.end());
                 ConfigOptionInts* old_opt = m_full_print_config.option<ConfigOptionInts>("filament_nozzle_map", true);
                 ConfigOptionInts* new_opt = new_full_config.option<ConfigOptionInts>("filament_nozzle_map", true);
                 old_opt->set(new_opt);
@@ -1546,6 +1761,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             if (map_mode == fmmManual) {
                 // filament_nozzle_map is an engine output, not a GUI input, in manual mode
                 print_diff_set.erase("filament_nozzle_map");
+                full_config_diff.erase(std::remove(full_config_diff.begin(), full_config_diff.end(), "filament_nozzle_map"), full_config_diff.end());
             }
             std::vector<int> old_filament_map = m_config.filament_map.values;
             std::vector<int> new_filament_map = new_full_config.option<ConfigOptionInts>("filament_map", true)->values;
@@ -1623,6 +1839,34 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         m_config.filament_map_2.values[index] = slot_index >= 0 ? slot_index : filament_maps[index] - 1;
     }
 
+    // Consumed here: apply() is what rebuilds a released print, and the rebuild below is that
+    // release coming back rather than a change. See released_unchanged. Atomic, because a release
+    // of this print may be running on another thread than the one calling apply().
+    const bool released_state = m_slicing_state_released.exchange(false);
+    // Whether the inputs are still the ones this print's result was produced from. A released print
+    // has no PrintObjects, so the rebuild in step 4 cannot tell that apart from a real change: every
+    // step it would invalidate is already invalid (release invalidated them all) and every
+    // PrintObject it would compare is gone along with the per-object config and instance
+    // comparisons of steps 1-3. Prove it here, against the snapshot apply() keeps, before step 1
+    // starts rewriting that snapshot. The four config diffs are print-level (this print's config,
+    // its defaults and this plate's custom G-codes); the objects are filtered to the ones this
+    // print's result was produced from, so another plate's edit does not count here.
+    const bool released_unchanged = released_state &&
+        full_config_diff.empty() && print_diff.empty() && object_diff.empty() && region_diff.empty() &&
+        model_inputs_unchanged(m_model, model, m_sliced_model_object_ids);
+    // Armed after the proof above and before step 1 allocates: from here until step 4 has rebuilt
+    // the objects, the state the marker vouches for is gone, so a failure in between has to leave
+    // the marker set again. See ScopedReleasedStateRestore; disarmed at the end of step 4, or as
+    // soon as the rebuild turns out not to reproduce the object set the release recorded.
+    // Only a release this apply() proved to be coming back is restored. If the inputs moved while
+    // released, the steps below rewrite the very snapshot that proof is made against (m_config,
+    // m_model, the sliced object ids), so restoring the marker over that advanced snapshot would
+    // let the next apply() read the real change as unchanged and keep the plate's stale G-code
+    // file marked ready. That case keeps the conservative outcome instead: the export step stays
+    // invalidated and the plate is resliced.
+    ScopedReleasedStateRestore released_state_restore(
+        m_slicing_state_released, released_state && released_unchanged);
+
     // Do not use the ApplyStatus as we will use the max function when updating apply_status.
     unsigned int apply_status = APPLY_STATUS_UNCHANGED;
     auto update_apply_status = [&apply_status](bool invalidated)
@@ -1633,8 +1877,38 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got print_diff %1%, object_diff %2%, region_diff %3%, set status to APPLY_STATUS_CHANGED")%print_diff.size() %object_diff.size() %region_diff.size();
     }
 
-    // Grab the lock for the Print / PrintObject milestones.
-	std::scoped_lock<std::mutex> lock(this->state_mutex());
+    // Grab the lock for the Print / PrintObject milestones. unique_lock rather than scoped_lock:
+    // the released-print path below marks the export step done at the end, and that has to happen
+    // with this lock released, as the step state takes it again.
+	std::unique_lock<std::mutex> lock(this->state_mutex());
+
+    // The device-owned AMS inventory, reported capabilities and the keys the static PrintConfig lacks feed filament
+    // grouping, so a change to any of them invalidates the grouping steps.
+    bool device_state_changed = false;
+    for (const char *key : {"has_filament_switcher", "default_nozzle_volume_type", "ams_nozzle_idx"})
+        device_state_changed |= std::find(full_config_diff.begin(), full_config_diff.end(), key) != full_config_diff.end();
+    if (m_extruder_filament_info_pending) {
+        device_state_changed |= FilamentGroupUtils::machine_filaments_changed(m_extruder_filament_info, m_pending_extruder_filament_info);
+        m_extruder_filament_info = std::move(m_pending_extruder_filament_info);
+        m_extruder_filament_info_pending = false;
+    }
+    if (m_reported_capabilities_pending) {
+        if (!(m_reported_capabilities == m_pending_reported_capabilities)) {
+            device_state_changed = true;
+            m_reported_capabilities = std::move(m_pending_reported_capabilities);
+            m_reports_capabilities  = m_reported_capabilities.has_value();
+            m_takes_filament_mapping = m_reported_capabilities && m_reported_capabilities->takes_filament_mapping;
+        }
+        m_reported_capabilities_pending = false;
+    }
+    if (device_state_changed) {
+        // Both steps are attempted on purpose, and the status escalates only when one was actually
+        // taken back, so a print that is already invalid stays UNCHANGED.
+        const bool wipe_tower_invalidated = this->invalidate_step(psWipeTower);
+        const bool skirt_brim_invalidated = this->invalidate_step(psSkirtBrim);
+        if (wipe_tower_invalidated || skirt_brim_invalidated)
+            update_apply_status(true);
+    }
 
     // The following call may stop the background processing.
     if (! print_diff.empty())
@@ -1686,6 +1960,21 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         m_config.apply_only(new_full_config, print_diff, true);
         m_config.apply(filament_overrides);
     }
+
+    // Slicing reads the hardware from the topology, so it is built from the config apply has just installed. A slice
+    // that nothing here invalidated may still be reading the old one, so a changed topology is swapped in whole.
+    auto topology = std::make_shared<const MachineTopology>(
+        describe_topology(m_config, m_full_print_config, m_reported_capabilities ? &*m_reported_capabilities : nullptr));
+    if (!(*topology == *this->topology()))
+        std::atomic_store(&m_topology, std::shared_ptr<const MachineTopology>(std::move(topology)));
+
+    // Whether filament_map assigns the tools decides which nozzle prints a filament, so an object that has started
+    // slicing is sliced again when that answer changes.
+    if (this->filament_map_assigns_tools() != m_map_assigns_tools_sliced.load())
+        for (PrintObject *object : m_objects)
+            // Reads the step states unguarded, since apply() holds the state mutex.
+            if (object->is_step_started_unguarded(posSlice) || object->is_step_done_unguarded(posSlice))
+                update_apply_status(object->invalidate_all_steps());
 
     ModelObjectStatusDB model_object_status_db;
 
@@ -1796,7 +2085,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     PrintObjectStatusDB print_object_status_db(m_objects);
 
     // 3) Synchronize ModelObjects & PrintObjects.
-    const std::initializer_list<ModelVolumeType> solid_or_modifier_types { ModelVolumeType::MODEL_PART, ModelVolumeType::NEGATIVE_VOLUME, ModelVolumeType::PARAMETER_MODIFIER };
+    const std::initializer_list<ModelVolumeType> solid_or_modifier_types { ModelVolumeType::MODEL_PART, ModelVolumeType::NEGATIVE_VOLUME, ModelVolumeType::PARAMETER_MODIFIER,
+                                                                         ModelVolumeType::PAINTED_MODIFIER };
     const std::initializer_list<ModelVolumeType> precise_seam_types {
         ModelVolumeType::PRECISE_SEAM_CENTER, ModelVolumeType::PRECISE_SEAM_LEFT,
         ModelVolumeType::PRECISE_SEAM_RIGHT,  ModelVolumeType::PRECISE_SEAM_ENFORCED,
@@ -1816,7 +2106,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         bool solid_or_modifier_differ   = model_volume_list_changed(model_object, model_object_new, solid_or_modifier_types) ||
                                           model_mmu_segmentation_data_changed(model_object, model_object_new) ||
                                           (model_object_new.is_mm_painted() && num_extruders_changed) ||
-                                          model_fuzzy_skin_data_changed(model_object, model_object_new);
+                                          model_fuzzy_skin_data_changed(model_object, model_object_new) ||
+                                          model_painted_modifier_data_changed(model_object, model_object_new);
         bool supports_differ            = model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_BLOCKER) ||
                                           model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_ENFORCER);
         bool precise_seam_differ        = model_volume_list_changed(model_object, model_object_new, precise_seam_types);
@@ -1828,8 +2119,17 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         //assert(print_objects_range.begin() != print_objects_range.end());
         // All PrintObjects in print_objects_range shall point to the same prints_objects_regions
         if (print_objects_range.begin() != print_objects_range.end()) {
-            model_object_status.print_object_regions = print_objects_range.begin()->print_object->m_shared_regions;
-            model_object_status.print_object_regions->ref_cnt_inc();
+            // A PrintObject left behind by an apply() that failed before its region pass has no
+            // regions yet, and that rebuilt object list is what the restored release marker resumes
+            // from. There is nothing to reuse, so the status is set Invalid explicitly rather than
+            // left to the default, and the null check in step 4 generates the regions from scratch.
+            if (print_objects_range.begin()->print_object->m_shared_regions != nullptr) {
+                model_object_status.print_object_regions = print_objects_range.begin()->print_object->m_shared_regions;
+                model_object_status.print_object_regions->ref_cnt_inc();
+            } else {
+                model_object_status.print_object_regions_status =
+                    ModelObjectStatus::PrintObjectRegionsStatus::Invalid;
+            }
         }
         if (solid_or_modifier_differ || model_origin_translation_differ || layer_height_ranges_differ ||
             ! model_object.layer_height_profile.timestamp_matches(model_object_new.layer_height_profile)) {
@@ -1900,6 +2200,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             //FIXME What to do with m_material_id?
 			model_volume_list_copy_configs(model_object /* dst */, model_object_new /* src */, ModelVolumeType::MODEL_PART);
 			model_volume_list_copy_configs(model_object /* dst */, model_object_new /* src */, ModelVolumeType::PARAMETER_MODIFIER);
+			model_volume_list_copy_configs(model_object /* dst */, model_object_new /* src */, ModelVolumeType::PAINTED_MODIFIER);
 			// Synchronize Precise Seam modifier volumes
 			model_volume_list_copy_configs(model_object /* dst */, model_object_new /* src */, precise_seam_types);
             layer_height_ranges_copy_configs(model_object.layer_config_ranges /* dst */, model_object_new.layer_config_ranges /* src */);
@@ -1936,6 +2237,17 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 	        }
         }
     }
+
+    // A print whose slicing state was released has no PrintObjects left, so the rebuild in step 4
+    // invalidates every step. When the inputs were proven unchanged, that invalidation is the
+    // release coming back rather than a change to slice for: the plate's existing result still
+    // describes them and still points at its G-code file, and reporting INVALIDATED would have the
+    // callers throw that result away. A released print whose inputs did change is reported as
+    // INVALIDATED at the end of apply(), where the change is made visible even though the steps it
+    // would have invalidated were already invalid.
+    // What the steps above decided is remembered here: the release may only be excused for the
+    // invalidation the rebuild itself causes, never for one steps 1-3 already detected.
+    const unsigned int apply_status_before_rebuild = apply_status;
 
     // 4) Generate PrintObjects from ModelObjects and their instances.
     {
@@ -2052,51 +2364,32 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
     }
 
-    //BBS: check the config again
-    int new_used_filaments = this->extruders(true).size();
-    t_config_option_keys new_changed_keys = new_full_config.normalize_fdm_2(objects().size(), new_used_filaments);
-    if (new_changed_keys.size() > 0) {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got new_changed_keys, size=%1%")%new_changed_keys.size();
-        for (int i = 0; i < new_changed_keys.size(); i++)
-        {
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", i=%1%, key=%2%")%i %new_changed_keys[i];
+    // What the rebuild above produced, for a released print: the objects this plate holds now. The
+    // comparison at the top of apply() can only look at the objects it already knew about, so an
+    // object that appeared on this plate - or left it - is only visible here. A different set than
+    // the release took away means the plate's G-code does not describe what would be printed now.
+    bool released_rebuilt_same_objects = released_unchanged;
+    if (released_state) {
+        std::set<ObjectID> rebuilt_ids;
+        for (const PrintObject *object : m_objects)
+            rebuilt_ids.insert(object->model_object()->id());
+        if (released_unchanged) {
+            released_rebuilt_same_objects =
+                rebuilt_ids == std::set<ObjectID>(m_sliced_model_object_ids.begin(), m_sliced_model_object_ids.end());
+            if (! released_rebuilt_same_objects)
+                // An object came or went on this plate while it was released. The proof above looks
+                // only at the objects the release recorded, so it cannot see that difference; the
+                // snapshot below can then only hold one of the two sets. This apply() is therefore
+                // not the release coming back, and restoring the marker over the advanced snapshot
+                // would let the next apply() read that set as the released one: it would find
+                // released_rebuilt_same_objects true and mark the plate's stale G-code file ready.
+                // Disarm before the snapshot moves, so a failure in the region pass below leaves
+                // the marker consumed and the next apply() reports the change instead.
+                released_state_restore.disarm();
         }
-
-        update_apply_status(false);
-
-        // The following call may stop the background processing.
-        update_apply_status(this->invalidate_state_by_config_options(new_full_config, new_changed_keys));
-
-        update_apply_status(this->invalidate_step(psGCodeExport));
-
-        if (full_config_diff.empty()) {
-            //BBS: previous empty
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: full_config_diff previous empty, need to apply now.")%__LINE__;
-
-            m_placeholder_parser.clear_config();
-            // clear_config() wiped the constructor-set "version"; restore it for custom G-code.
-            m_placeholder_parser.set("version", std::string(SoftFever_VERSION));
-            // Set the profile aliases for the PrintBase::output_filename()
-            m_placeholder_parser.set("print_preset",              new_full_config.option("print_settings_id")->clone());
-            m_placeholder_parser.set("filament_preset",           new_full_config.option("filament_settings_id")->clone());
-            m_placeholder_parser.set("printer_preset",            new_full_config.option("printer_settings_id")->clone());
-
-            //m_placeholder_parser.apply_config(filament_overrides);
-        }
-        // It is also safe to change m_config now after this->invalidate_state_by_config_options() call.
-        m_config.apply_only(new_full_config, new_changed_keys, true);
-        // Handle changes to object config defaults
-        m_default_object_config.apply_only(new_full_config, new_changed_keys, true);
-        // Handle changes to regions config defaults
-        m_default_region_config.apply_only(new_full_config, new_changed_keys, true);
-        // Orca: keep the pre-expansion snapshot in sync with this late normalization pass.
-        // The engine map write-back rebuilds m_full_print_config from m_ori_full_print_config
-        // after slicing; a stale snapshot would resurrect the un-normalized values (e.g.
-        // enable_prime_tower on a single-filament print) in the dumped config and spuriously
-        // re-invalidate the g-code on the next apply.
-        m_ori_full_print_config.apply_only(new_full_config, new_changed_keys, true);
-        m_full_print_config = std::move(new_full_config);
-        update_filament_self_index_cache();
+        // The print's objects now match the model it just applied, so this is the set a later
+        // release has to record again anyway; keep it consistent in the meantime.
+        m_sliced_model_object_ids.assign(rebuilt_ids.begin(), rebuilt_ids.end());
     }
 
     // Per-part gradient: compute the per-slot enable bit vector once for this Print::apply pass.
@@ -2204,10 +2497,12 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         if (print_object_regions == nullptr || model_object_status.print_object_regions_status != ModelObjectStatus::PrintObjectRegionsStatus::Valid) {
             // Layer ranges with their associated configurations. Remove overlaps between the ranges
             // and create the regions from scratch.
+            // A belt printer slices in the rotated frame, which the ranges do not follow (see slices_to_regions()),
+            // so they stay as they are there.
             print_object_regions = generate_print_object_regions(
                 print_object_regions,
                 print_object.model_object()->volumes,
-                LayerRanges(print_object.model_object()->layer_config_ranges),
+                LayerRanges(print_object.model_object()->layer_config_ranges, m_config.belt_printer.value ? 1. : this->shrinkage_compensation().z()),
                 m_default_region_config,
                 model_object_status.print_instances.front().trafo,
                 num_extruders ,
@@ -2226,6 +2521,11 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             }
         it_print_object = it_print_object_end;
     }
+
+    // Every PrintObject in m_objects has its regions now, so this print's slicing state is rebuilt
+    // and live: a failure from here on leaves a state apply() can continue from, and the marker
+    // stays consumed.
+    released_state_restore.disarm();
 
     if (print_regions_reshuffled) {
         // Update Print::m_print_regions from objects.
@@ -2247,6 +2547,71 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             }
     }
 
+    //BBS: check the config again
+    // Step 4 rebuilt this print's objects, so both inputs are derived from them again - apply()
+    // consumed the release flag before the rebuild. Read through the accessors anyway, as the
+    // first pass above does: this is the normalization whose config a later release records.
+    // Same printable-instance unit as the first pass (upstream #17918), through the same
+    // state-checked accessor.
+    int new_used_filaments = (int)this->used_filaments_for_normalize().size();
+    int new_object_count = (int)this->num_object_instances_for_normalize();
+    t_config_option_keys new_changed_keys = unnormalized_config.normalize_fdm_2(new_object_count, new_used_filaments);
+    // Compare both passes with what was applied above, so a key disabled there can be enabled again.
+    append(new_changed_keys, changed_keys);
+    new_changed_keys.erase(std::remove_if(new_changed_keys.begin(), new_changed_keys.end(), [&](const std::string &key) {
+        return *new_full_config.option(key) == *unnormalized_config.option(key);
+    }), new_changed_keys.end());
+    new_full_config.apply_only(unnormalized_config, new_changed_keys);
+    if (new_changed_keys.size() > 0) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got new_changed_keys, size=%1%")%new_changed_keys.size();
+        for (int i = 0; i < new_changed_keys.size(); i++)
+        {
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", i=%1%, key=%2%")%i %new_changed_keys[i];
+        }
+
+        update_apply_status(false);
+
+        // The following call may stop the background processing.
+        update_apply_status(this->invalidate_state_by_config_options(new_full_config, new_changed_keys));
+
+        // The tower also turns independent_support_layer_height off, which moves objects above a raft.
+        // Re-slice them, as done above when enable_prime_tower is in print_diff.
+        if (std::find(new_changed_keys.begin(), new_changed_keys.end(), "enable_prime_tower") != new_changed_keys.end())
+            for (PrintObject *object : m_objects)
+                update_apply_status(object->invalidate_step(posSlice));
+
+        update_apply_status(this->invalidate_step(psGCodeExport));
+
+        if (full_config_diff.empty()) {
+            //BBS: previous empty
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: full_config_diff previous empty, need to apply now.")%__LINE__;
+
+            m_placeholder_parser.clear_config();
+            // clear_config() wiped the constructor-set "version"; restore it for custom G-code.
+            m_placeholder_parser.set("version", std::string(SoftFever_VERSION));
+            // Set the profile aliases for the PrintBase::output_filename()
+            m_placeholder_parser.set("print_preset",              new_full_config.option("print_settings_id")->clone());
+            m_placeholder_parser.set("filament_preset",           new_full_config.option("filament_settings_id")->clone());
+            m_placeholder_parser.set("printer_preset",            new_full_config.option("printer_settings_id")->clone());
+
+            //m_placeholder_parser.apply_config(filament_overrides);
+        }
+        // It is also safe to change m_config now after this->invalidate_state_by_config_options() call.
+        m_config.apply_only(new_full_config, new_changed_keys, true);
+        // Handle changes to object config defaults
+        m_default_object_config.apply_only(new_full_config, new_changed_keys, true);
+        // Handle changes to regions config defaults
+        m_default_region_config.apply_only(new_full_config, new_changed_keys, true);
+        // Orca: keep the pre-expansion snapshot in sync with this late normalization pass.
+        // The engine map write-back rebuilds m_full_print_config from m_ori_full_print_config
+        // after slicing; a stale snapshot would resurrect the un-normalized values (e.g.
+        // enable_prime_tower on a single-filament print) in the dumped config and spuriously
+        // re-invalidate the g-code on the next apply.
+        m_ori_full_print_config.apply_only(new_full_config, new_changed_keys, true);
+        m_full_print_config = std::move(new_full_config);
+        update_filament_self_index_cache();
+    }
+
     // Update SlicingParameters for each object where the SlicingParameters is not valid.
     // If it is not valid, then it is ensured that PrintObject.m_slicing_params is not in use
     // (posSlicing and posSupportMaterial was invalidated).
@@ -2256,6 +2621,28 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         m_support_used |= object->config().enable_support;
     }
 
+    // Orca: see precise_z_height_overridden(). The objects it applies to are sliced again when it flips.
+    {
+        const auto precise_z_height = [](const PrintObject *object) { return object->config().precise_z_height.value; };
+        const auto custom_layering  = [](const PrintObject *object) { return object->model_object()->has_custom_layering(); };
+        const auto other_height     = [this](const PrintObject *object) {
+            return std::abs(object->slicing_parameters().object_print_z_height() - m_objects.front()->slicing_parameters().object_print_z_height()) > EPSILON;
+        };
+        const bool overridden = this->has_wipe_tower() &&
+            std::any_of(m_objects.begin(), m_objects.end(), precise_z_height) &&
+            std::any_of(m_objects.begin(), m_objects.end(), custom_layering) &&
+            std::any_of(m_objects.begin(), m_objects.end(), other_height);
+        if (overridden != m_precise_z_height_overridden) {
+            m_precise_z_height_overridden = overridden;
+            for (PrintObject *object : m_objects)
+                if (precise_z_height(object)) {
+                    update_apply_status(object->invalidate_step(posSlice));
+                    // invalidate_step() drops the slicing parameters, and validate() reads them before slicing.
+                    object->update_slicing_parameters();
+                }
+        }
+    }
+
 #ifdef _DEBUG
     check_model_ids_equal(m_model, model);
 #endif /* _DEBUG */
@@ -2263,6 +2650,28 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 	//BBS: add timestamp logic
 	if (apply_status != APPLY_STATUS_UNCHANGED)
 		m_modified_count++;
+    if (released_state && !released_rebuilt_same_objects)
+        // The inputs moved while this print had no state to invalidate. Steps 1-3 could only
+        // report that as CHANGED at best (a step that is already invalid cannot be invalidated
+        // again) and the object rebuild below cannot tell it from the release coming back, so the
+        // change is reported here: the plate's G-code result no longer describes its model, and a
+        // caller that kept it would present a stale preview and export a stale file.
+        apply_status = APPLY_STATUS_INVALIDATED;
+    if (released_rebuilt_same_objects) {
+        // Only the rebuild's own invalidation may be excused. Anything the steps above reported as
+        // invalidated was a real change to slice for, and keeping the plate's result would hide it.
+        if (apply_status == APPLY_STATUS_INVALIDATED && apply_status_before_rebuild < APPLY_STATUS_INVALIDATED)
+            apply_status = APPLY_STATUS_CHANGED;
+        if (apply_status < APPLY_STATUS_INVALIDATED) {
+            // This print's G-code is on disk and describes exactly this model and config, so the
+            // print is as exported as a project loaded from its own 3MF: the export step is done
+            // again, which is what the preview, the send path and the export paths read.
+            // set_gcode_file_ready() takes the state mutex this function took for the rebuild, so
+            // the lock goes first. Nothing below this point reads the state it guards.
+            lock.unlock();
+            this->set_gcode_file_ready();
+        }
+    }
 	BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: finished,  this %2%, m_modified_count %3%, apply_status %4%, m_support_used %5%")%__LINE__ %this %m_modified_count %apply_status %m_support_used;
 	return static_cast<ApplyStatus>(apply_status);
 }

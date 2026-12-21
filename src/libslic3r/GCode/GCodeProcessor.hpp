@@ -10,12 +10,15 @@
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/GCode/ExclusionVolumePathCheck.hpp"
 #include "libslic3r/GCode/MachineFrameTransform.hpp"
 
+#include <atomic>
+#include <boost/log/trivial.hpp>
 #include <cstddef>
 #include <cassert>
 #include <cstdint>
@@ -112,6 +115,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::map<size_t, double>                            total_volumes_per_extruder;
         //BBS: the flush amount of every filament
         std::map<size_t, double>                            flush_per_filament;
+        // Per-filament load / unload time in seconds (Bambu Studio writes them into slice_info).
+        std::map<size_t, double>                            load_time_per_filament;
+        std::map<size_t, double>                            unload_time_per_filament;
         std::map<ExtrusionRole, std::pair<double, double>>  used_filaments_per_role;
 
         std::array<Mode, static_cast<size_t>(ETimeMode::Count)> modes;
@@ -132,7 +138,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         PrintEstimatedStatistics() { reset(); }
 
         void reset() {
-            for (auto m : modes) {
+            // By reference: resetting a copy left every mode's time and prepare time uninitialized, so
+            // a result that never had a slice behind it summed a document reporting garbage.
+            for (auto &m : modes) {
                 m.reset();
             }
             volumes_per_color_change.clear();
@@ -142,6 +150,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             support_volumes_per_extruder.clear();
             total_volumes_per_extruder.clear();
             flush_per_filament.clear();
+            load_time_per_filament.clear();
+            unload_time_per_filament.clear();
             used_filaments_per_role.clear();
             total_filament_changes = 0;
             total_flush_filament_changes = 0;
@@ -218,6 +228,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // g-code. Consumed by the print-dispatch nozzle mapping (DevNozzleMappingCtrl) via
         // DevUtilBackend::GetNozzleGroupResult.
         std::shared_ptr<MultiNozzleUtils::NozzleGroupResultBase> nozzle_group_result;
+        // The bounds supplied to first_layer_print_min/max, in print-space mm.
+        std::optional<BoundingBoxf> first_layer_print_bbox;
         float initial_layer_time;
 
         struct SettingsIds
@@ -268,12 +280,203 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             // Set on the moves emitted by the start G-code's prepare stage (the same region the
             // time blocks tag with TimeBlock::Flags::prepare_stage). Those moves are not part of
             // the printed model: a prime line's bead width/height, the pinned Z and the warm-up
-            // time all belong to no layer, so the preview leaves them out of the paths it draws
-            // and out of the per-layer ranges and times it derives from them.
+            // time all belong to no printed layer, so the preview keeps them drawable in the first
+            // layer's vertex range but leaves them out of the legend value ranges and layer times.
             bool prepare_stage{ false };
 
             float volumetric_rate() const { return feedrate * mm3_per_mm; }
             float actual_volumetric_rate() const { return actual_feedrate * mm3_per_mm; }
+        };
+
+        // The per-layer figures gcode_statistics_json() sums from the move list. An export that does
+        // not keep the moves accumulates them as they go by instead, so the document it writes is
+        // the one the move list would have summed to - the arithmetic is the move list's, only the
+        // storage differs. Every field is added in the order the move list is read in (see
+        // GCodeStatistics.cpp), which is what makes the sums identical rather than merely close.
+        struct PreviewUsage
+        {
+            double time{ 0. };
+            double volume{ 0. };
+            double weight{ 0. };
+            void add(const PreviewUsage &other)
+            {
+                time += other.time;
+                volume += other.volume;
+                weight += other.weight;
+            }
+        };
+
+        struct PreviewLayer
+        {
+            float                                 z{ 0.f };
+            double                                travel_time{ 0. };
+            PreviewUsage                          total;
+            std::map<ExtrusionRole, PreviewUsage> features;
+        };
+
+        // One stored vertex, reduced to the fields gcode_statistics_json() reads off it, plus the
+        // volume its `delta_extruder` stands for, which is worked out when the vertex is stored so
+        // this carries no reference back to the result.
+        struct PreviewMove
+        {
+            unsigned int  id{ 0 };              // its slot in the move list
+            unsigned int  layer_id{ 0 };
+            float         z{ 0.f };
+            float         time{ 0.f };          // the float the move list would hold
+            double        volume{ 0. };
+            double        weight{ 0. };
+            ExtrusionRole role{ erNone };
+            EMoveType     type{ EMoveType::Noop };
+            bool          internal_only{ false };
+            bool          has_time{ false };
+        };
+
+        struct PreviewStatistics
+        {
+            std::vector<PreviewLayer>             layers;
+            std::map<ExtrusionRole, PreviewUsage> features;
+            double                                travel_time{ 0. };
+            // Whether a move was fed in at all. A result that never stored one sums to a document
+            // with no statistics in it, which gcode_statistics_json() must not present as a slice's.
+            bool                                  accumulated{ false };
+            // How many moves went into the sums: the count the move list would have had, which is
+            // what the export log reports in place of the payload it did not store.
+            size_t                                moves_fed{ 0 };
+            // The moves whose time the planner has not handed out yet, in move-list order. A vertex
+            // is stored before its time is computed, and the block that names it comes later, so
+            // the two are matched here by id. Held back one block: an id repeated by a second block
+            // has its time replaced, exactly as the move list's assignment would replace it.
+            std::vector<PreviewMove> pending;
+            size_t                   pending_head{ 0 };
+
+            PreviewLayer &layer(unsigned int layer_id)
+            {
+                if (layers.size() <= layer_id)
+                    layers.resize(size_t(layer_id) + 1);
+                return layers[layer_id];
+            }
+            // One move into the sums, exactly as the move list's loop adds it: every move counts
+            // into its layer's total, a travel into the travel sums too, and a non-internal
+            // extrusion into its feature's time and material.
+            void feed(const PreviewMove &move)
+            {
+                accumulated = true;
+                ++moves_fed;
+                // The move list's first slot is the dummy move, which is what makes its loop touch
+                // layer 0 before anything else does; keep that empty layer.
+                if (layers.empty())
+                    layers.emplace_back();
+                PreviewLayer &l = layer(move.layer_id);
+                const double  time = double(move.time);
+                l.total.time += time;
+                if (move.type == EMoveType::Travel) {
+                    l.travel_time += time;
+                    travel_time += time;
+                }
+                // A vertex added inside a move to show its acceleration carries no extrusion of its
+                // own, and the move list drops it here as well.
+                if (move.type != EMoveType::Extrude || move.internal_only)
+                    return;
+                if (move.role != erCustom)
+                    l.z = move.z;
+                PreviewUsage usage;
+                usage.time   = time;
+                usage.volume = move.volume;
+                usage.weight = move.weight;
+                l.total.volume += move.volume;
+                l.total.weight += move.weight;
+                l.features[move.role].add(usage);
+                features[move.role].add(usage);
+            }
+            void push_move(unsigned int id, unsigned int layer_id, EMoveType type, ExtrusionRole role, bool internal_only,
+                           float z, double volume, double weight)
+            {
+                PreviewMove move;
+                move.id            = id;
+                move.layer_id      = layer_id;
+                move.type          = type;
+                move.role          = role;
+                move.internal_only = internal_only;
+                move.z             = z;
+                move.volume        = volume;
+                move.weight        = weight;
+                pending.push_back(move);
+            }
+            // Hand one block's duration to the move it names, after feeding every move before it
+            // (their blocks are all in by now, as blocks are processed in move order). Returns the
+            // move, so the caller can apply the same type test the collected path applies.
+            const PreviewMove &assign_time(unsigned int id, float time)
+            {
+                while (pending_head < pending.size() && pending[pending_head].id < id) {
+                    feed(pending[pending_head]);
+                    ++pending_head;
+                }
+                if (pending_head > 4096 && pending_head * 2 > pending.size()) {
+                    // Only this buffer's own front is dead: drop it, so a long pass does not walk
+                    // gigabytes of spent descriptors to reach the live tail.
+                    pending.erase(pending.begin(), pending.begin() + pending_head);
+                    pending_head = 0;
+                }
+                if (pending_head == pending.size() || pending[pending_head].id != id) {
+                    // A block naming a move whose slot is not here: the move list would have written
+                    // the time into a slot this pass no longer tracks. Cannot happen while blocks
+                    // are processed in move order, and the alternative (dropping it) would shift
+                    // every figure after it.
+                    BOOST_LOG_TRIVIAL(warning) << "preview payload: block names move " << id
+                                               << ", which the statistics accumulator no longer holds";
+                    static const PreviewMove unmatched;
+                    return unmatched;
+                }
+                PreviewMove &move = pending[pending_head];
+                move.time         = time;
+                move.has_time     = true;
+                return move;
+            }
+            // Feed what the planner never named. A move without a block keeps its zero time, which
+            // is what the move list would have summed for it.
+            void flush()
+            {
+                for (; pending_head < pending.size(); ++pending_head)
+                    feed(pending[pending_head]);
+                clear_pending(true);
+            }
+            // The custom-gcode Z corrector moves its marker to the end of the move list and erases
+            // it from where it was, which shifts every id after it down. Mirror that on the copies:
+            // the ids after the hole go down by one, and the copy takes the last id.
+            void erase_move(unsigned int id)
+            {
+                for (size_t i = pending_head; i < pending.size(); ++i) {
+                    if (pending[i].id != id)
+                        continue;
+                    const unsigned int last_id = pending.back().id;
+                    PreviewMove        copy    = pending[i];
+                    pending.erase(pending.begin() + i);
+                    for (size_t k = i; k < pending.size(); ++k)
+                        --pending[k].id;
+                    copy.id = last_id;
+                    pending.push_back(copy);
+                    return;
+                }
+                BOOST_LOG_TRIVIAL(warning) << "preview payload: the z corrector erased move " << id
+                                           << " after its statistics were accumulated";
+            }
+            void clear_pending(bool shrink)
+            {
+                if (shrink)
+                    clear_and_shrink(pending);
+                else
+                    pending.clear();
+                pending_head = 0;
+            }
+            void clear()
+            {
+                layers.clear();
+                features.clear();
+                travel_time = 0.;
+                accumulated = false;
+                moves_fed = 0;
+                clear_pending(true);
+            }
         };
 
         struct SliceWarning {
@@ -293,6 +496,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 Vec3d  moment{ Vec3d::Zero() };
                 // Of the mass about the origin along each axis, the sums of m x^2, m y^2 and m z^2.
                 Vec3d second{ Vec3d::Zero() };
+                // And across the axes, the sums of m x y, m x z and m y z.
+                Vec3d cross{ Vec3d::Zero() };
 
                 void add(const Sum &other)
                 {
@@ -300,11 +505,27 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                     volume += other.volume;
                     moment += other.moment;
                     second += other.second;
+                    cross += other.cross;
+                }
+                // The sum of m x x^T.
+                Matrix3d second_moments() const
+                {
+                    Matrix3d sums;
+                    sums << second.x(), cross.x(), cross.y(), cross.x(), second.y(), cross.z(), cross.y(), cross.z(), second.z();
+                    return sums;
+                }
+                void set_second_moments(const Matrix3d &sums)
+                {
+                    second = sums.diagonal();
+                    cross  = Vec3d(sums(0, 1), sums(0, 2), sums(1, 2));
                 }
             };
             // Everything printed up to each layer id, the plate's with brim, raft and supports, and the box it fills.
             std::vector<Sum> printed_up_to_layer;
             BoundingBoxf3    box;
+            // Of a belt print, the box of the moves mapped by the linear part of its G-code back-transform, as a shear would
+            // carry the corners of the box above far past the moves.
+            BoundingBoxf3 belt_box;
             // Of an object, whether it is an assembly.
             bool assembly{ false };
             // Of an object instance, its model object's name and its index among that object's instances.
@@ -312,12 +533,31 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             int         instance{ -1 };
 
             Sum  total() const { return printed_up_to_layer.empty() ? Sum{} : printed_up_to_layer.back(); }
-            void add(const Sum &sum, const BoundingBoxf3 &extent, size_t layer);
+            void add(const Sum &sum, const BoundingBoxf3 &extent, const BoundingBoxf3 &belt_extent, size_t layer);
+            // Into the model's frame by a belt print's G-code back-transform; mass and volume stay as printed.
+            void transform(const Transform3d &trafo);
         };
 
         std::string filename;
+        // Set only by mark_export_completed(): whether `filename` was written by this result's own
+        // export. See preview_payload_restorable().
+        bool export_completed { false };
+        // Set by an export that was allowed to skip the per-move preview payload (see
+        // GCodeProcessor::set_preview_payload_wanted()). `moves` was then never resident, though the
+        // file this result's export wrote can still rebuild it on demand (Print::reload_gcode_moves),
+        // so the release/restore contract is unchanged - the payload just starts out absent.
+        bool preview_payload_skipped { false };
+        // The per-layer statistics document of the exported G-code, computed once the export filled
+        // the moves in. It is the only part of them the 3MF writer needs, and the moves it is
+        // summed from may be gone by then (release_preview_payload()), so it is kept as the text
+        // the export produced. Empty for a result that was not exported in this process; see
+        // cache_statistics_json() and gcode_statistics_json().
+        std::string statistics_json;
         unsigned int id;
         std::vector<MoveVertex> moves;
+        // The move list's per-layer sums, filled only when the moves are not stored (see
+        // preview_payload_skipped). Empty - and unused - whenever `moves` is the payload.
+        PreviewStatistics preview_statistics;
         ObjectMass plate_mass;
         // One per object instance, and one per connected body of the instances of several, when the sliced objects were at hand.
         std::vector<ObjectMass> object_masses;
@@ -376,7 +616,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<float> filament_costs;
         std::vector<int> filament_vitrification_temperature;
         std::vector<int>   filament_maps;
-        std::vector<int>   limit_filament_maps;
+        // Per filament, bit i is set when extruder i + 1 can't print it.
+        std::vector<uint64_t> limit_filament_maps;
         PrintEstimatedStatistics print_statistics;
         std::vector<CustomGCode::Item> custom_gcode_per_print_z;
         bool spiral_vase_mode;
@@ -411,6 +652,45 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         BedType bed_type = BedType::btCount;
         void reset();
 
+        // Free the per-move preview payload (moves, lines_ends) while keeping everything else the
+        // result carries: filename, print_statistics, filament data, warnings and the per-layer
+        // filament maps. The owner of the G-code file the result came from can bring the payload
+        // back with GCodeProcessor::process_file() (Print::reload_gcode_moves()), so a project with
+        // many plates does not have to keep every plate's moves resident at the same time.
+        void release_preview_payload();
+        // Reserve capacity for the per-move preview payload before the pass that fills it. Both
+        // vectors only ever grow while a plate is exported, and a std::vector that runs out of
+        // capacity while it already holds gigabytes has to keep the old and the new block alive at
+        // the same time: doubling a 60M-move vector commits the new block on top of the old one,
+        // ~1.5x the final payload, which is what pushes a large plate past the process' commit
+        // limit. Reserving ahead costs whatever the estimate over-states and changes nothing about
+        // what is stored. A count of 0 leaves the matching vector alone.
+        void reserve_preview_payload(size_t moves_count, size_t lines_count = 0);
+        // Make room for `needed` moves before appending to the payload. Grows relative to the
+        // request (`needed` + 1/8, at least 1M moves) rather than relative to the old capacity: this
+        // only runs when the reservation taken before the pass was too small, and a step measured
+        // from a small old block would reallocate again a moment later.
+        void ensure_move_capacity(size_t needed);
+        // Whether the per-move payload is resident.
+        bool has_preview_payload() const { return !moves.empty(); }
+        // Whether this result's payload may be dropped now and read back from `filename` later.
+        // Both conditions matter: the file has to be the one this result's own export wrote, and it
+        // has to be readable at this moment. A result whose export failed or never ran may still
+        // point at a file an earlier round left behind (reset() keeps the filename), and reading
+        // that one back would present the old slice as the current one. A path that cannot be
+        // probed (an unmounted device, a vanished network share) counts as not readable, so this
+        // never throws on the UI thread.
+        bool preview_payload_restorable() const;
+        // Sets the first half of preview_payload_restorable(): called once the export that wrote
+        // `filename` has completed and the file is in place. reset() and every assignment from a
+        // fresh processor result leave the result not restorable.
+        void mark_export_completed() { export_completed = true; }
+        // Fill statistics_json from the moves this result currently holds. Called once the export
+        // has produced them; gcode_statistics_json() then serves it without touching the moves.
+        // Takes result_mutex (the other writers of the field do) and keeps nothing when the result
+        // has no moves: what it would sum is an empty document, not statistics.
+        void cache_statistics_json();
+
         //BBS: add mutex for protection of gcode result
         mutable std::mutex result_mutex;
         GCodeProcessorResult& operator=(const GCodeProcessorResult &other) { assign(other); return *this; }
@@ -420,8 +700,14 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         template<class Other> void assign(Other &&other)
         {
             filename = std::forward<Other>(other).filename;
+            export_completed = std::forward<Other>(other).export_completed;
+            statistics_json = std::forward<Other>(other).statistics_json;
             id = std::forward<Other>(other).id;
             moves = std::forward<Other>(other).moves;
+            // A result that skipped the payload carries the accumulator the document is summed from
+            // and the flag the release/restore contract reads; both travel with the result.
+            preview_payload_skipped = std::forward<Other>(other).preview_payload_skipped;
+            preview_statistics = std::forward<Other>(other).preview_statistics;
             plate_mass = std::forward<Other>(other).plate_mass;
             object_masses = std::forward<Other>(other).object_masses;
             body_masses = std::forward<Other>(other).body_masses;
@@ -475,6 +761,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             filament_change_count_map = std::forward<Other>(other).filament_change_count_map;
             // Keep the SKIPPABLE per-type time on a copied result.
             skippable_part_time = std::forward<Other>(other).skippable_part_time;
+            first_layer_print_bbox = std::forward<Other>(other).first_layer_print_bbox;
             initial_layer_time = std::forward<Other>(other).initial_layer_time;
             belt_tilt_angle = std::forward<Other>(other).belt_tilt_angle;
             belt_z_origin = std::forward<Other>(other).belt_z_origin;
@@ -638,11 +925,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             Total_Cost_Placeholder,
             Total_Wipe_Tower_Cost_Placeholder,
             Total_Wipe_Tower_Filament_Placeholder,
+            Outer_Overhang_Wall,
         };
 
-        static const std::string& reserved_tag(ETags tag) { return s_IsBBLPrinter ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
-        // checks the given gcode for reserved tags and returns true when finding the 1st (which is returned into found_tag) 
-        static bool contains_reserved_tag(const std::string& gcode, std::string& found_tag);
+        static const std::string& reserved_tag(ETags tag, bool bbl_tags) { return bbl_tags ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
         // checks the given gcode for reserved tags and returns true when finding any
         // (the first max_count found tags are returned into found_tag)
         static bool contains_reserved_tags(const std::string& gcode, unsigned int max_count, std::vector<std::string>& found_tag, bool is_bbl_printer);
@@ -653,8 +939,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         static const float Wipe_Width;
         static const float Wipe_Height;
-
-        static bool s_IsBBLPrinter;
 
     private:
         using AxisCoords = std::array<double, 4>;
@@ -679,6 +963,18 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             float feedrate; // mm/s
 
             void reset();
+        };
+
+        // Klipper SAVE_GCODE_STATE: what RESTORE_GCODE_STATE puts back.
+        struct KlipperGCodeState
+        {
+            AxisCoords origin;                     // G92 offsets, mm
+            std::array<bool, 3> axis_origin_known;
+            AxisCoords position;                   // internal mm, the MOVE=1 target and the E restored after it
+            std::array<bool, 3> axis_position_known;
+            EPositioningType global_positioning_type;
+            EPositioningType e_local_positioning_type;
+            float feedrate;                        // mm/s
         };
 
         struct CpColor
@@ -864,7 +1160,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
             // additional_time is attributed to the first block matching target_move_type
             // (EMoveType::Noop matches any block, i.e. the first processed block).
-            void calculate_time(GCodeProcessorResult& result, PrintEstimatedStatistics::ETimeMode mode, size_t keep_last_n_blocks = 0, float additional_time = 0.0f, EMoveType target_move_type = EMoveType::Noop, bool is_final = false);
+            // `materialize_moves` false means the pass does not store the preview payload: the move
+            // list is then not written to, and the per-move times go to the result's statistics
+            // accumulator instead, with the actual-speed collection skipped (it exists only to place
+            // preview interpolation vertices).
+            void calculate_time(GCodeProcessorResult& result, PrintEstimatedStatistics::ETimeMode mode, size_t keep_last_n_blocks = 0, float additional_time = 0.0f, EMoveType target_move_type = EMoveType::Noop, bool is_final = false, bool materialize_moves = true);
         };
 
         struct UsedFilaments  // filaments per ColorChange
@@ -890,7 +1190,16 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             double role_cache;
             std::map<ExtrusionRole, std::pair<double, double>> filaments_per_role;
 
+            // Tracks how far each filament is retracted behind the nozzle tip (in mm^3),
+            // used on SEMM printers with filament ramming (e.g. Prusa MMU) so cooling,
+            // stamping, and loading moves inside the cooling tube are not counted as extrusion.
+            std::vector<double> filament_retracted_volume;
+            bool recent_toolchange{ false };
+
             void reset();
+
+            void on_toolchange() { recent_toolchange = true; }
+            double apply_retraction_tracking(double extruded_volume, size_t filament_id, double parking_volume, double extra_loading_volume);
 
             void increase_support_caches(double extruded_volume);
             void increase_model_caches(double extruded_volume);
@@ -1088,6 +1397,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
             bool is_active() const { return m_active; }
             bool has_first_vertex() const { return m_first_vertex.has_value(); }
+            // Orca: activate(false) keeps the first vertex; a new export must not inherit it.
+            void reset() { m_active = false; m_first_vertex.reset(); }
         };
 
         // Helper class used to fix the z for color change, pause print and
@@ -1102,8 +1413,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             explicit OptionsZCorrector(GCodeProcessorResult& result) : m_result(result) {
             }
 
-            void set() {
-                m_move_id = m_result.moves.size() - 1;
+            // Records the marker's move: the last one stored, which the caller names because a pass
+            // that does not store the payload has no move list to look it up in.
+            void set(size_t move_id) {
+                m_move_id = move_id;
                 m_custom_gcode_per_print_z_id = m_result.custom_gcode_per_print_z.size() - 1;
             }
 
@@ -1121,17 +1434,40 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             }
 
             // Returns the index of the move erased from the list, if any.
-            std::optional<size_t> update(float height) {
+            // `position` is the latest stored move's position, which is where the marker is moved to.
+            // It is passed in (and not read back off the move list) because an export that does not
+            // store the payload has no list to read it from; see GCodeProcessor::last_stored_position().
+            // `position` is taken by value on purpose: the move list is appended to below, and the
+            // caller hands in a reference into that very list (last_stored_position()), which an
+            // append that reallocates would dangle.
+            std::optional<size_t> update(float height, Vec3f position) {
                 if (!m_move_id.has_value() || !m_custom_gcode_per_print_z_id.has_value())
                     return std::nullopt;
 
-                const Vec3f  position = m_result.moves.back().position;
-                const size_t erased   = *m_move_id;
+                const size_t erased = *m_move_id;
 
-                GCodeProcessorResult::MoveVertex& move = m_result.moves.emplace_back(m_result.moves[erased]);
-                move.position = position;
-                move.height = height;
+                // Did this pass store the payload at all? The result mirrors the processor's
+                // materialize_moves() in preview_payload_skipped (set by apply_config), which is the
+                // question to ask here - an empty move list is only the current consequence of it.
+                // The empty-list test is the fallback for the case the flag and the list disagree:
+                // indexing an empty list below would be undefined behaviour, and the marker's print_z
+                // (all this branch writes) is the same either way.
+                if (m_result.preview_payload_skipped || m_result.moves.empty()) {
+                    // No vertex to move and no ids to shift here, but the marker's print_z is what
+                    // the relocation updated for every consumer that survives without the payload.
+                    // The caller mirrors the erasure on the statistics' own copies of the moves.
+                    m_result.custom_gcode_per_print_z[*m_custom_gcode_per_print_z_id].print_z = position.z();
+                    reset();
+                    return erased;
+                }
+
+                // Copy out first: everything after the erased vertex shifts down by one, and the
+                // copy must not alias the vector it is pushed back into.
+                GCodeProcessorResult::MoveVertex copy = m_result.moves[erased];
+                copy.position = position;
+                copy.height = height;
                 m_result.moves.erase(m_result.moves.begin() + erased);
+                m_result.moves.push_back(copy);
                 m_result.custom_gcode_per_print_z[*m_custom_gcode_per_print_z_id].print_z = position.z();
                 reset();
                 return erased;
@@ -1241,10 +1577,20 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         bool m_processing_homing_move { false };
         ExclusionVolumePathChecker m_exclusion_volume_path_checker;
         CachedPosition m_cached_position;
+        // Klipper SAVE_GCODE_STATE states by NAME.
+        std::unordered_map<std::string, KlipperGCodeState> m_klipper_gcode_states;
+        // One entry per RESTORE_GCODE_STATE seen by the analysis pass, in command order: non-zero
+        // when that restore ran its internal MOVE=1 travel. Such a travel consumes a g1 line id
+        // (a time block and a move vertex) but has no line of its own in the exported file, so
+        // run_post_process replays the slot to keep the M73/backtrace id space aligned.
+        std::vector<unsigned char> m_klipper_restore_motion_slots;
         bool m_wiping;
         bool m_flushing; // mark a section with real flush
         bool m_virtual_flushing; // mark a section with virtual flush, only for statistics
         bool m_wipe_tower;
+        bool m_track_retracted_filament{ false };
+        float m_parking_position{ 0.0f };
+        float m_extra_loading_move{ 0.0f };
         // Current-section SKIPPABLE state. Set by process_tags when inside a SKIPPABLE_* region;
         // stamped onto each TimeBlock. The shipping time_lapse_gcode template emits SKIPPABLE_*
         // widely, so these commonly go active (true / stTimelapse) and stamp blocks on most slices.
@@ -1313,10 +1659,24 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // pre-machine-frame (build-volume) frame.
         MachineFrameTransform m_machine_frame_transform;
         bool                  m_belt_printer{ false };
+        // Of a belt print, the linear part of its G-code back-transform, for the boxes of the masses.
+        std::optional<Matrix3d> m_belt_linear;
 
         unsigned int m_line_id;
         unsigned int m_last_line_id;
         float m_feedrate; // mm/s
+        // Orca: Bambu Lab firmware runs a G2/G3 as one smooth arc. While process_G2_G3() times such an arc as
+        // chords, this describes it, so the chords take the arc's own speed limit and neither meet each other
+        // nor the moves around the arc at jerk limited corners.
+        struct SmoothArc
+        {
+            float radius; // mm
+            Vec3f start_tangent;
+            Vec3f end_tangent;
+            bool first_chord;
+            bool last_chord;
+        };
+        std::optional<SmoothArc> m_smooth_arc;
         float m_width; // mm
         float m_height; // mm
         float m_forced_width; // mm
@@ -1332,6 +1692,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<unsigned char> m_last_filament_id;
         std::vector<unsigned char> m_filament_id;
         unsigned char m_extruder_id;
+        // Number of the last T command, even one naming a tool with no filament; -1 before any.
+        int m_selected_tool{-1};
+        bool m_is_imex{false};
         // Cached get_machine_config_idx() value; its inputs (active extruder + recorder occupancy)
         // change only on filament-change events, where it is recomputed.
         int m_machine_config_idx{0};
@@ -1348,10 +1711,17 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         unsigned int m_layer_id;
         CpColor m_cp_color;
         SeamsDetector m_seams_detector;
+        // Orca: an outer wall tagged in the G-code starts on the next printing move
+        // (docs/HLSD/overhang-seam-preview.md).
+        bool m_outer_overhang_pending{false};
+        // Orca: the seam detector candidate is such a wall, so "Overhang wall" counts as "Outer wall".
+        bool m_outer_overhang_candidate{false};
         OptionsZCorrector m_options_z_corrector;
         size_t m_last_default_color_id;
         bool m_detect_layer_based_on_tag {false};
         int m_seams_count;
+        // Not cleared by reset(): G-code export and the cooling buffer both call it after setting this.
+        Machine m_machine{Machine::from_bambu_flag(true)};
         bool m_measure_g29_time {false};
         bool m_g29_time_added {false};
         bool m_single_extruder_multi_material = false;
@@ -1381,6 +1751,51 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // calculate_time()'s map from each block's move id to its index after the actual speed moves are inserted,
         // a member to reuse its capacity.
         std::vector<std::pair<unsigned int, unsigned int>> m_actual_speed_id_map;
+        // Whether the caller wants the per-move preview payload (see set_preview_payload_wanted()).
+        // The pass stores it only when materialize_moves() says so, which also weighs the pre-heat
+        // injector's need for it.
+        bool m_preview_payload_wanted{ true };
+        // The move id space the time blocks name their moves in: 1 for the dummy first move, one
+        // more per stored vertex. It equals m_result.moves.size() whenever the payload is stored,
+        // and is the only counter left when it is not.
+        unsigned int m_move_count{ 1 };
+        // The most recently stored vertex. Kept even when the payload is not materialized because
+        // the seam detector and the custom-gcode Z corrector read the latest move's position.
+        GCodeProcessorResult::MoveVertex m_last_move;
+        // Extent of the extrusion positions of each (object label, filament), which is what
+        // update_slice_warnings() tests against the printable area. Accumulated as the moves are
+        // stored: the check then needs no copy of the payload, and a plate that prints a hundred
+        // million moves does not allocate a point per move to find a bounding box.
+        struct PathExtent
+        {
+            Point min{ 0, 0 };
+            Point max{ 0, 0 };
+            bool  defined{ false };
+            float max_print_z{ 0.f };
+            void add(const Point &point, float z)
+            {
+                if (!defined) {
+                    min = max = point;
+                    defined = true;
+                } else {
+                    min = min.cwiseMin(point);
+                    max = max.cwiseMax(point);
+                }
+                max_print_z = std::max(max_print_z, z);
+            }
+        };
+        std::map<std::pair<int, int>, PathExtent> m_path_extents;
+        // The extent the last extrusion was added to. Extrusions arrive in runs of one (object,
+        // filament), so this turns a map lookup per extrusion into a lookup per run.
+        std::pair<int, int> m_path_extent_key{ -1, -1 };
+        PathExtent *        m_path_extent{ nullptr };
+        // The position of the latest stored move, whichever mode stored it.
+        const Vec3f &last_stored_position() const { return (materialize_moves() && !m_result.moves.empty()) ? m_result.moves.back().position : m_last_move.position; }
+        // The move id the next stored vertex will take, i.e. what a block created now has to name.
+        // While the payload is stored that is the move list's own size; a pass without it keeps the
+        // same id space in m_move_count, so `move_id` means the same thing in both modes.
+        unsigned int next_move_id() const { return materialize_moves() ? static_cast<unsigned int>(m_result.moves.size()) : m_move_count; }
+        unsigned int last_stored_move_id() const { return next_move_id() - 1; }
         UsedFilaments m_used_filaments;
 
         Print* m_print{ nullptr };
@@ -1432,7 +1847,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         DynamicConfig export_config_for_render() const;
 
-        void enable_stealth_time_estimator(bool enabled);
         bool is_stealth_time_estimator_enabled() const {
             return m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Stealth)].enabled;
         }
@@ -1446,14 +1860,47 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Load a G-code into a stand-alone G-code viewer.
         // throws CanceledException through print->throw_if_canceled() (sent by the caller as callback).
-        void process_file(const std::string& filename, std::function<void()> cancel_callback = nullptr);
+        // Returns false when the file could not be read at all - it is gone, locked, or the read
+        // failed part way - and true once the parser ran to the end of it. This return value is the
+        // only way to tell: process_file() always seeds the result with its dummy first move
+        // (initialize_result_moves()), so a failed read still leaves a non-empty move list, one
+        // move long, and a caller that needs the moves must ask instead of looking at them.
+        bool process_file(const std::string& filename, std::function<void()> cancel_callback = nullptr);
+        // See GCodeProcessorResult::reserve_preview_payload().
+        void reserve_preview_payload(size_t moves_count, size_t lines_count = 0) { m_result.reserve_preview_payload(moves_count, lines_count); }
+        // Whether this pass stores the per-move preview payload.
+        // True when the caller wants it, *or* when the multi-nozzle pre-heat/pre-cool injector
+        // needs it. The two are an OR, not an AND: the injector resolves its idle windows against
+        // every move's `gcode_id` and its cumulative time, so a fleet that runs it keeps the payload
+        // whatever the caller asked for - degrading it there would drop the injection silently (see
+        // run_second_pass_injection()), and the G-code would differ from the pass that kept it.
+        // `enable_pre_heating` is the machine capability bit the injector is gated on, not a nozzle
+        // count: H2D/H2D Pro/X2D set it while declaring a single nozzle.
+        bool materialize_moves() const { return m_preview_payload_wanted || m_enable_pre_heating; }
+        // Tell the processor whether the caller will render this result's preview. A batch export
+        // that hands the file over, or that releases the payload right after, says false: the pass
+        // then keeps only what the per-layer statistics, the M73 time lines and the printable-area
+        // check need - a few bytes per move instead of the vertex - and the payload is rebuilt from
+        // the G-code file when something does want it (Print::reload_gcode_moves()).
+        // Defaults to true, so a caller that says nothing keeps the full payload.
+        void set_preview_payload_wanted(bool wanted) { m_preview_payload_wanted = wanted; }
+        bool preview_payload_wanted() const { return m_preview_payload_wanted; }
 
         // Streaming interface, for processing G-codes just generated by PrusaSlicer in a pipelined fashion.
         void initialize(const std::string& filename);
         void initialize_result_moves() {
-            // 1st move must be a dummy move
-            assert(m_result.moves.empty());
-            m_result.moves.emplace_back(GCodeProcessorResult::MoveVertex());
+            // 1st move must be a dummy move, so that a block's move id can name the move before it.
+            // An export that does not store the payload keeps the id space (the dummy still counts
+            // as move 0) without keeping the vertex, so `move_id` means the same thing in both modes.
+            // The pre-heat setting is not known yet at this point - apply_config() comes later - so
+            // a pass that turns out to need the payload seeds the dummy lazily in store_move_vertex().
+            // A caller may also have configured the processor before this call, and process_file()
+            // is reached that way: apply_config() seeds the dummy itself when it has to overrule the
+            // caller's skip request, and a second one here would leave a vertex-less move at index
+            // 1, pushing the start G-code's prepare stage off the head of the move list.
+            if (m_preview_payload_wanted && m_result.moves.empty())
+                m_result.moves.emplace_back(GCodeProcessorResult::MoveVertex());
+            m_move_count = 1;
         }
         void process_buffer(const std::string& buffer);
         void finalize(bool post_process);
@@ -1471,8 +1918,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // Orca: if true, only change new layer if ETags::Layer_Change occurs
         // otherwise when we got a lift of z during extrusion, a new layer will be added
         void detect_layer_based_on_tag(bool enabled) { m_detect_layer_based_on_tag = enabled; }
+        const Machine& machine() const { return m_machine; }
+        void set_machine(const Machine& machine) { m_machine = machine; }
 
     private:
+        const std::string& machine_tag(ETags tag) const { return reserved_tag(tag, m_machine.is_bambu()); }
         void register_commands();
         void apply_config(const DynamicPrintConfig& config);
         void apply_config_simplify3d(const std::string& filename);
@@ -1504,6 +1954,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         void update_position_known_from_move(const std::array<std::optional<double>, 4> &axes, G1DiscretizationOrigin origin);
         void update_position_known_from_move(const GCodeReader::GCodeLine &line);
         void update_exclusion_volume_path_check_result();
+        // A stored vertex's position in the frame the printable area is defined in. Belt-printer
+        // post-gcode shear/scale/post_remap runs as the last step of BeltKinematics::to_machine, so
+        // the vertex is in the printer's machine frame there; this undoes it. Inactive otherwise, and
+        // then the inverse is the identity.
+        Vec3d printable_area_position(const GCodeProcessorResult::MoveVertex &move) const;
 
         // Arc Move
         void process_G2_G3(const GCodeReader::GCodeLine& line, bool clockwise);
@@ -1558,6 +2013,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Set extruder temperature
         void process_M104(const GCodeReader::GCodeLine& line);
+        // Store the nozzle temperature an M104 or M109 sets for the tool its T names
+        void set_nozzle_temperature(const GCodeReader::GCodeLine& line, float temperature);
 
         // Process virtual command of M104, in order to help gcodeviewer work
         void process_VM104(const GCodeReader::GCodeLine& line);
@@ -1612,6 +2069,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Klipper SET_VELOCITY_LIMIT
         void process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& line);
+
+        // Klipper SAVE_GCODE_STATE / RESTORE_GCODE_STATE
+        void process_SAVE_GCODE_STATE(const GCodeReader::GCodeLine& line);
+        void process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& line);
 
         // Set extrude factor override percentage
         void process_M221(const GCodeReader::GCodeLine& line);
@@ -1744,9 +2205,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         int get_last_filament_id(bool force_initialize = true) const;
         //get current used extruder
         int get_extruder_id(bool force_initialize = true)const;
-        // Temperature slots are addressed in hotend space (see get_temperature_target_id_for_extruder);
-        // the per-vertex reader and the writers (the every-hotend branch fills the table directly) go
-        // through this pair so they cannot disagree.
+        // Temperature slots are addressed in hotend space on physical-hotend machines (see
+        // get_temperature_target_id_for_extruder), and by filament everywhere else; the per-vertex
+        // reader and the writers go through this pair so they cannot disagree.
+        bool  temperature_slots_are_physical_hotends() const;
         int   get_temperature_target_id_for_extruder(int extruder_id) const;
         bool  set_hotend_temperature(int slot, float temperature);
         float hotend_temperature(int slot) const;

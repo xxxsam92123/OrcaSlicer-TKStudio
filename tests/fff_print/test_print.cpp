@@ -9,6 +9,7 @@
 #endif
 
 #include <catch2/catch_test_macros.hpp>
+#include <initializer_list>
 #include <string>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
@@ -20,12 +21,14 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/PrintBase.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <catch2/catch_all.hpp>
 
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Slicing.hpp"
 #include "libslic3r/Layer.hpp"
@@ -35,14 +38,18 @@
 #include "libslic3r/Support/BeltFloorContext.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/Point.hpp"
 #include "libslic3r/Polyline.hpp"
 #include <limits>
 #include <cmath>
 #include <map>
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/GCode.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCode/GCodeStatistics.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/LifecycleEvents.hpp"
 #include "libslic3r/Utils.hpp"
@@ -52,13 +59,20 @@
 
 #include <algorithm>
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <boost/system/error_code.hpp>
 #include <cstdlib>
 #include <sstream>
 #include <initializer_list>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <limits>
 #include <fstream>
 #include <iterator>
+#include <ios>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -67,6 +81,7 @@
 #include "libslic3r/SurfaceCollection.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/Geometry.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::Test;
@@ -99,7 +114,7 @@ TEST_CASE("Timelapse g-code is emitted once per layer for Bambu and non-Bambu pr
         { "time_lapse_gcode",            "TIMELAPSE_TAKE_FRAME" },
     });
     Print print;
-    print.is_BBL_printer() = printer.is_bbl;
+    print.set_machine(Machine::from_bambu_flag(printer.is_bbl));
     Model model;
     init_print({ cube(20) }, print, model, config);
     const std::string gcode = Slic3r::Test::gcode(print);
@@ -235,6 +250,143 @@ TEST_CASE("An object that starts sharing another object's slices keeps its own l
     REQUIRE(!print_a->layers().empty());
     CHECK(print_b->layers() == print_a->layers());
     CHECK(print_b->support_layers() == print_a->support_layers());
+}
+
+// A copy that shares the mesh of another object shares its slices only when its height ranges are the same: a height
+// range gives the layers in its range other regions, which the other object's layers do not have.
+TEST_CASE("Objects share slices only when their height ranges are the same", "[Print][Regression]")
+{
+    struct HeightRange {
+        t_layer_height_range range;
+        double               density;
+    };
+    struct RangesCase {
+        std::string              name;
+        std::vector<HeightRange> ranges_a; // on the object that slices first
+        std::vector<HeightRange> ranges_b; // on its copy
+        bool                     shared;
+    };
+    // The first two differ in the number of ranges, the next two in the heights or the settings of one range.
+    const RangesCase ranges_case = GENERATE(from_range(std::vector<RangesCase>{
+        { "a range on the first object only", { { { 10., 20. }, 40. } }, {},                         false },
+        { "a range on the copy only",         {},                         { { { 10., 20. }, 40. } }, false },
+        { "same heights, other settings",     { { { 10., 20. }, 40. } }, { { { 10., 20. }, 30. } }, false },
+        { "other heights, same settings",     { { { 10., 20. }, 40. } }, { { { 12., 20. }, 40. } }, false },
+        { "the same range on both",           { { { 10., 20. }, 40. } }, { { { 10., 20. }, 40. } }, true },
+    }));
+    INFO("height ranges: " << ranges_case.name);
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "layer_height",               0.2 },
+        { "initial_layer_print_height", 0.2 },
+        { "sparse_infill_density",      "20%" },
+    });
+
+    Print print;
+    Model model;
+    init_print({cube(20)}, print, model, config);
+    ModelObject *object_a = model.objects.front();
+    // add_object() gives the copy extruder 1, and objects only share slices when their configs match.
+    object_a->config.set_key_value("extruder", new ConfigOptionInt(1));
+    ModelObject *object_b = model.add_object(*object_a); // shares object_a's mesh
+    for (ModelInstance *instance : object_b->instances)
+        instance->set_offset(instance->get_offset() + Vec3d(40., 0., 0.));
+
+    const auto add_ranges = [](ModelObject *object, const std::vector<HeightRange> &ranges) {
+        for (const HeightRange &height_range : ranges) {
+            DynamicPrintConfig range_config;
+            // Every layer range must carry a layer_height (see layer_height_profile_from_ranges).
+            range_config.set_key_value("layer_height", new ConfigOptionFloat(0.2));
+            range_config.set_key_value("sparse_infill_density", new ConfigOptionPercent(height_range.density));
+            object->layer_config_ranges[height_range.range].assign_config(std::move(range_config));
+        }
+    };
+    add_ranges(object_a, ranges_case.ranges_a);
+    add_ranges(object_b, ranges_case.ranges_b);
+
+    print.apply(model, config);
+    print.process();
+    REQUIRE(print.objects().size() == 2);
+    const PrintObject *print_a = print.objects()[0];
+    const PrintObject *print_b = print.objects()[1];
+    REQUIRE(print_b->model_object()->id() == object_b->id()); // Print slices its own copy of the model
+    CHECK(print_a->get_shared_object() == nullptr);
+    CHECK(print_b->get_shared_object() == (ranges_case.shared ? print_a : nullptr));
+
+    // The infill density of each object at a height is the one of its own height range there, or the default without
+    // one. A height range has regions of its own, so the density is read from the region that has the slices there.
+    const auto density_at = [](const PrintObject *object, double print_z) {
+        const Layer *layer = object->get_layer_at_printz(print_z, 0.1);
+        REQUIRE(layer != nullptr);
+        std::vector<double> densities;
+        for (const LayerRegion *region : layer->regions())
+            if (!region->slices.empty())
+                densities.push_back(region->region().config().sparse_infill_density.value);
+        REQUIRE(densities.size() == 1);
+        return densities.front();
+    };
+    const auto expected_density = [](const std::vector<HeightRange> &ranges, double print_z) {
+        for (const HeightRange &height_range : ranges)
+            if (height_range.range.first < print_z && print_z <= height_range.range.second)
+                return height_range.density;
+        return 20.;
+    };
+    // 11 mm is in the ranges that start at 10 mm, and not in the one that starts at 12 mm.
+    for (const double print_z : { 11., 15. }) {
+        INFO("at " << print_z << " mm");
+        CHECK(density_at(print_a, print_z) == expected_density(ranges_case.ranges_a, print_z));
+        CHECK(density_at(print_b, print_z) == expected_density(ranges_case.ranges_b, print_z));
+    }
+}
+
+TEST_CASE("Objects whose center offsets differ do not share slices", "[Print][Regression]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "layer_height",               0.2 },
+        { "initial_layer_print_height", 0.2 },
+    });
+
+    // A triangular prism: the center of its bounding box does not turn with the prism unless it is turned by
+    // a multiple of 90 degrees.
+    const std::vector<Vec3f> vertices{{0, 0, 0}, {30, 0, 0}, {0, 10, 0}, {0, 0, 10}, {30, 0, 10}, {0, 10, 10}};
+    const std::vector<Vec3i32> faces{{0, 2, 1}, {3, 4, 5}, {0, 1, 4}, {0, 4, 3}, {1, 2, 5}, {1, 5, 4}, {2, 0, 3}, {2, 3, 5}};
+
+    Print print;
+    Model model;
+    init_print({TriangleMesh(vertices, faces)}, print, model, config);
+    ModelObject *object_a = model.objects.front();
+    // add_object() gives the copy extruder 1, and objects only share slices when their configs match.
+    object_a->config.set_key_value("extruder", new ConfigOptionInt(1));
+    const Vec3d origin = object_a->instances.front()->get_offset();
+    ModelObject *object_b = model.add_object(*object_a); // shares object_a's mesh
+
+    // The first instance of object_b is turned, the second one is as straight as object_a's.
+    ModelInstance *turned = object_b->instances.front();
+    turned->set_offset(origin + Vec3d(60., 0., 0.));
+    turned->set_rotation(Vec3d(0., 0., PI / 3.));
+    ModelInstance *straight = object_b->add_instance();
+    straight->set_offset(origin + Vec3d(120., 0., 0.));
+
+    print.apply(model, config);
+    print.process();
+
+    const PrintObject *print_a        = nullptr;
+    const PrintObject *print_straight = nullptr;
+    for (const PrintObject *object : print.objects())
+        if (object->model_object()->id() == object_a->id())
+            print_a = object;
+    REQUIRE(print_a != nullptr);
+    for (const PrintObject *object : print.objects())
+        if (object->model_object()->id() == object_b->id() && object->trafo().matrix() == print_a->trafo().matrix())
+            print_straight = object;
+    REQUIRE(print_straight != nullptr);
+
+    // What makes the objects differ, otherwise the checks below would not test anything.
+    REQUIRE(print_a->center_offset() != print_straight->center_offset());
+    CHECK(print_a->get_shared_object() == nullptr);
+    CHECK(print_straight->get_shared_object() == nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -561,6 +713,40 @@ TEST_CASE("Print: {first_object_name} is not replaced by the saved-project file 
     CHECK(resolved_output_name(model, "{first_object_name}", "SavedProject") == "WidgetPart.gcode");
 }
 
+TEST_CASE("{printing_filament_types} lists the filament types really printed", "[Print]")
+{
+    // Two filaments of different types. The start G-code uses the placeholder too: it has to
+    // resolve there as well as in the file name.
+    DynamicPrintConfig config = multifilament_config(2, {
+        { "filament_type", "ABS;PLA" },
+        { "enable_prime_tower", 0 },
+        { "filename_format", "{printing_filament_types}-{filament_type[initial_tool]}" },
+        { "machine_start_gcode", "; printing types: {printing_filament_types}" },
+    });
+
+    SECTION("only the filament the object is printed with, not filament 1") {
+        const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides{ { { "extruder", 2 } } };
+        Print print;
+        Model model;
+        init_print({ cube(20) }, print, model, config, &overrides);
+        const std::string gcode = Slic3r::Test::gcode(print);
+
+        CHECK(gcode.find("; printing types: PLA\n") != std::string::npos);
+        CHECK(print.output_filename() == "PLA-PLA.gcode");
+    }
+
+    SECTION("every type printed, joined with an underscore") {
+        const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides{ { { "extruder", 1 } }, { { "extruder", 2 } } };
+        Print print;
+        Model model;
+        init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+        const std::string gcode = Slic3r::Test::gcode(print);
+
+        CHECK(gcode.find("; printing types: ABS_PLA\n") != std::string::npos);
+        CHECK(print.output_filename() == "ABS_PLA-ABS.gcode");
+    }
+}
+
 TEST_CASE("Print::validate stacks independent warnings", "[Print][validate]")
 {
     // Two unrelated checks (region precise-wall + machine acceleration) must each
@@ -646,6 +832,135 @@ TEST_CASE("Print::validate tolerates a null warnings pointer", "[Print][validate
 
     StringObjectException err = print.validate();  // warnings == nullptr
     CHECK(err.string.empty());
+}
+
+TEST_CASE("Print::validate refuses a used filament with a flow ratio of 0", "[Print][validate][Regression]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("filament_flow_ratio", new ConfigOptionFloatsNullable{ 0. });
+
+    std::vector<StringObjectException> warnings;
+    StringObjectException err = validate_cubes(config, warnings);
+
+    CHECK_FALSE(err.string.empty());
+    CHECK_FALSE(err.is_warning);
+    CHECK(err.opt_key == "filament_flow_ratio");
+}
+
+TEST_CASE("Print::validate ignores a flow ratio of 0 on an unused filament", "[Print][validate]")
+{
+    // The cube prints with filament 1, so filament 2's ratio is never used.
+    DynamicPrintConfig config = multifilament_config(2, { { "filament_self_index", "1,2" } });
+    config.set_key_value("filament_flow_ratio", new ConfigOptionFloatsNullable{ 1., 0. });
+
+    std::vector<StringObjectException> warnings;
+    StringObjectException err = validate_cubes(config, warnings);
+
+    CHECK(err.string.empty());
+}
+
+TEST_CASE("Print::validate refuses a plate temperature of 0 only on Bambu Lab printers", "[Print][validate][Regression]")
+{
+    // Filament presets use 0 to mark an unsupported plate type; other printers also use it to print on an unheated bed.
+    const bool bbl = GENERATE(false, true);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("support_multi_bed_types", new ConfigOptionBool(true));
+    config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(btPTE));
+    config.set_key_value("textured_plate_temp", new ConfigOptionInts{ 0 });
+    config.set_key_value("textured_plate_temp_initial_layer", new ConfigOptionInts{ 0 });
+
+    Slic3r::Model model;
+    Slic3r::Print print;
+    print.set_machine(Machine::from_bambu_flag(bbl));
+    build_cubes(model, print, config, /*n=*/1, /*overlap=*/false);
+    std::vector<StringObjectException> warnings;
+    const StringObjectException err = print.validate(&warnings);
+
+    const auto is_bed_type = [](const StringObjectException& e) { return e.type == STRING_EXCEPT_FILAMENT_NOT_MATCH_BED_TYPE; };
+    const auto bed_type_warnings = std::count_if(warnings.begin(), warnings.end(), is_bed_type);
+    INFO("BBL " << bbl << ", error: " << err.string);
+    if (bbl) {
+        CHECK(is_bed_type(err));
+        CHECK(bed_type_warnings == 0);
+    } else {
+        CHECK(err.string.empty());
+        CHECK(bed_type_warnings == 1);
+    }
+}
+
+TEST_CASE("Only Bambu prints report an export conflict on an unheated bed", "[Print][Regression][sync-cold-bed]")
+{
+    const bool is_bambu = GENERATE(false, true);
+    const bool multi_bed = GENERATE(false, true);
+    CAPTURE(is_bambu, multi_bed);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("support_multi_bed_types", new ConfigOptionBool(multi_bed));
+    config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(btPTE));
+    config.set_key_value("textured_plate_temp", new ConfigOptionInts{ 0 });
+    config.set_key_value("textured_plate_temp_initial_layer", new ConfigOptionInts{ 0 });
+    config.set_deserialize_strict({ { "wall_loops", 1 } });
+
+    Print print;
+    print.set_machine(Machine::from_bambu_flag(is_bambu));
+    Model model;
+    init_print({ cube(10) }, print, model, config);
+
+    GCodeProcessorResult result;
+    Test::gcode(print, &result);
+    REQUIRE(std::any_of(result.moves.begin(), result.moves.end(), [](const GCodeProcessorResult::MoveVertex &move) {
+        return move.type == EMoveType::Extrude && move.extrusion_role == erExternalPerimeter;
+    }));
+    const std::vector<int> expected = is_bambu ? std::vector<int>{0} : std::vector<int>{};
+    CHECK(result.filament_printable_reuslt.conflict_filament == expected);
+}
+
+TEST_CASE("Print::validate checks skin and skeleton line widths only for Locked Zag infill", "[Print][validate][Regression]")
+{
+    const auto [pattern, rejected] = GENERATE(table<std::string, bool>({ { "crosshatch", false }, { "lockedzag", true } }));
+
+    // 100% of a 0.2 mm nozzle is no wider than a 0.2 mm layer. Thick bridges keep the bridge check out of it.
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "nozzle_diameter",            "0.2" },
+        { "layer_height",               "0.2" },
+        { "initial_layer_print_height", "0.2" },
+        { "skin_infill_line_width",     "100%" },
+        { "skeleton_infill_line_width", "100%" },
+        { "thick_bridges",              "1" },
+        { "thick_internal_bridges",     "1" },
+        { "sparse_infill_pattern",      pattern },
+    });
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException err = validate_cubes(config, warnings);
+
+    if (rejected)
+        CHECK(err.opt_key == "skin_infill_line_width");
+    else
+        CHECK(err.string.empty());
+}
+
+TEST_CASE("Print::validate accepts a thin bridge as wide as the layer is tall", "[Print][validate][Regression]")
+{
+    const auto [bridge_line_width, rejected] = GENERATE(table<std::string, bool>({ { "100%", false }, { "0.15", true } }));
+
+    // 0.2 mm layers on a 0.2 mm nozzle, without thick bridges.
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "nozzle_diameter",            "0.2" },
+        { "layer_height",               "0.2" },
+        { "initial_layer_print_height", "0.2" },
+        { "thick_bridges",              "0" },
+        { "bridge_line_width",          bridge_line_width },
+    });
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException err = validate_cubes(config, warnings);
+
+    if (rejected)
+        CHECK(err.opt_key == "bridge_line_width");
+    else
+        CHECK(err.string.empty());
 }
 
 TEST_CASE("Purge tower selection keeps ordinary printers on the classic path", "[Print][PurgeTower][Regression]")
@@ -768,6 +1083,21 @@ TEST_CASE("G-code lists the resolved extrusion-width settings", "[Print]")
     CHECK(with_first_layer.find("; first layer extrusion width") != std::string::npos);
 }
 
+// Firmware that scans the config block for "bed_temperature" (Anycubic Kobra) misreads bed_temperature_formula.
+TEST_CASE("The G-code config block omits bed_temperature_formula for non-BBL printers", "[Print]")
+{
+    Print print;
+    Model model;
+    Slic3r::Test::init_print({cube(20)}, print, model);
+    CHECK(Slic3r::Test::gcode(print).find("; bed_temperature_formula") == std::string::npos);
+
+    Print bbl_print;
+    Model bbl_model;
+    Slic3r::Test::init_print({cube(20)}, bbl_print, bbl_model);
+    bbl_print.set_machine(Machine::from_bambu_flag(true));
+    CHECK(Slic3r::Test::gcode(bbl_print).find("; bed_temperature_formula") != std::string::npos);
+}
+
 // gcode_skip_config_block suppresses the resolved-settings block while leaving the
 // header and executable blocks intact.
 TEST_CASE("gcode_skip_config_block omits the resolved-settings comment block", "[Print]")
@@ -801,6 +1131,24 @@ TEST_CASE("The estimated printing time comment stays near the end of the file", 
     const size_t line_start = gcode.rfind('\n', time_comment) + 1;
     const size_t trailing_lines = std::count(gcode.begin() + line_start, gcode.end(), '\n');
     CHECK(trailing_lines <= 5);
+}
+
+// The comment carries the first layer's time, not the start G-code's time. A 50 mm move at
+// F60 (1 mm/s) makes the start block about 50 s, so the two times format to different
+// strings and the check below tells them apart.
+TEST_CASE("The estimated first layer time comment reports the first layer", "[Print][Regression]")
+{
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model, { { "machine_start_gcode", "G1 X50 Y50 Z0.2 F60" } });
+
+    GCodeProcessorResult result;
+    const std::string gcode = Test::gcode(print, &result);
+
+    const float first_layer_time = result.initial_layer_time;
+    const float start_gcode_time = result.print_statistics.modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)].prepare_time;
+    REQUIRE(get_time_dhms(first_layer_time) != get_time_dhms(start_gcode_time));
+    CHECK(gcode.find(std::string("; estimated first layer printing time (normal mode) = ") + get_time_dhms(first_layer_time)) != std::string::npos);
 }
 
 // Custom G-code templates substitute placeholders during export.
@@ -839,6 +1187,123 @@ TEST_CASE("Custom G-code placeholders are substituted", "[Print]")
     CHECK(per_layer.find(";Layer:200 (0.1 mm) max 20\n") != std::string::npos);
 }
 
+// A finished export is reused, so a renamed plate needs the export step invalidated.
+TEST_CASE("Plate name reaches the G-code once G-code export is invalidated", "[Print]")
+{
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model, { { "machine_start_gcode", "; Plate {plate_name}" } });
+    print.set_status_silent();
+
+    ScopedTemporaryFile output(".gcode");
+    const auto export_and_read = [&print, &output]() {
+        print.process();
+        print.export_gcode(output.string(), nullptr, nullptr);
+        std::ifstream in(output.string(), std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    print.set_plate_name("First");
+    CHECK(export_and_read().find("; Plate First") != std::string::npos);
+    REQUIRE(print.finished());
+
+    // Renaming alone keeps the old export.
+    print.set_plate_name("Second");
+    CHECK(print.finished());
+    CHECK(export_and_read().find("; Plate First") != std::string::npos);
+
+    // Invalidating the export step re-emits the name without re-slicing.
+    print.set_gcode_file_invalidated();
+    CHECK_FALSE(print.finished());
+    CHECK(print.objects().front()->is_step_done(posSlice));
+    const std::string regenerated = export_and_read();
+    CHECK(regenerated.find("; Plate Second") != std::string::npos);
+    CHECK(regenerated.find("; Plate First") == std::string::npos);
+}
+
+TEST_CASE("Moving an object regenerates its supports only where they depend on the position", "[Print][Support]")
+{
+    const std::string support_type = GENERATE(as<std::string>{}, "tree(auto)", "normal(auto)");
+    CAPTURE(support_type);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    // init_print turns gcode_comments on in its own copy, so the re-apply below differs in the position only.
+    config.set_deserialize_strict({ { "enable_support", 1 }, { "support_type", support_type }, { "gcode_comments", 1 } });
+    Print print;
+    Model model;
+    init_print({ TestMesh::overhang }, print, model, config);
+    print.process();
+    REQUIRE(print.objects().front()->is_step_done(posSupportMaterial));
+
+    // Tree supports follow the first instance only, so a copy beside it keeps them.
+    ModelInstance &instance = *model.objects.front()->instances.front();
+    model.objects.front()->add_instance(instance)->set_offset(instance.get_offset() + Vec3d(60., 0., 0.));
+    print.apply(model, config);
+    CHECK(print.objects().front()->is_step_done(posSupportMaterial));
+
+    instance.set_offset(instance.get_offset() + Vec3d(10., 0., 0.));
+    print.apply(model, config);
+    // Tree supports are clipped to the bed shape at the instance position, normal supports are not.
+    CHECK(print.objects().front()->is_step_done(posSupportMaterial) == (support_type == "normal(auto)"));
+}
+
+// The background thread drops its own export when an in-place edit of the file fails. The print's cancel
+// callback stops that thread and waits for it, so the invalidation must not call it.
+TEST_CASE("An export the background thread invalidates is written again without re-slicing", "[Print]")
+{
+    // Declared before the print, whose destructor calls the cancel callback too.
+    bool cancel_called = false;
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model);
+    print.set_status_silent();
+    print.set_cancel_callback([&cancel_called]() { cancel_called = true; });
+
+    ScopedTemporaryFile output(".gcode");
+    print.process();
+    print.export_gcode(output.string(), nullptr, nullptr);
+    REQUIRE(print.finished());
+    // What a post-processing script that failed half way leaves in the file.
+    std::ofstream(output.string(), std::ios::app) << "; half edited\n";
+
+    print.invalidate_gcode_export_from_worker();
+    CHECK_FALSE(print.finished());
+    CHECK_FALSE(cancel_called);
+    CHECK(print.objects().front()->is_step_done(posSlice));
+
+    print.process();
+    print.export_gcode(output.string(), nullptr, nullptr);
+    CHECK(print.finished());
+    std::ifstream in(output.string(), std::ios::binary);
+    const std::string gcode((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(gcode.find("; half edited") == std::string::npos);
+}
+
+// The layer change G-code runs before its layer prints, so the layer mass it gets is the previous layer's.
+TEST_CASE("Layer change G-code gets the previous layer's mass under both placeholder names", "[Print]")
+{
+    const std::string gcode = slice({ cube(20) }, {
+        { "filament_density",   1.24 },
+        // curr_layer_mass is Bambu Studio's name for previous_layer_mass.
+        { "layer_change_gcode", ";Mass:[layer_num] {if previous_layer_mass > 0}printed{else}none{endif} "
+                                "{if previous_layer_mass == curr_layer_mass}same{else}different{endif}" },
+    });
+    // Nothing is printed before the first layer change; layer 0 is printed before the second.
+    CHECK(gcode.find(";Mass:0 none same\n") != std::string::npos);
+    CHECK(gcode.find(";Mass:1 printed same\n") != std::string::npos);
+}
+
+TEST_CASE("Start G-code gets the wipe tower wait position under both placeholder names", "[Print]")
+{
+    // wipe_tower_center_pos_* are Bambu Studio's names for wipe_tower_wait_pos_*.
+    const std::string gcode = slice({ cube(20) }, {
+        { "machine_start_gcode", "; Wait {if wipe_tower_wait_pos_valid}set{else}unset{endif} "
+                                 "{if wipe_tower_center_pos_valid}set{else}unset{endif} "
+                                 "[wipe_tower_wait_pos_x],[wipe_tower_wait_pos_y] [wipe_tower_center_pos_x],[wipe_tower_center_pos_y]" },
+    });
+    // A single-filament print has no wipe tower, so neither name has a position.
+    CHECK(gcode.find("; Wait unset unset 0,0 0,0\n") != std::string::npos);
+}
+
 TEST_CASE("Timelapse G-code gets the snapshot placeholders on bed slingers and other printers", "[Print]")
 {
     const std::string structure = GENERATE(as<std::string>{}, "i3", "corexy");
@@ -863,7 +1328,7 @@ TEST_CASE("The first filament start G-code on Bambu Lab printers gets the layer 
     Print print;
     Model model;
     init_print({ cube(20) }, print, model, config);
-    print.is_BBL_printer() = true;
+    print.set_machine(Machine::from_bambu_flag(true));
 
     std::string gcode;
     REQUIRE_NOTHROW(gcode = Slic3r::Test::gcode(print));
@@ -898,7 +1363,7 @@ TEST_CASE("Print statistics in custom G-code match the final print statistics", 
     Print print;
     Model model;
     init_print({ cube(20) }, print, model, config);
-    print.is_BBL_printer() = is_bbl;
+    print.set_machine(Machine::from_bambu_flag(is_bbl));
 
     std::string gcode;
     REQUIRE_NOTHROW(gcode = Slic3r::Test::gcode(print));
@@ -951,8 +1416,9 @@ TEST_CASE("export_gcode writes G-code without a result pointer", "[Print][export
     Slic3r::Test::init_print({cube(20)}, print, model);
     print.process();
 
-    SECTION("non-BBL printer") {}
-    SECTION("BBL printer") { print.is_BBL_printer() = true; }
+    const bool bbl_printer = GENERATE(false, true);
+    CAPTURE(bbl_printer);
+    print.set_machine(Machine::from_bambu_flag(bbl_printer));
 
     ScopedTemporaryFile temp(".gcode");
     REQUIRE_NOTHROW(print.export_gcode(temp.string(), nullptr, nullptr));
@@ -966,13 +1432,16 @@ TEST_CASE("export_gcode writes G-code without a result pointer", "[Print][export
 TEST_CASE("Exporting a sliced print again gives the same G-code", "[Print][export_gcode][Regression]")
 {
     const int instances = GENERATE(1, 3);
-    CAPTURE(instances);
+    // Whether chaining reverses support or infill.
+    const bool support = GENERATE(false, true);
+    CAPTURE(instances, support);
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     TestMesh           mesh   = TestMesh::ipadstand;
-    SECTION("infill reversed by chaining") { config.set_deserialize_strict({{"sparse_infill_pattern", "gyroid"}}); }
-    SECTION("support reversed by chaining") {
+    if (support) {
         mesh = TestMesh::overhang;
         config.set_deserialize_strict({{"enable_support", true}, {"support_interface_pattern", "concentric"}});
+    } else {
+        config.set_deserialize_strict({{"sparse_infill_pattern", "gyroid"}});
     }
     Print print;
     Model model;
@@ -997,6 +1466,23 @@ TEST_CASE("Exporting a sliced print again gives the same G-code", "[Print][expor
     CHECK(first.size() == second.size());
 }
 
+// Peak Z of the first object printed in by-object G-code: the highest extrusion before Z drops back
+// to the first layer, which with by-object printing only happens at an object change.
+static double first_object_peak_z(const std::string &gcode)
+{
+    double first_object_peak_z = 0.0;
+    double running_peak        = 0.0;
+    GCodeReader reader;
+    reader.parse_buffer(gcode, [&] (GCodeReader& self, const GCodeReader::GCodeLine& line) {
+        if (first_object_peak_z != 0.0 || !line.extruding(self)) return; // ignore travels (e.g. start-gcode Z lift)
+        if (running_peak > 1.0 && self.z() < 1.0)
+            first_object_peak_z = running_peak;
+        else
+            running_peak = std::max(running_peak, static_cast<double>(self.z()));
+    });
+    return first_object_peak_z;
+}
+
 TEST_CASE("Sequential printing follows model order", "[Print]")
 {
     // Two objects of different heights, taller one added first. Orca prints
@@ -1008,21 +1494,629 @@ TEST_CASE("Sequential printing follows model order", "[Print]")
         { "z_hop",                      0 }
     });
 
-    // The first object's height is the peak Z reached before Z drops back to the
-    // first layer (the object change). With by-object printing only an object
-    // change returns Z to the bottom.
-    double first_object_peak_z = 0.0;
-    double running_peak        = 0.0;
-    GCodeReader reader;
-    reader.parse_buffer(gcode, [&] (GCodeReader& self, const GCodeReader::GCodeLine& line) {
-        if (first_object_peak_z != 0.0 || !line.extruding(self)) return; // ignore travels (e.g. start-gcode Z lift)
-        if (running_peak > 1.0 && self.z() < 1.0)
-            first_object_peak_z = running_peak;
-        else
-            running_peak = std::max(running_peak, static_cast<double>(self.z()));
-    });
+    REQUIRE_THAT(first_object_peak_z(gcode), Catch::Matchers::WithinAbs(20.0, 0.3));
+}
 
-    REQUIRE_THAT(first_object_peak_z, Catch::Matchers::WithinAbs(20.0, 0.3));
+// 20 mm boxes of the given heights, in list order, 60 mm apart in X at the same Y, so they share a
+// Y band but are far enough apart for the toolhead radius rule. The rod is lowered to 25 mm, so a
+// 30 mm box reaches above it and a 10 mm one does not.
+static void place_boxes_in_one_y_band(const std::vector<double> &heights, Print &print, Model &model)
+{
+    std::vector<TriangleMesh> meshes;
+    for (size_t i = 0; i < heights.size(); ++i) {
+        TriangleMesh box = make_cube(20, 20, heights[i]);
+        box.translate(float(80 + 80 * i), 80.f, 0.f);
+        meshes.push_back(std::move(box));
+    }
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_rod", 25 },
+        { "skirt_loops",                      0 },
+        { "layer_height",                     0.2 },
+        { "initial_layer_print_height",       0.2 },
+        { "z_hop",                            0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+}
+
+static const StringObjectException *find_order_warning(const std::vector<StringObjectException> &warnings)
+{
+    auto it = std::find_if(warnings.begin(), warnings.end(),
+        [](const StringObjectException &w) { return w.string.find("is printed later than its place in the object list") != std::string::npos; });
+    return it == warnings.end() ? nullptr : &*it;
+}
+
+TEST_CASE("Sequential printing accepts a taller object listed first and over the rod height", "[Print]")
+{
+    Print print;
+    Model model;
+    place_boxes_in_one_y_band({ 30, 10 }, print, model);
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException error = print.validate(&warnings);
+    INFO(error.string);
+    REQUIRE(error.string.empty());
+
+    // The print no longer follows the object list, so the user is told about the taller object,
+    // which is held back to clear the rod, and the notification jumps to it.
+    const StringObjectException *order_warning = find_order_warning(warnings);
+    REQUIRE(order_warning != nullptr);
+    CHECK(order_warning->object == print.model().objects.front()->instances.front());
+    CHECK(order_warning->string.find('\n') == std::string::npos); // only the taller object is named
+}
+
+TEST_CASE("Sequential printing prints the shorter object first when the taller one is over the rod height", "[Print]")
+{
+    Print print;
+    Model model;
+    place_boxes_in_one_y_band({ 30, 10 }, print, model);
+
+    REQUIRE_THAT(first_object_peak_z(Test::gcode(print)), Catch::Matchers::WithinAbs(10.0, 0.3));
+}
+
+TEST_CASE("Sequential printing keeps a list order that already clears the rod", "[Print]")
+{
+    Print print;
+    Model model;
+    place_boxes_in_one_y_band({ 10, 30 }, print, model);
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException error = print.validate(&warnings);
+    INFO(error.string);
+    REQUIRE(error.string.empty());
+    CHECK(find_order_warning(warnings) == nullptr);
+    REQUIRE_THAT(first_object_peak_z(Test::gcode(print)), Catch::Matchers::WithinAbs(10.0, 0.3));
+}
+
+TEST_CASE("Sequential printing still rejects two objects over the rod height that share a Y band", "[Print]")
+{
+    Print print;
+    Model model;
+    place_boxes_in_one_y_band({ 30, 30 }, print, model);
+
+    CHECK_THAT(print.validate().string, Catch::Matchers::ContainsSubstring("too tall"));
+}
+
+TEST_CASE("Sequential printing keeps copies of one object in their list order", "[Print]")
+{
+    // Every copy of an object shares its object index, so ordering by that alone leaves the copies to
+    // the sort, which shuffles them once there are enough. Nothing here comes near the rod: 200 copies
+    // of a part lower than the nozzle, on a grid, so nothing needs reordering.
+    std::vector<TriangleMesh> meshes;
+    meshes.push_back(make_cube(5, 5, 2));
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",     "by object" },
+        { "skirt_loops",        0 },
+        { "layer_change_gcode", "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false, /*instances=*/200);
+    const ModelInstancePtrs &instances = model.objects.front()->instances;
+    for (size_t k = 0; k < instances.size(); ++k)
+        instances[k]->set_offset(Vec3d(10. + 12. * double(k % 15), 10. + 12. * double(k / 15), instances[k]->get_offset().z()));
+    print.apply(model, config);
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException error = print.validate(&warnings);
+    INFO(error.string);
+    REQUIRE(error.string.empty());
+    CHECK(find_order_warning(warnings) == nullptr);
+    // validate() records the print order on the print's own copy of the model.
+    const ModelInstancePtrs &copies = print.model().objects.front()->instances;
+    CHECK(std::is_sorted(copies.begin(), copies.end(),
+                         [](const ModelInstance *l, const ModelInstance *r) { return l->arrange_order < r->arrange_order; }));
+}
+
+TEST_CASE("Sequential printing keeps rotated copies of one object in their list order", "[Print]")
+{
+    // Copies of one object that differ in rotation get one PrintObject each, and print.objects() lists
+    // those groups by transformation. Ordering by the object index alone therefore follows that
+    // grouping instead of the object list, and every second copy here prints out of place.
+    // The mesh is centred on the object origin, so the rotation turns the footprint in place instead
+    // of moving it, and the grid spacing below stays clear of the clearance radius.
+    TriangleMesh cube = make_cube(5, 5, 2);
+    cube.translate(-2.5f, -2.5f, 0.f);
+    std::vector<TriangleMesh> meshes;
+    meshes.push_back(std::move(cube));
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",     "by object" },
+        { "skirt_loops",        0 },
+        { "layer_change_gcode", "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false, /*instances=*/200);
+    const ModelInstancePtrs &instances = model.objects.front()->instances;
+    for (size_t k = 0; k < instances.size(); ++k) {
+        instances[k]->set_offset(Vec3d(10. + 12. * double(k % 15), 10. + 12. * double(k / 15), instances[k]->get_offset().z()));
+        if (k % 2 != 0)
+            instances[k]->set_rotation(Vec3d(0., 0., PI / 2));
+    }
+    print.apply(model, config);
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException error = print.validate(&warnings);
+    INFO(error.string);
+    REQUIRE(error.string.empty());
+    CHECK(find_order_warning(warnings) == nullptr);
+
+    // validate() numbered the instances it ordered; the copies must be numbered in list order.
+    const ModelInstancePtrs &copies = print.model().objects.front()->instances;
+    for (size_t k = 0; k < copies.size(); ++k)
+        REQUIRE(copies[k]->arrange_order == int(k + 1));
+
+    // The G-code export orders the instances from those numbers.
+    const std::vector<const PrintInstance *> ordered = sort_object_instances_by_model_order(print);
+    REQUIRE(ordered.size() == copies.size());
+    for (size_t k = 0; k < copies.size(); ++k)
+        REQUIRE(ordered[k]->model_instance == copies[k]);
+}
+
+TEST_CASE("Sequential printing still lets objects below the rod use the rod height when the lid is lower", "[Print]")
+{
+    // Some stock profiles put the lid below the rod, such as the Creality Ender-3 V3 KE (lid 34 mm,
+    // rod 47 mm). An object that shares a Y band with a later one is checked against the rod height
+    // instead of the lid, so two 40 mm boxes side by side in X still slice.
+    std::vector<TriangleMesh> meshes;
+    for (size_t i = 0; i < 2; ++i) {
+        TriangleMesh box = make_cube(20, 20, 40);
+        box.translate(float(80 + 80 * i), 80.f, 0.f);
+        meshes.push_back(std::move(box));
+    }
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_lid", 34 },
+        { "extruder_clearance_height_to_rod", 47 },
+        { "skirt_loops",                      0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.empty());
+}
+
+TEST_CASE("Sequential printing counts only the part of an object above the rod height", "[Print]")
+{
+    // Each object is a 2 mm slab carrying one fin on its front (-Y) or back (+Y) edge, with the rod at
+    // 25 mm. The slabs share a Y band, but the rod can only hit the fins. Each fin is checked against
+    // the other slab's footprint widened by half of extruder_clearance_radius, not against the other
+    // fin: facing away from each other, neither fin is within that range; facing each other, both are,
+    // and no print order works. With one of each, only the first slab's fin is, so the second slab has to
+    // print first.
+    enum class Fins { FacingAway, FacingEachOther, OneOfEach };
+    const Fins fins = GENERATE(Fins::FacingAway, Fins::FacingEachOther, Fins::OneOfEach);
+    // A raised object (snap to the bed turned off) whose own height is below the rod but whose top is
+    // above it must get the same rule.
+    const bool raised = GENERATE(false, true);
+    // A per-object skirt that reaches the rod is a wall around the whole footprint, so the rod can hit
+    // all of it: the plate is refused whichever way the fins face, as it was before this rule. That is
+    // a draft shield (as tall as the object) or a skirt whose skirt_height reaches the rod.
+    enum class Skirt { None, DraftShield, Tall };
+    const Skirt skirt = GENERATE(Skirt::None, Skirt::DraftShield, Skirt::Tall);
+    CAPTURE(int(fins), raised, int(skirt));
+
+    const double fin_height = raised ? 20. : 29.5;
+    const double raise_by   = raised ? 10. : 0.;
+    auto slab_with_fin = [fin_height](bool fin_at_back, double x, double y) {
+        TriangleMesh slab = make_cube(40, 30, 2);
+        TriangleMesh fin  = make_cube(8, 2, fin_height);
+        fin.translate(16.f, fin_at_back ? 28.f : 0.f, 0.f);
+        slab.merge(fin);
+        slab.translate(float(x), float(y), 0.f);
+        return slab;
+    };
+    // The first slab sits further back (+Y), so its front fin faces the second slab.
+    std::vector<TriangleMesh> meshes;
+    meshes.push_back(slab_with_fin(fins == Fins::FacingAway, 40, 85));
+    meshes.push_back(slab_with_fin(fins == Fins::FacingEachOther, 170, 45));
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_rod", 25 },
+        // The rod reaches half of the default 40 mm radius; the fins are 18 mm clear when facing away.
+        { "extruder_clearance_dist_to_rod",   20 },
+        { "skirt_loops",                      0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    if (skirt == Skirt::DraftShield)
+        config.set_deserialize_strict({
+            { "draft_shield", "enabled" },
+            { "skirt_type",   "perobject" },
+            { "skirt_loops",  1 }
+        });
+    else if (skirt == Skirt::Tall)
+        config.set_deserialize_strict({
+            { "skirt_type",   "perobject" },
+            { "skirt_loops",  1 },
+            { "skirt_height", 160 } // layers, well above the 25 mm rod at the default max layer height
+        });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+    if (raised) {
+        for (ModelObject *object : model.objects) {
+            ModelInstance *instance = object->instances.front();
+            instance->set_offset(instance->get_offset() + Vec3d(0., 0., raise_by));
+        }
+        print.apply(model, config);
+        REQUIRE(print.objects().front()->height() <= scale_(25.));
+        REQUIRE(print.objects().front()->max_z() > scale_(25.));
+    }
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    const bool refused = fins == Fins::FacingEachOther || skirt != Skirt::None;
+    if (refused)
+        CHECK(error.find("too tall") != std::string::npos);
+    else
+        CHECK(error.empty());
+    if (fins == Fins::OneOfEach && !refused) {
+        // validate() records the print order on the print's own copy of the model.
+        const ModelObjectPtrs &objects = print.model().objects;
+        CHECK(objects[1]->instances.front()->arrange_order < objects[0]->instances.front()->arrange_order);
+    }
+}
+
+// Two 2 mm slabs side by side in X, each with one fin above the rod, the fins facing away from each
+// other so only the fins can meet the rod. Mesh coordinates, so the first slab sits further back (+Y).
+static std::vector<TriangleMesh> slabs_with_fins_facing_away(double fin_height, double low_fin_height)
+{
+    auto slab = [&](bool fin_at_back, double x, double y) {
+        TriangleMesh mesh = make_cube(40, 30, 2);
+        TriangleMesh fin  = make_cube(8, 2, fin_height);
+        fin.translate(16.f, fin_at_back ? 28.f : 0.f, 0.f);
+        mesh.merge(fin);
+        if (low_fin_height > 0.) {
+            // A second, lower fin on the opposite edge, facing the other slab.
+            TriangleMesh low_fin = make_cube(8, 2, low_fin_height);
+            low_fin.translate(16.f, fin_at_back ? 0.f : 28.f, 0.f);
+            mesh.merge(low_fin);
+        }
+        mesh.translate(float(x), float(y), 0.f);
+        return mesh;
+    };
+    std::vector<TriangleMesh> meshes;
+    meshes.push_back(slab(true, 40, 85));
+    meshes.push_back(slab(false, 170, 45));
+    return meshes;
+}
+
+TEST_CASE("Sequential printing checks the part above the rod against the rod's full reach", "[Print]")
+{
+    // Bambu Lab A1 mini values: half the toolhead radius is 36.5 mm, but the rod reaches 56.5 mm from the
+    // nozzle. The facing-away fins are farther apart than the first and closer than the second, so they only
+    // clear when the rod's reach is the smaller of the two.
+    const double dist_to_rod = GENERATE(0., 56.5);
+    CAPTURE(dist_to_rod);
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_radius",        73 },
+        { "extruder_clearance_height_to_rod", 25 },
+        { "extruder_clearance_dist_to_rod",   dist_to_rod },
+        { "skirt_loops",                      0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(slabs_with_fins_facing_away(29.5, 0.), print, model, config, nullptr, /*arrange=*/false);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    if (dist_to_rod > 36.5)
+        CHECK(error.find("too tall") != std::string::npos);
+    else
+        CHECK(error.empty());
+}
+
+TEST_CASE("Sequential printing keeps the rod's reach within the object", "[Print]")
+{
+    // Snapmaker U1 values, which leave Distance to rod at its default. The boxes clear the radius in X and
+    // are 38 mm apart in Y, more than half the radius but less than Distance to rod. The reach past half
+    // the radius only widens the part above the rod up to the object's own footprint, so they still validate.
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_radius",        72.5 },
+        { "extruder_clearance_height_to_rod", 27.5 },
+        { "skirt_loops",                      0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    REQUIRE(config.opt_float("extruder_clearance_dist_to_rod") > 38.);
+
+    std::vector<TriangleMesh> meshes;
+    for (const Vec2f &position : { Vec2f(20.f, 40.f), Vec2f(130.f, 110.f) }) {
+        TriangleMesh box = make_cube(32, 32, 32);
+        box.translate(position.x(), position.y(), 0.f);
+        meshes.push_back(std::move(box));
+    }
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.empty());
+}
+
+TEST_CASE("Sequential printing counts a raft toward what reaches the rod", "[Print]")
+{
+    // Each slab has a tall fin facing away from the other slab and a lower fin facing it. Without a raft
+    // the lower fin stays under the rod and the plate validates; a raft lifts it above the rod, and then
+    // the lower fins meet.
+    const bool raft = GENERATE(false, true);
+    CAPTURE(raft);
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_rod", 25 },
+        { "extruder_clearance_dist_to_rod",   20 },
+        { "skirt_loops",                      0 },
+        { "raft_layers",                      raft ? 3 : 0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(slabs_with_fins_facing_away(29.5, 24.8), print, model, config, nullptr, /*arrange=*/false);
+    if (raft)
+        REQUIRE(print.objects().front()->slicing_parameters().object_print_z_min > 0.2);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    if (raft)
+        CHECK(error.find("too tall") != std::string::npos);
+    else
+        CHECK(error.empty());
+}
+
+TEST_CASE("Sequential printing refuses objects a raft lifts above the rod when the lid is below it", "[Print]")
+{
+    // With the lid below the rod, an object that shares a Y band with a later one is checked against the
+    // rod height instead of the lid. The fins face away from each other and stay below the rod on their
+    // own, but the raft lifts their tops above it. Above the rod, only the last object may also be taller
+    // than the lid, and both slabs are, so the plate is refused, as it is with fins that tall and no raft.
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_lid", 20 },
+        { "extruder_clearance_height_to_rod", 25 },
+        { "extruder_clearance_dist_to_rod",   20 },
+        { "skirt_loops",                      0 },
+        { "raft_layers",                      3 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(slabs_with_fins_facing_away(24.8, 0.), print, model, config, nullptr, /*arrange=*/false);
+    REQUIRE(24.8 + print.objects().front()->slicing_parameters().object_print_z_min > 25.);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.find("too tall") != std::string::npos);
+}
+
+TEST_CASE("Sequential printing applies an instance's rotation to the part above the rod", "[Print]")
+{
+    // The fins face away from each other in the meshes, but each instance is turned 180 degrees about its
+    // own center, so on the bed they face each other and no print order works.
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_rod", 25 },
+        { "extruder_clearance_dist_to_rod",   20 },
+        { "skirt_loops",                      0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(slabs_with_fins_facing_away(29.5, 0.), print, model, config, nullptr, /*arrange=*/false);
+    for (ModelObject *object : model.objects) {
+        ModelInstance *instance = object->instances.front();
+        const Vec3d    center   = object->instance_bounding_box(0).center();
+        const Vec3d    offset   = instance->get_offset();
+        instance->set_rotation(Vec3d(0., 0., PI));
+        // A half turn about the instance origin moves the object too; shift it back so it turns in place.
+        instance->set_offset(Vec3d(2. * center.x() - offset.x(), 2. * center.y() - offset.y(), offset.z()));
+        REQUIRE((object->instance_bounding_box(0).center() - center).norm() < EPSILON);
+    }
+    print.apply(model, config);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.find("too tall") != std::string::npos);
+}
+
+TEST_CASE("By-layer As object list keeps copies of one object in their list order", "[Print]")
+{
+    // validate() numbers the instances through sort_object_instances_by_model_order(print, true). Copies
+    // of one object used to all share one order key, and print.objects() does not list them in list order:
+    // every second copy is rotated here, which splits them into separate PrintObjects. The G-code export
+    // and the sequence labels print in the order those numbers assign.
+    std::vector<TriangleMesh> meshes;
+    meshes.push_back(make_cube(5, 5, 2));
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",     "by layer" },
+        { "print_order",        "as_obj_list" },
+        { "skirt_loops",        0 },
+        { "layer_change_gcode", "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false, /*instances=*/200);
+    const ModelInstancePtrs &instances = model.objects.front()->instances;
+    for (size_t k = 0; k < instances.size(); ++k) {
+        instances[k]->set_offset(Vec3d(10. + 12. * double(k % 15), 10. + 12. * double(k / 15), instances[k]->get_offset().z()));
+        if (k % 2 != 0)
+            instances[k]->set_rotation(Vec3d(0., 0., PI / 2));
+    }
+    print.apply(model, config);
+
+    std::vector<StringObjectException> warnings;
+    const StringObjectException error = print.validate(&warnings);
+    INFO(error.string);
+    REQUIRE(error.string.empty());
+
+    // validate() numbered the instances it ordered; copies must be numbered in list order.
+    const ModelInstancePtrs &copies = print.model().objects.front()->instances;
+    for (size_t k = 0; k < copies.size(); ++k)
+        REQUIRE(copies[k]->arrange_order == int(k + 1));
+
+    // The As object list path of the G-code export orders the instances from those numbers.
+    const std::vector<const PrintInstance *> ordered = sort_object_instances_by_model_order(print);
+    REQUIRE(ordered.size() == copies.size());
+    for (size_t k = 0; k < copies.size(); ++k)
+        REQUIRE(ordered[k]->model_instance == copies[k]);
+}
+
+TEST_CASE("Sequential printing prints last a raised object that only clears the lid there", "[Print]")
+{
+    // A raised object (snap to the bed turned off) whose own height is below the lid but whose top is above
+    // it. Only the last object may reach above the lid, so it has to print last, although it comes first in
+    // the object list.
+    std::vector<TriangleMesh> meshes;
+    TriangleMesh raised = make_cube(10, 10, 10);
+    raised.translate(40.f, 40.f, 0.f);
+    meshes.push_back(std::move(raised));
+    TriangleMesh low = make_cube(10, 10, 5);
+    low.translate(140.f, 140.f, 0.f);
+    meshes.push_back(std::move(low));
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_lid", 30 },
+        { "extruder_clearance_height_to_rod", 25 },
+        { "skirt_loops",                      0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+    ModelInstance *instance = model.objects.front()->instances.front();
+    instance->set_offset(instance->get_offset() + Vec3d(0., 0., 25.));
+    print.apply(model, config);
+    REQUIRE(print.objects().front()->height() <= scale_(30.));
+    REQUIRE(print.objects().front()->max_z() > scale_(30.));
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.empty());
+    // validate() records the print order on the print's own copy of the model.
+    const ModelObjectPtrs &objects = print.model().objects;
+    CHECK(objects[0]->instances.front()->arrange_order > objects[1]->instances.front()->arrange_order);
+}
+
+TEST_CASE("Sequential printing counts a raft toward the height checked against the rod", "[Print]")
+{
+    // Two 24.8 mm boxes that share a Y band, on a 3 layer raft. The boxes alone stay below the 25 mm rod,
+    // but the raft lifts their tops above it, so whichever prints first is in the rod's way while the other
+    // one prints.
+    std::vector<TriangleMesh> meshes;
+    for (float x : { 40.f, 150.f }) {
+        TriangleMesh box = make_cube(20, 20, 24.8);
+        box.translate(x, 80.f, 0.f);
+        meshes.push_back(std::move(box));
+    }
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "extruder_clearance_height_to_rod", 25 },
+        { "skirt_loops",                      0 },
+        { "raft_layers",                      3 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+    REQUIRE(24.8 + print.objects().front()->slicing_parameters().object_print_z_min > 25.);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.find("too tall") != std::string::npos);
+}
+
+TEST_CASE("Sequential printing counts a raft toward whether an object is short", "[Print]")
+{
+    // Objects below nozzle_height only need to clear the nozzle cone, so they may stand close together,
+    // and their skirt is kept at its full distance. A raft lifts a 2 mm slab past the 2.5 mm nozzle_height,
+    // so the slabs need the toolhead radius between them and the skirt offset of a tall object.
+    const bool raft = GENERATE(false, true);
+    std::vector<TriangleMesh> meshes;
+    for (size_t i = 0; i < 2; ++i) {
+        TriangleMesh slab = make_cube(20, 20, 2);
+        slab.translate(float(80 + 30 * i), 80.f, 0.f); // 10 mm apart, within the 40 mm toolhead radius
+        meshes.push_back(std::move(slab));
+    }
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",            "by object" },
+        { "nozzle_height",             2.5 },
+        { "extruder_clearance_radius", 40 },
+        { "skirt_loops",               1 },
+        { "skirt_type",                "perobject" },
+        { "raft_layers",               raft ? 3 : 0 },
+        { "layer_change_gcode",        "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+    REQUIRE((2. + print.objects().front()->slicing_parameters().object_print_z_min > 2.5) == raft);
+
+    CHECK(print.is_all_objects_are_short() == ! raft);
+    CHECK(print.object_skirt_offset() > 0.f);
+    const std::string error = print.validate().string;
+    INFO(error);
+    if (raft)
+        CHECK(error.find("too close to others") != std::string::npos);
+    else
+        CHECK(error.empty());
+}
+
+TEST_CASE("Sequential printing measures objects on a belt printer by the model's top", "[Print][belt]")
+{
+    // On a belt printer object_print_z_max is the height in the tilted slicing frame: at 45 degrees a 30 mm
+    // cube is over 42 mm tall there. The rod clears the model's own top, so two cubes side by side in X with
+    // the rod at 36 mm still slice, as the printable-height check in validate() also measures them.
+    std::vector<TriangleMesh> meshes;
+    for (size_t i = 0; i < 2; ++i) {
+        TriangleMesh box = make_cube(30, 30, 30);
+        box.translate(float(80 + 80 * i), 80.f, 0.f);
+        meshes.push_back(std::move(box));
+    }
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "print_sequence",                   "by object" },
+        { "belt_printer",                     1 },
+        { "belt_slice_rotation",              "x" },
+        { "belt_slice_rotation_angle",        45 },
+        { "extruder_clearance_height_to_lid", 50 },
+        { "extruder_clearance_height_to_rod", 36 },
+        { "skirt_loops",                      0 },
+        { "z_hop",                            0 },
+        { "layer_change_gcode",               "G92 E0\n" } // validate() relative-E reset
+    });
+    Print print;
+    Model model;
+    Test::init_print(std::move(meshes), print, model, config, nullptr, /*arrange=*/false);
+    REQUIRE(print.objects().front()->slicing_parameters().object_print_z_max > 36.);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.empty());
 }
 
 // A sequential (by-object) print must publish the print-level nozzle group result just
@@ -1136,9 +2230,14 @@ TEST_CASE("Belt printers refuse an object taller than the gantry clearance", "[P
 // On a belt every tilted layer starts on the belt, so "the first layers" the fan stays off
 // for are a band along the belt, not the first slicing layers. The generator marks where
 // each extrusion segment enters and leaves that band and the cooling buffer keeps the fan
-// off inside it, on every layer.
+// off inside it, on every layer. The lowest wall of each tilted layer rests on the belt with
+// its nozzle half a layer plus half its width up (0.1 + 0.21 mm here), so a band of one
+// first layer has to be judged from the bead, not the nozzle, to hold it.
 TEST_CASE("Belt printers keep the part fan off within the band above the belt", "[Print][belt][Cooling]")
 {
+    // Fan-off layers, and the gantry Y below which an extrusion is well inside that band.
+    const auto [fan_off_layers, band_y] = GENERATE(table<int, double>({ { 1, 0.35 }, { 3, 0.45 } }));
+    CAPTURE(fan_off_layers);
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({
         { "belt_printer",                 1 },
@@ -1151,9 +2250,8 @@ TEST_CASE("Belt printers keep the part fan off within the band above the belt", 
         { "initial_layer_print_height",   0.2 },
         { "skirt_loops",                  0 },
         { "z_hop",                        0 },
-        // Three layers, 0.6 mm: the lowest wall of each tilted layer is centred about 0.3 mm
-        // above the belt (half a line width in from the contact edge).
-        { "close_fan_the_first_x_layers", 3 },
+        { "outer_wall_line_width",        0.42 },
+        { "close_fan_the_first_x_layers", fan_off_layers },
         { "full_fan_speed_layer",         0 },
         { "fan_min_speed",                100 },
         { "fan_max_speed",                100 },
@@ -1170,9 +2268,9 @@ TEST_CASE("Belt printers keep the part fan off within the band above the belt", 
     CHECK(gcode.find(";_BELT_BAND") == std::string::npos);
 
     // With this axis mapping machine Y is the height above the belt along the gantry. Walk
-    // the moves with the fan state: extrusions that stay within 0.45 mm of the belt are well
-    // inside the band and must print with the fan off; extrusions that stay 5 mm clear of it
-    // must print with it on. The first three slicing layers have the fan off altogether.
+    // the moves with the fan state: extrusions that stay below band_y are well inside the band
+    // and must print with the fan off; extrusions that stay 5 mm clear of it must print with
+    // it on. The first fan_off_layers slicing layers have the fan off altogether.
     size_t in_band = 0, in_band_fan_on = 0, clear = 0, clear_fan_off = 0;
     int    layer   = -1;
     bool   fan_on  = false;
@@ -1194,8 +2292,8 @@ TEST_CASE("Belt printers keep the part fan off within the band above the belt", 
                 continue;
             const double y_new     = std::atof(cmd.c_str() + ypos + 2);
             const bool   extruding = epos != std::string::npos && std::atof(cmd.c_str() + epos + 2) > 0.;
-            if (extruding && layer >= 3) {
-                if (std::max(y, y_new) < 0.45) {
+            if (extruding && layer >= fan_off_layers) {
+                if (std::max(y, y_new) < band_y) {
                     ++ in_band;
                     in_band_fan_on += fan_on;
                 } else if (std::min(y, y_new) > 5.) {
@@ -1210,6 +2308,151 @@ TEST_CASE("Belt printers keep the part fan off within the band above the belt", 
     CHECK(in_band_fan_on == 0);
     CHECK(clear > 20);
     CHECK(clear_fan_off == 0);
+}
+
+// On a belt one wall loop runs from the belt up the part, and whether a path is on the first
+// layer, and its step of the slow_down_layers ramp, set its speed, flow and acceleration as a
+// whole.  Each part of the loop must take the settings of its own height above the belt,
+// wherever the seam starts the loop.
+TEST_CASE("Belt printers use first-layer settings only where a wall rests on the belt", "[Print][belt][Regression]")
+{
+    const std::string seam             = GENERATE("back", "random");
+    const int         slow_down_layers = GENERATE(0, 4);
+    CAPTURE(seam, slow_down_layers);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "belt_printer",                   1 },
+        { "belt_slice_rotation",            "x" },
+        { "belt_slice_rotation_angle",      45 },
+        { "gcode_remap_x",                  "rev_x" },
+        { "gcode_remap_y",                  "pos_z" },
+        { "gcode_remap_z",                  "pos_y" },
+        { "layer_height",                   0.2 },
+        { "initial_layer_print_height",     0.2 },
+        { "skirt_loops",                    0 },
+        { "brim_type",                      "no_brim" },
+        { "z_hop",                          0 },
+        { "wall_generator",                 "classic" },
+        { "outer_wall_line_width",          0.42 },
+        { "seam_position",                  seam },
+        // One path per wall loop, so nothing but the edges of the bands cut it.
+        { "detect_overhang_wall",           0 },
+        { "enable_overhang_speed",          0 },
+        { "initial_layer_speed",            10 },
+        { "outer_wall_speed",               40 },
+        { "slow_down_layers",               slow_down_layers },
+        { "filament_max_volumetric_speed",  20 },
+        { "slow_down_for_layer_cooling",    0 },
+        { "set_other_flow_ratios",          1 },
+        { "first_layer_flow_ratio",         0.8 },
+        { "machine_start_gcode",            "T[initial_tool]\n" },
+        { "layer_change_gcode",             "G92 E0\n" },
+    });
+    const std::string gcode = slice({ cube(20) }, config);
+
+    // As above, machine Y is the height above the belt.  The outer wall's nozzle is half its
+    // width, 0.21 mm, higher than the belt under its edge, so the first layer, up to 0.2 mm,
+    // ends at Y = 0.41 and step k of the ramp spans Y = 0.21 + [0.2 k, 0.2 (k + 1)).  Its wall
+    // resting on the belt is at Y = 0.31.
+    const double ramp_step_2 = 10. + (40. - 10.) * 2. / 4.;
+    std::vector<double> in_band_e, clear_e;   // E per mm
+    size_t              in_band = 0, in_band_fast = 0, step_2 = 0, step_2_off = 0, clear = 0, clear_slow = 0;
+    std::string         type;
+    GCodeReader         reader;
+    reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        if (boost::starts_with(line.raw(), ";TYPE:")) {
+            type = line.raw().substr(6);
+            return;
+        }
+        if (type != "Outer wall" || ! line.extruding(self) || line.dist_XY(self) <= EPSILON)
+            return;
+        const double y_lo = std::min(self.y(), line.new_Y(self));
+        const double y_hi = std::max(self.y(), line.new_Y(self));
+        const double f    = line.new_F(self);
+        // Long moves only for the flow, so that the rounding of E does not blur it.
+        const bool   long_move = line.dist_XY(self) >= 0.5;
+        if (y_hi < 0.35) {
+            ++ in_band;
+            in_band_fast += std::abs(f - 10. * 60.) > 1.;
+            if (long_move)
+                in_band_e.push_back(line.dist_E(self) / line.dist_XY(self));
+        } else if (slow_down_layers == 4 && y_lo > 0.61 - 1e-3 && y_hi < 0.81 + 1e-3) {
+            ++ step_2;
+            step_2_off += std::abs(f - ramp_step_2 * 60.) > 1.;
+        } else if (y_lo > 1.5) {
+            ++ clear;
+            clear_slow += std::abs(f - 40. * 60.) > 1.;
+            if (long_move)
+                clear_e.push_back(line.dist_E(self) / line.dist_XY(self));
+        }
+    });
+    REQUIRE(in_band > 20);
+    REQUIRE(clear > 20);
+    CHECK(in_band_fast == 0);
+    CHECK(clear_slow == 0);
+    if (slow_down_layers == 4) {
+        REQUIRE(step_2 > 10);
+        CHECK(step_2_off == 0);
+    }
+    // first_layer_flow_ratio on the belt and nowhere else.
+    auto median = [](std::vector<double> v) {
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    CHECK_THAT(median(in_band_e) / median(clear_e), Catch::Matchers::WithinRel(0.8, 0.02));
+}
+
+// Small-area flow compensation scales a line's flow by the line's length.  The cuts a belt path
+// gets at the edges of the bands above the belt must not make it see the pieces as short lines.
+TEST_CASE("Belt band cuts leave small-area flow compensation unchanged", "[Print][belt][Regression]")
+{
+    // Plastic per role.  The slow_down_layers ramp adds band edges every 0.2 mm above the belt,
+    // here up to well past the top of the part, and with them cuts through the solid infill
+    // under its top face, but changes nothing else about how much plastic is laid.
+    auto plastic = [](int slow_down_layers) {
+        DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+        config.set_deserialize_strict({
+            { "belt_printer",                        1 },
+            { "belt_slice_rotation",                 "x" },
+            { "belt_slice_rotation_angle",           45 },
+            { "gcode_remap_x",                       "rev_x" },
+            { "gcode_remap_y",                       "pos_z" },
+            { "gcode_remap_z",                       "pos_y" },
+            { "layer_height",                        0.2 },
+            { "initial_layer_print_height",          0.2 },
+            { "skirt_loops",                         0 },
+            { "brim_type",                           "no_brim" },
+            { "z_hop",                               0 },
+            { "bottom_shell_layers",                 4 },
+            { "internal_solid_infill_pattern",       "monotonic" },
+            { "small_area_infill_flow_compensation", 1 },
+            { "slow_down_layers",                    slow_down_layers },
+            { "machine_start_gcode",                 "T[initial_tool]\n" },
+            { "layer_change_gcode",                  "G92 E0\n" },
+        });
+        std::map<std::string, double> e;
+        std::string                   type;
+        GCodeReader                   reader;
+        reader.parse_buffer(slice({ cube(20) }, config), [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+            if (boost::starts_with(line.raw(), ";TYPE:"))
+                type = line.raw().substr(6);
+            else if (line.extruding(self) && line.dist_XY(self) > EPSILON)
+                e[type] += line.dist_E(self);
+        });
+        return e;
+    };
+    const std::map<std::string, double> uncut = plastic(0);
+    const std::map<std::string, double> cut   = plastic(200);
+    REQUIRE(uncut.count("Internal solid infill") == 1);
+    REQUIRE(cut.count("Internal solid infill") == 1);
+    CHECK_THAT(cut.at("Internal solid infill"), Catch::Matchers::WithinRel(uncut.at("Internal solid infill"), 1e-4));
+}
+
+static TriangleMesh half_size_overhang()
+{
+    TriangleMesh overhang = mesh(TestMesh::overhang);
+    overhang.scale(0.5f);
+    return overhang;
 }
 
 // Organic supports under an overhang on a belt printer reach below the object's first layer,
@@ -1236,7 +2479,7 @@ TEST_CASE("Belt printers slice organic tree supports that reach the belt", "[Pri
         { "layer_change_gcode",         "G92 E0\n" },
     });
     std::string gcode;
-    REQUIRE_NOTHROW(gcode = slice({ TestMesh::overhang }, config));
+    REQUIRE_NOTHROW(gcode = slice({ half_size_overhang() }, config));
     CHECK(! gcode.empty());
 }
 
@@ -1380,7 +2623,7 @@ TEST_CASE("Switching a sliced project from belt to non-belt matches a fresh slic
     auto fresh_slice = [&](const DynamicPrintConfig &target) {
         Print print;
         Model model;
-        init_print({ TestMesh::overhang }, print, model, belt);
+        init_print({ half_size_overhang() }, print, model, belt);
         print.apply(model, target);
         const std::string out = gcode(print);
         return gcode_body(out);
@@ -1388,7 +2631,7 @@ TEST_CASE("Switching a sliced project from belt to non-belt matches a fresh slic
     auto resliced = [&](const DynamicPrintConfig &target) {
         Print print;
         Model model;
-        init_print({ TestMesh::overhang }, print, model, belt);
+        init_print({ half_size_overhang() }, print, model, belt);
         REQUIRE(! gcode(print).empty());
         print.apply(model, target);
         const std::string out = gcode(print);
@@ -1437,7 +2680,7 @@ TEST_CASE("A support-only change on a belt purge print matches a fresh slice", "
         { { "extruder", 1 } }, { { "extruder", 2 } },
     };
     auto build = [&](Print &print, Model &model, const DynamicPrintConfig &config) {
-        init_print(std::vector<TriangleMesh>{ mesh(TestMesh::overhang), cube(20) }, print, model, config, &overrides);
+        init_print(std::vector<TriangleMesh>{ half_size_overhang(), cube(10) }, print, model, config, &overrides);
         model.objects.back()->config.set_key_value("belt_purge_tower_object", new ConfigOptionBool(true));
         print.apply(model, config);
         REQUIRE(print.has_belt_purge_tower());
@@ -1651,8 +2894,9 @@ TEST_CASE("Belt G-code has no layer that prints nothing", "[Print][belt][GCode][
         { "layer_change_gcode",         "G92 E0\n" },
     });
     // Both export paths drop the empty layers and count the layers the same way.
-    SECTION("by layer")  { config.set_deserialize_strict({{ "print_sequence", "by layer" }}); }
-    SECTION("by object") { config.set_deserialize_strict({{ "print_sequence", "by object" }}); }
+    const std::string sequence = GENERATE(as<std::string>{}, "by layer", "by object");
+    CAPTURE(sequence);
+    config.set_deserialize_strict({{ "print_sequence", sequence }});
     Print print;
     Model model;
     TriangleMesh cube_a(its_make_cube(20., 20., 20.));
@@ -1707,10 +2951,11 @@ TEST_CASE("Belt G-code has no layer that prints nothing", "[Print][belt][GCode][
 TEST_CASE("Belt supports reach the belt under a leading overhang", "[Print][belt][Support][Regression]")
 {
     // default resolves to organic for tree support; tree_hybrid is the classic tree.
-    const char *support_type  = GENERATE("normal(auto)", "tree(auto)");
-    const char *support_style = GENERATE("default", "organic", "tree_hybrid");
-    if (std::string(support_type) == "normal(auto)" && std::string(support_style) != "default")
-        return;   // organic and tree_hybrid are tree styles
+    const auto [support_type, support_style] = GENERATE(table<const char *, const char *>({
+        { "normal(auto)", "default" },
+        { "tree(auto)",   "default" },
+        { "tree(auto)",   "organic" },
+        { "tree(auto)",   "tree_hybrid" } }));
     DYNAMIC_SECTION(support_type << " / " << support_style) {
         // A 20 mm cube with a 2 mm thick fin that leaves its top edge and reaches
         // 20 mm toward -Y, the end of the part that prints first, climbing at 45 deg
@@ -2081,4 +3326,1617 @@ TEST_CASE("A height range that keeps the global layer height does not trigger th
         INFO(err.string);
         CHECK(err.string.empty());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Horizontal shells across height ranges
+// ---------------------------------------------------------------------------
+namespace {
+
+// The shells of one layer, which is what discover_horizontal_shells() leaves behind.
+struct ShellSummary
+{
+    double print_z        = 0.;
+    bool   top            = false; // stTop, the visible top skin
+    bool   internal_solid = false; // stInternalSolid, the shells propagated under it
+};
+
+// A height range modifier on [z0, z1] overriding `key` to `value`; no modifier when `key` is null.
+struct HeightRangeOverride
+{
+    const char *key   = nullptr;
+    double      z0    = 0.;
+    double      z1    = 0.;
+    double      value = 0.;
+};
+
+// Slice a 20 x 20 x 25.6mm cube - 128 layers at 0.2mm - with `override` applied as a height range
+// modifier, and report the shells of every layer from the bottom up. A height range splits the
+// object into a region that only exists inside the range, which is what the shells have to keep
+// propagating through.
+std::vector<ShellSummary> slice_shells(const HeightRangeOverride &override)
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "layer_height",                    0.2 },
+        { "initial_layer_print_height",      0.2 },
+        { "top_shell_layers",                3 },
+        { "top_shell_thickness",             1.0 },
+        { "top_surface_line_width",          0.35 },
+        { "bottom_shell_layers",             3 },
+        { "wall_loops",                      3 },
+        { "sparse_infill_density",           "30%" },
+        { "only_one_wall_top",               true },
+        { "wall_generator",                  "classic" },
+        // ensure_all hands the vertical shell work to discover_vertical_shells() and skips the
+        // propagation covered here; the weaker settings are what a height range project prints with.
+        { "ensure_vertical_shell_thickness", "ensure_moderate" },
+    });
+
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(20., 20., 25.6));
+    object->add_instance();
+    object->ensure_on_bed();
+    if (override.key != nullptr) {
+        DynamicPrintConfig range_config;
+        range_config.set_deserialize_strict({ { override.key, override.value } });
+        // Every height range must carry a layer_height (see layer_height_profile_from_ranges).
+        range_config.set_key_value("layer_height", new ConfigOptionFloat(0.2));
+        object->layer_config_ranges[{ override.z0, override.z1 }].assign_config(std::move(range_config));
+    }
+
+    Print print;
+    print.apply(model, config);
+    print.process();
+
+    std::vector<ShellSummary> shells;
+    for (const Layer *layer : print.objects().front()->layers()) {
+        ShellSummary summary;
+        summary.print_z = layer->print_z;
+        for (const LayerRegion *region : layer->regions()) {
+            // A layer may hold several regions once a height range cuts the object in two.
+            summary.top            |= ! region->fill_surfaces.filter_by_type(stTop).empty();
+            summary.internal_solid |= ! region->fill_surfaces.filter_by_type(stInternalSolid).empty();
+        }
+        shells.push_back(summary);
+    }
+    return shells;
+}
+
+// How many solid layers sit directly below the top skin. top_shell_layers asks for three.
+int top_shell_layers_below_skin(const std::vector<ShellSummary> &shells)
+{
+    for (int i = int(shells.size()) - 1; i >= 0; -- i)
+        if (shells[size_t(i)].top) {
+            int count = 0;
+            for (int j = i - 1; j >= 0 && shells[size_t(j)].internal_solid; -- j)
+                ++ count;
+            return count;
+        }
+    return 0;
+}
+
+// Check that two slices carry the same shells on the same layers.
+void check_same_shells(const std::vector<ShellSummary> &actual, const std::vector<ShellSummary> &expected)
+{
+    REQUIRE(actual.size() == expected.size());
+    for (size_t i = 0; i < actual.size() && i < expected.size(); ++ i) {
+        INFO("layer at z = " << actual[i].print_z);
+        CHECK_THAT(actual[i].print_z, Catch::Matchers::WithinAbs(expected[i].print_z, 1e-6));
+        CHECK(actual[i].top == expected[i].top);
+        CHECK(actual[i].internal_solid == expected[i].internal_solid);
+    }
+}
+
+} // namespace
+
+TEST_CASE("Height ranges keep the top shells under the top surface", "[HorizontalShell][LayerRange]")
+{
+    // Neither key changes the shell count, only the flow widths of the range's own region, and the
+    // range covers just the top of the object. top_shell_layers asks for 3 solid layers under the
+    // top skin and top_shell_thickness for 1.0mm / 0.2mm = 5, so they reach down to 24.6 - below
+    // the 25.2 floor of the range modifier.
+    const char *key = GENERATE("top_surface_line_width", "inner_wall_line_width");
+    const std::vector<ShellSummary> reference = slice_shells({});
+    const std::vector<ShellSummary> shells    = slice_shells({ key, 25.2, 25.6, 0.3 });
+
+    REQUIRE(shells.size() == 128); // 25.6mm of 0.2mm layers
+    CHECK(shells.back().top);
+    CHECK_THAT(shells.back().print_z, Catch::Matchers::WithinAbs(25.6, 1e-6));
+    CHECK(top_shell_layers_below_skin(reference) == 5);
+    CHECK(top_shell_layers_below_skin(shells) == 5);
+    check_same_shells(shells, reference);
+}
+
+TEST_CASE("A height range repeating the global top surface line width leaves the shells alone", "[HorizontalShell][LayerRange]")
+{
+    const std::vector<ShellSummary> reference = slice_shells({});
+    REQUIRE(top_shell_layers_below_skin(reference) == 5);
+    check_same_shells(slice_shells({ "top_surface_line_width", 25.2, 25.6, 0.35 }), reference);
+}
+
+TEST_CASE("A height range away from the top surface leaves the top shells alone", "[HorizontalShell][LayerRange]")
+{
+    const std::vector<ShellSummary> reference = slice_shells({});
+    REQUIRE(top_shell_layers_below_skin(reference) == 5);
+
+    // A range below the top surface, and one covering the whole object, both leave it unchanged.
+    const HeightRangeOverride override = GENERATE(
+        HeightRangeOverride{ "top_surface_line_width", 10.0, 10.4, 0.3 },
+        HeightRangeOverride{ "top_surface_line_width", 0.0, 25.6, 0.3 });
+    check_same_shells(slice_shells(override), reference);
+}
+
+TEST_CASE("Changing G-code precision invalidates only G-code export", "[Print][Regression]")
+{
+    const std::string key = "high_precision_gcode";
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict(key, "0");
+    Print print;
+    Model model;
+    init_print({cube(2.0)}, print, model, config);
+    print.process();
+    print.set_gcode_file_ready();
+
+    // A key that Print::invalidate_state_by_config_options() does not list invalidates every print step,
+    // so the wipe tower and the skirt tell it apart from a key that invalidates only the G-code export.
+    REQUIRE(print.is_step_done(psGCodeExport));
+    REQUIRE(print.is_step_done(psWipeTower));
+    REQUIRE(print.is_step_done(psSkirtBrim));
+    REQUIRE(print.objects().front()->is_step_done(posSlice));
+    REQUIRE(print.objects().front()->is_step_done(posPerimeters));
+
+    config.set_deserialize_strict(key, "1");
+    print.apply(model, config);
+
+    CHECK_FALSE(print.is_step_done(psGCodeExport));
+    CHECK(print.is_step_done(psWipeTower));
+    CHECK(print.is_step_done(psSkirtBrim));
+    CHECK(print.objects().front()->is_step_done(posSlice));
+    CHECK(print.objects().front()->is_step_done(posPerimeters));
+}
+
+// Slice all: a plate that has been sliced and exported keeps its whole sliced output - layers,
+// supports, fill, extrusion paths - for as long as the project lives, so a project with many
+// plates exhausts memory in proportion to the plate count no matter how little of that output is
+// still read. The output is derived data: the plate keeps reporting its statistics and its config,
+// and a later apply() rebuilds the objects from the model. This pins both
+// halves of that contract, including the status apply() reports for the rebuild: it must not be
+// mistaken for a change, or the caller throws the plate's still-current result away.
+TEST_CASE("A print that released its slicing state keeps its statistics and slices again from the model", "[Print][Memory]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "layer_height", 0.2 },
+        { "skirt_loops",  2 },
+    });
+    // So the statistics report a mass as well as a filament length, both of which the release has
+    // to leave untouched.
+    config.set_key_value("filament_density", new ConfigOptionFloats{ 1.24 });
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model, config);
+
+    const auto export_gcode = [](Print &print) {
+        ScopedTemporaryFile temp(".gcode");
+        print.export_gcode(temp.string(), nullptr, nullptr);
+        std::ifstream in(temp.string());
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    print.process();
+    const std::string first = export_gcode(print);
+    // The engine resolves the per-filament filament/nozzle maps while it slices and writes them
+    // back into the print config; the plate config the GUI applies afterwards carries them (see
+    // BackgroundSlicingProcess::process_fff). init_print also fills in what a test needs on top of
+    // the passed config, role comments among them. Taking the config back from the print is
+    // therefore what an unchanged plate actually hands to apply().
+    config = print.full_print_config();
+
+    // What the plate data, the statistics panel and the 3MF export still read once released.
+    const PrintStatistics before = print.print_statistics();
+    REQUIRE(before.total_used_filament > 0.);
+    REQUIRE(before.total_weight > 0.);
+    REQUIRE_FALSE(print.objects().empty());
+    // A 20 mm cube at 0.2 mm layers.
+    REQUIRE(print.objects().front()->layer_count() == 100);
+
+    print.release_slicing_state();
+
+    CHECK(print.objects().empty());
+    CHECK_THAT(print.print_statistics().total_used_filament, Catch::Matchers::WithinRel(before.total_used_filament));
+    CHECK_THAT(print.print_statistics().total_weight, Catch::Matchers::WithinRel(before.total_weight));
+    // The config the released print still reports. layer_height is an object setting, so it lives in
+    // the full config rather than in Print::config().
+    CHECK_THAT(print.full_print_config().opt_float("layer_height"), Catch::Matchers::WithinAbs(0.2, 1e-9));
+
+    // Painted data is not part of the mesh, the volume config or the volumes' matrices; the only
+    // thing that carries it is the volume's FacetsAnnotation, and apply() invalidates a step for
+    // each of the four sets. Paint one facet the way the painting gizmos do: the states differ per
+    // set, the timestamp is what the comparison sees.
+    const auto paint_facet = [](ModelVolume &volume, FacetsAnnotation &annotation, EnforcerBlockerType state) {
+        TriangleSelector selector(volume.mesh());
+        selector.set_facet(0, state);
+        REQUIRE(annotation.set(selector));
+    };
+
+    SECTION("an unchanged print rebuilds without reporting a change to slice for") {
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) == 0);
+        CHECK_FALSE(print.objects().empty());
+        // The rebuild is the release coming back, so the print is as exported as a plate loaded
+        // from its own 3MF: the export step is done, which is what the preview, the send path and
+        // the export paths read.
+        CHECK(print.finished());
+
+        // What the plate's own Slice button does to it afterwards.
+        print.process();
+        const std::string second = export_gcode(print);
+        CHECK_THAT(print.print_statistics().total_used_filament, Catch::Matchers::WithinRel(before.total_used_filament));
+        CHECK_THAT(max_z(second), Catch::Matchers::WithinAbs(max_z(first), 1e-6));
+        CHECK(layers_with_role(second, "skirt").size() == layers_with_role(first, "skirt").size());
+    }
+
+    SECTION("a config change while released is still reported as invalidated") {
+        DynamicPrintConfig changed = config;
+        changed.set_deserialize_strict({ { "layer_height", 1.0 } });
+        const Print::ApplyStatus status = print.apply(model, changed);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+
+    SECTION("an object config change while released is still reported as invalidated") {
+        // A per-object setting does not touch the print config, and the released print has no
+        // PrintObject left for apply() to diff it against: the plate's result no longer describes
+        // this object, so the change must still reach the caller.
+        model.objects.front()->config.set_key_value("enable_support", new ConfigOptionBool(true));
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+
+    SECTION("moving an object while released is still reported as invalidated") {
+        // The moved instance is only visible in the PrintObjects step 4 builds, and a released
+        // print has none: keeping the plate's result would point the preview and the export at
+        // G-code for the old position.
+        ModelInstance &instance = *model.objects.front()->instances.front();
+        instance.set_offset(instance.get_offset() + Vec3d(10., 0., 0.));
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+
+    SECTION("painted filament data changed while released is reported as invalidated") {
+        // Per-facet filament decides which extruder prints which triangle: keeping the plate's
+        // G-code would print the old colours.
+        ModelVolume &volume = *model.objects.front()->volumes.front();
+        paint_facet(volume, volume.mmu_segmentation_facets, EnforcerBlockerType::Extruder2);
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+
+    SECTION("fuzzy skin data changed while released is reported as invalidated") {
+        ModelVolume &volume = *model.objects.front()->volumes.front();
+        paint_facet(volume, volume.fuzzy_skin_facets, EnforcerBlockerType::Extruder1);
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+
+    SECTION("painted seam data changed while released is reported as invalidated") {
+        ModelVolume &volume = *model.objects.front()->volumes.front();
+        paint_facet(volume, volume.seam_facets, EnforcerBlockerType::ENFORCER);
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+
+    SECTION("an object that joins the plate while released is reported as invalidated") {
+        // The comparison apply() makes at the top can only look at the objects the release
+        // recorded, so an object that prints on this plate but was not part of the released slice
+        // is only visible in the rebuild. Its G-code is not in the plate's file.
+        ModelObject *added = model.add_object();
+        added->add_volume(make_cube(10., 10., 10.));
+        added->add_instance();
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+
+    SECTION("a change to an object outside this print is not reported as invalidated") {
+        // apply() is handed the model of the whole project. An object that does not print on this
+        // plate - another plate's instance is outside this plate's bed, which is what excludes it
+        // from this print - is no reason to throw this plate's G-code away.
+        ModelObject *other = model.add_object();
+        other->add_volume(make_cube(10., 10., 10.));
+        other->add_instance()->printable = false;
+        const Print::ApplyStatus status = print.apply(model, config);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) == 0);
+        CHECK(print.finished());
+    }
+}
+
+// The plate a GUI user clicks back to is applied with the preset bundle's config, not with the
+// config this print normalized while slicing: normalize_fdm_2() clears enable_prime_tower and
+// independent_support_layer_height for the filaments the plate actually uses, and apply() writes
+// that result into the print's config. A released print has no PrintObject left to derive the
+// used filaments from, so the apply() that rebuilds it has to reproduce the normalization from
+// what the release recorded. Otherwise it diffs the config it normalized while slicing against
+// the un-normalized preset config, reports a change to slice for, and the GUI throws away a
+// finished plate's result - its preview, its statistics and its export flag.
+TEST_CASE("A released print reproduces the config normalization it sliced with", "[Print][Memory]")
+{
+    // The plate hands apply() the preset config. Of everything the engine rewrote while slicing,
+    // only the values normalize_fdm_2() derives differ from what the presets still say, so
+    // restoring those two on top of the print's own config is what that preset config looks like.
+    const auto preset_config = [](const Print &print) {
+        DynamicPrintConfig preset = print.full_print_config();
+        preset.set_key_value("enable_prime_tower", new ConfigOptionBool(true));
+        preset.set_key_value("independent_support_layer_height", new ConfigOptionBool(true));
+        return preset;
+    };
+
+    SECTION("a plate that prints one filament") {
+        // One used filament: normalize_fdm_2() clears the prime tower.
+        DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+        config.set_deserialize_strict({
+            { "layer_height", 0.2 },
+            { "enable_prime_tower", true },
+            { "independent_support_layer_height", true },
+        });
+        Print print;
+        Model model;
+        init_print({ cube(20) }, print, model, config);
+        print.process();
+        // The normalization really ran, so the released apply() has something to reproduce.
+        REQUIRE_FALSE(print.config().enable_prime_tower);
+
+        DynamicPrintConfig preset = preset_config(print);
+        REQUIRE(print.release_slicing_state());
+        const Print::ApplyStatus status = print.apply(model, preset);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) == 0);
+        CHECK(print.finished());
+        CHECK_FALSE(print.config().enable_prime_tower);
+    }
+
+    SECTION("a plate that keeps its tower for two filaments") {
+        // Two used filaments: the tower stays and normalize_fdm_2() clears the independent support
+        // layer height instead.
+        DynamicPrintConfig config = multifilament_config(2, {
+            { "layer_height", 0.2 },
+            { "enable_prime_tower", true },
+            { "independent_support_layer_height", true },
+            // The tower goes in the corner of the 200x200 test bed the two arranged cubes leave
+            // free, as in the other prime-tower tests here; the default y is outside that bed.
+            { "printable_area", "0x0,200x0,200x200,0x200" },
+            { "prime_tower_width", 35 },
+            { "wipe_tower_x", 120 },
+            { "wipe_tower_y", 120 },
+            { "skirt_loops", 0 },
+            { "brim_type", "no_brim" },
+        });
+        Print print;
+        Model model;
+        // The second object prints with the second filament, so both count as used.
+        const std::vector<std::vector<ConfigBase::SetDeserializeItem>> per_object = {
+            {}, { { "extruder", "2" } } };
+        init_print({ cube(20), cube(20) }, print, model, config, &per_object);
+        print.process();
+        REQUIRE(print.config().enable_prime_tower);
+        REQUIRE_FALSE(print.config().independent_support_layer_height);
+
+        DynamicPrintConfig preset = preset_config(print);
+        REQUIRE(print.release_slicing_state());
+        const Print::ApplyStatus status = print.apply(model, preset);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) == 0);
+        CHECK(print.finished());
+        CHECK_FALSE(print.config().independent_support_layer_height);
+    }
+
+    SECTION("a layer height change is still reported as invalidated") {
+        DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+        config.set_deserialize_strict({
+            { "layer_height", 0.2 },
+            { "enable_prime_tower", true },
+        });
+        Print print;
+        Model model;
+        init_print({ cube(20) }, print, model, config);
+        print.process();
+        REQUIRE_FALSE(print.config().enable_prime_tower);
+
+        // The normalization still runs on this apply; it must not excuse a real config change.
+        DynamicPrintConfig changed = preset_config(print);
+        changed.set_deserialize_strict({ { "layer_height", 0.3 } });
+        REQUIRE(print.release_slicing_state());
+        const Print::ApplyStatus status = print.apply(model, changed);
+        CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) != 0);
+        CHECK_FALSE(print.finished());
+    }
+}
+
+// The released rebuild reproduces the normalization the live slice ran, and upstream #17918 makes
+// that normalization count printable instances, not PrintObjects. A plate that prints one
+// multicolor object twice, by object, is the case the two disagree on: two printable instances
+// clear the prime tower, one PrintObject alone would keep it and instead turn the independent
+// support layer height off. Recording the object count at the release would therefore normalize
+// the rebuild against a stale unit, diff the plate's own config back as a change, and throw away
+// a finished plate's result - exactly what the release is not supposed to do.
+TEST_CASE("A released print reproduces the instance-count normalization of a multi-instance plate", "[Print][Memory]")
+{
+    // The plate hands apply() the preset config. Of everything the engine rewrote while slicing,
+    // only the values normalize_fdm_2() derives differ from what the presets still say, so
+    // restoring those two on top of the print's own config is what that preset config looks like.
+    const auto preset_config = [](const Print &print) {
+        DynamicPrintConfig preset = print.full_print_config();
+        preset.set_key_value("enable_prime_tower", new ConfigOptionBool(true));
+        preset.set_key_value("independent_support_layer_height", new ConfigOptionBool(true));
+        return preset;
+    };
+
+    // Two used filaments, so the tower is not cleared by the used-filament rule and the printable
+    // instance count is the only input that decides it.
+    DynamicPrintConfig config = multifilament_config(2, {
+        { "layer_height", 0.2 },
+        { "enable_prime_tower", true },
+        { "independent_support_layer_height", true },
+        { "print_sequence", "by object" },
+        { "layer_change_gcode", "G92 E0\n" }, // sequential-print validation resets relative E
+        // The tower goes in the corner of the 200x200 test bed the two arranged copies leave
+        // free, as in the other prime-tower tests here; the default y is outside that bed.
+        { "printable_area", "0x0,200x0,200x200,0x200" },
+        { "prime_tower_width", 35 },
+        { "wipe_tower_x", 120 },
+        { "wipe_tower_y", 120 },
+        { "skirt_loops", 0 },
+        { "brim_type", "no_brim" },
+    });
+    Print print;
+    Model model;
+    // One multicolor object printed twice by object: same rotation, offset-only instances, so
+    // apply() groups them into one PrintObject carrying two instances.
+    ModelObject *object = model.add_object();
+    object->add_volume(cube(20));
+    object->add_volume(cube(20))->config.set("extruder", 2);
+    object->add_instance()->set_offset(Vec3d(80., 80., 0.));
+    object->add_instance()->set_offset(Vec3d(105., 80., 0.));
+    object->ensure_on_bed();
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.validate();
+    print.set_status_silent();
+    // The premise the case exists for: instance count and object count really differ here.
+    REQUIRE(print.objects().size() == 1);
+    REQUIRE(print.objects().front()->instances().size() == 2);
+    REQUIRE(print.num_object_instances() == 2);
+    print.process();
+    // The live normalization really ran on the instance count: two printable instances clear the
+    // tower and leave the independent support layer height on.
+    REQUIRE_FALSE(print.config().enable_prime_tower);
+    REQUIRE(print.config().independent_support_layer_height);
+
+    DynamicPrintConfig preset = preset_config(print);
+    REQUIRE(print.release_slicing_state());
+    const Print::ApplyStatus status = print.apply(model, preset);
+    CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) == 0);
+    CHECK(print.finished());
+    // The rebuild normalized by what the release recorded - the same two instances.
+    CHECK_FALSE(print.config().enable_prime_tower);
+    CHECK(print.config().independent_support_layer_height);
+}
+
+// A project opened from a sliced 3MF has, per plate, only the G-code file: no moves and no cached
+// statistics document. Summing that document out of the file parses the plate's whole G-code -
+// 100+ MB on a full bed - on the caller's thread, so the result has to keep it. Otherwise every
+// export of the project parses every plate again, and a second export parses it all a second time.
+TEST_CASE("Statistics summed from a plate's G-code file are cached on its result", "[Print][Memory]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "layer_height", 0.2 } });
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model, config);
+    print.process();
+
+    ScopedTemporaryFile temp(".gcode");
+    GCodeProcessorResult exported;
+    print.export_gcode(temp.string(), &exported, nullptr);
+    REQUIRE_FALSE(exported.statistics_json.empty());
+
+    // What PartPlate::load_gcode_from_file() leaves behind: the file this plate exported, and
+    // nothing summed out of it yet.
+    GCodeProcessorResult loaded;
+    loaded.filename = temp.string();
+    loaded.mark_export_completed();
+    REQUIRE(loaded.moves.empty());
+    REQUIRE(loaded.statistics_json.empty());
+
+    const std::string statistics = print.gcode_statistics_from_file(loaded);
+    CHECK_FALSE(statistics.empty());
+    // Keeping it is the whole point: the file is the expensive part.
+    CHECK(loaded.statistics_json == statistics);
+
+    // Served from the cache from here on. The file is gone, so a second parse would come back
+    // empty or throw.
+    boost::system::error_code ec;
+    REQUIRE(boost::filesystem::remove(temp.string(), ec));
+    REQUIRE_FALSE(ec);
+    CHECK(print.gcode_statistics_from_file(loaded) == statistics);
+}
+
+// A project saved with statistics carries one document per plate, and the plate loaded from it has
+// that document but neither moves nor, in general, a reason to touch its G-code file. Serving the
+// document is the whole point: the file is what the export would otherwise sum it from, at 100+ MB
+// of G-code per plate on the UI thread.
+TEST_CASE("Statistics that came from the project are served without reading its G-code", "[Print][Memory]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "layer_height", 0.2 } });
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model, config);
+    print.process();
+
+    ScopedTemporaryFile temp(".gcode");
+    GCodeProcessorResult exported;
+    print.export_gcode(temp.string(), &exported, nullptr);
+    REQUIRE(statistics_json_has_data(exported.statistics_json));
+
+    // What PartPlateList::load_from_3mf_structure() leaves behind for a plate of a project saved
+    // with statistics: the document the archive held, and no moves.
+    GCodeProcessorResult from_project;
+    from_project.statistics_json = exported.statistics_json;
+    REQUIRE(from_project.moves.empty());
+
+    // The file the document describes is gone, so a sum out of it would come back empty.
+    boost::system::error_code ec;
+    REQUIRE(boost::filesystem::remove(temp.string(), ec));
+    REQUIRE_FALSE(ec);
+
+    CHECK(print.gcode_statistics_from_file(from_project) == exported.statistics_json);
+    CHECK(gcode_statistics_json(from_project) == exported.statistics_json);
+    CHECK(has_gcode_statistics(from_project));
+    // Served, not overwritten by a sum of nothing.
+    CHECK(from_project.statistics_json == exported.statistics_json);
+}
+
+// A G-code file with no move in it parses to a document with no layers and all-zero totals. That is
+// not the statistics of a plate: an export that took it for one would write it while reporting
+// success, which is exactly what the command line's --export-statistics has to refuse.
+TEST_CASE("A G-code file without a move has no statistics to sum", "[Print][Memory]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "layer_height", 0.2 } });
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model, config);
+    print.process();
+
+    // Comments only: a file the processor reads, and that never moves.
+    ScopedTemporaryFile temp(".gcode");
+    save_string_file(temp.string(), "; a plate whose G-code never moved\n");
+    GCodeProcessorResult loaded;
+    loaded.filename = temp.string();
+    loaded.mark_export_completed();
+
+    CHECK(print.gcode_statistics_from_file(loaded).empty());
+    // Not cached as if it were a document either: the next caller has to get the same answer.
+    CHECK(loaded.statistics_json.empty());
+    CHECK_FALSE(has_gcode_statistics(loaded));
+}
+
+// A plate that comes back after its slicing state was released reaches the background process with
+// its export step done: apply() restores that step because the rebuild was the release coming back,
+// not a change (PrintApply.cpp, "released_rebuilt_same_objects"). The preview payload is empty by
+// then, so Plater::select_plate() reslices, and BackgroundSlicingProcess::process_fff() re-reads the
+// plate's G-code file into the result. That is only a restore while the file is still there: the
+// released plate's file is a temp file, and a temp cleanup, an unmounted volume or another
+// instance's cleanup can remove it between the release and the click. Reading it then used to kill
+// the process - boost::nowide::fopen() returns nullptr for a file that is not there, and fread() on
+// that null stream reports an invalid parameter, which __fastfail()s the process (0xc0000409 in
+// ucrtbase, FAST_FAIL_INVALID_ARG) instead of returning an error.
+TEST_CASE("A released plate is re-read from its G-code file only while that file is readable", "[Print][Memory]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "layer_height", 0.2 } });
+    Print print;
+    Model model;
+    init_print({ cube(20) }, print, model, config);
+    print.process();
+
+    // What the plate has when its export is over: the file it wrote, and a result that names it as
+    // the file this result describes (GCode::do_export() sets both).
+    ScopedTemporaryFile temp(".gcode");
+    GCodeProcessorResult result;
+    print.export_gcode(temp.string(), &result, nullptr);
+    REQUIRE(result.preview_payload_restorable());
+    REQUIRE(print.finished());
+    REQUIRE(print.can_process_previous_gcode_file(&result));
+
+    // The batch moves on and releases this plate's slicing state; the print has no G-code any more.
+    config = print.full_print_config();
+    REQUIRE(print.release_slicing_state());
+    CHECK_FALSE(print.finished());
+    CHECK_FALSE(print.can_process_previous_gcode_file(&result));
+
+    // The user selects the plate again: the rebuild is the release coming back, so the export step
+    // is restored and the print reports itself as exported although its objects were just rebuilt.
+    const Print::ApplyStatus status = print.apply(model, config);
+    CHECK((status & PrintBase::APPLY_STATUS_INVALIDATED) == 0);
+    REQUIRE(print.finished());
+    // With the file still on disk, re-reading it is the restore this branch exists for.
+    CHECK(print.can_process_previous_gcode_file(&result));
+
+    // The temp file is gone. finished() still says exported, and that claim is what has to be
+    // checked against the file: the caller must slice again instead of reading what is not there.
+    boost::system::error_code ec;
+    REQUIRE(boost::filesystem::remove(temp.string(), ec));
+    REQUIRE_FALSE(ec);
+    CHECK_FALSE(result.preview_payload_restorable());
+    CHECK_FALSE(print.can_process_previous_gcode_file(&result));
+
+    // And reading it anyway is an error the caller reports, not a process kill: no empty result is
+    // handed back marked as this print's export.
+    CHECK_THROWS_AS(print.export_gcode_from_previous_file(temp.string(), &result, nullptr), Slic3r::RuntimeError);
+}
+
+// The crash site itself. Any caller that hands GCodeReader a file it cannot open - the re-read
+// above, a plate's statistics, the G-code viewer's reload, a project load - gets a failed read,
+// never an invalid-parameter fast-fail from the CRT.
+TEST_CASE("A G-code file that cannot be opened is a read failure, not a process kill", "[GCodeProcessor][Memory]")
+{
+    // A name that is not on disk, under this process's own temp area so it cannot collide with a
+    // real file on the machine.
+    ScopedTemporaryFile probe(".gcode");
+    const std::string missing = probe.string();
+    REQUIRE_FALSE(boost::filesystem::exists(missing));
+
+    GCodeReader reader;
+    std::vector<size_t> line_ends;
+    CHECK_FALSE(reader.parse_file_raw(missing, [](GCodeReader&, const char*, const char*) {}));
+    CHECK_FALSE(reader.parse_file(missing, [](GCodeReader&, const GCodeReader::GCodeLine&) {}, line_ends));
+    CHECK(line_ends.empty());
+
+    // What Print::export_gcode_from_previous_file() and Print::reload_gcode_moves() call. It carries
+    // the failure in its return value only: process_file() seeds the result with a dummy first move
+    // (initialize_result_moves()), so the result of a file that could not be read is one move long,
+    // exactly like the result of a file that could. Callers that need the moves check that value.
+    GCodeProcessor processor;
+    CHECK_FALSE(processor.process_file(missing));
+    CHECK(processor.result().moves.size() == 1);
+    CHECK(processor.result().lines_ends.empty());
+
+    // The same call on a file that is there succeeds and reads its moves: the false above is the
+    // read failing, not the check being vacuous.
+    ScopedTemporaryFile readable(".gcode");
+    {
+        std::ofstream os(readable.string());
+        os << "G1 X10 Y10 Z0.2 F3000\nG1 X20 Y10 E1 F1200\n";
+    }
+    GCodeProcessor processed;
+    processed.apply_config(FullPrintConfig{});
+    CHECK(processed.process_file(readable.string()));
+    CHECK(processed.result().moves.size() > 1);
+}
+
+// Regression: Layer::is_perimeter_compatible() decides by these settings which regions share walls, but changing them
+// redid only the G-code export, so a part or modifier changed on its own kept the walls it shared with another region.
+TEST_CASE("Changing the overhang speed-up settings generates the walls again", "[Print][Regression]")
+{
+    const std::string key   = GENERATE(as<std::string>{}, "allow_overhang_speedup", "overhang_0_4_speed");
+    const std::string value = key == "allow_overhang_speedup" ? "1" : "50";
+    CAPTURE(key);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    Print print;
+    Model model;
+    init_print({cube(2.0)}, print, model, config);
+    print.process();
+    REQUIRE(print.objects().front()->is_step_done(posSlice));
+    REQUIRE(print.objects().front()->is_step_done(posPerimeters));
+
+    config.set_deserialize_strict(key, value);
+    print.apply(model, config);
+
+    CHECK_FALSE(print.objects().front()->is_step_done(posPerimeters));
+    // A key that is not listed at all would invalidate the slices too.
+    CHECK(print.objects().front()->is_step_done(posSlice));
+}
+
+namespace {
+
+// A plate printed by layer with the prime tower on and both filaments loaded. The tower stands in a corner
+// of the 200 mm bed, far from where the objects are placed.
+DynamicPrintConfig prime_tower_config(std::initializer_list<Slic3r::ConfigBase::SetDeserializeItem> extra = {})
+{
+    DynamicPrintConfig config = multifilament_config(2, {
+        { "enable_prime_tower",         1 },
+        { "printable_area",             "0x0,200x0,200x200,0x200" },
+        { "wipe_tower_x",               160 },
+        { "wipe_tower_y",               160 },
+        { "prime_tower_width",          20 },
+        { "layer_height",               0.2 },
+        { "initial_layer_print_height", 0.2 },
+        { "skirt_loops",                0 },
+        { "brim_type",                  "no_brim" },
+        { "layer_change_gcode",         "G92 E0\n" }, // validate() relative-E reset
+    });
+    config.set_deserialize_strict(extra);
+    return config;
+}
+
+// Support on filament 1 with its interface on filament 2, for the objects that need any.
+const std::initializer_list<Slic3r::ConfigBase::SetDeserializeItem> support_interface_on_filament_2 = {
+    { "enable_support",             1 },
+    { "support_type",               "normal(auto)" },
+    { "support_threshold_angle",    30 },
+    { "support_filament",           1 },
+    { "support_interface_filament", 2 },
+};
+
+ModelObject *add_object(Model &model, TriangleMesh &&mesh, double x, double y)
+{
+    ModelObject *object = model.add_object();
+    object->add_volume(std::move(mesh));
+    object->add_instance()->set_offset(Vec3d(x, y, 0.));
+    object->ensure_on_bed();
+    return object;
+}
+
+// Slices the lower half of a 20 mm cube at 0.1 mm, so that it shares none of its layers there with an
+// object sliced at 0.2 mm.
+void slice_lower_half_finer(ModelObject &object)
+{
+    DynamicPrintConfig range;
+    range.set_key_value("layer_height", new ConfigOptionFloat(0.1));
+    object.layer_config_ranges[{ 0., 10. }].assign_config(std::move(range));
+}
+
+void print_upper_part_with_filament_2(ModelObject &object, double from_z, double to_z)
+{
+    DynamicPrintConfig range;
+    range.set_key_value("extruder", new ConfigOptionInt(2));
+    // Every layer range must carry a layer_height (see layer_height_profile_from_ranges).
+    range.set_key_value("layer_height", new ConfigOptionFloat(0.2));
+    object.layer_config_ranges[{ from_z, to_z }].assign_config(std::move(range));
+}
+
+// The slicing parameters of an object printed with one filament, on a printer whose first extruder
+// allows layers up to 0.32 mm and the second one up to 0.28 mm. The layers are 0.2 mm, within both.
+SlicingParameters slicing_parameters_on_filament(unsigned int filament)
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "nozzle_diameter",  "0.4,0.4" },
+        { "min_layer_height", "0.08,0.08" },
+        { "max_layer_height", "0.32,0.28" },
+        { "layer_height",     0.2 },
+        { "enable_support",   0 },
+        { "raft_layers",      0 },
+    });
+    PrintConfig       print_config;
+    PrintObjectConfig object_config;
+    print_config.apply(config, true);
+    object_config.apply(config, true);
+    // The extruders of an object are 0-based.
+    return SlicingParameters::create_from_config(print_config, object_config, 20., { filament - 1 }, Vec3d(1., 1., 1.));
+}
+
+} // namespace
+
+// The parts use one filament and only their support would use the other, so the plate changes filaments
+// only if slicing generates support. Without any, no tower is printed, and the objects need not share
+// their layers.
+TEST_CASE("A plate is sliced with objects that do not share their layers when no support changes filaments", "[Print][PrimeTower]")
+{
+    Model model;
+    slice_lower_half_finer(*add_object(model, cube(20), 20., 20.));
+    add_object(model, cube(20), 60., 20.);
+    Print print;
+    print.apply(model, prime_tower_config(support_interface_on_filament_2));
+
+    CHECK(print.validate().string.empty());
+    REQUIRE_NOTHROW(print.process());
+    CHECK(print.wipe_tower_data().tool_changes.empty());
+}
+
+TEST_CASE("Objects that do not share their layers are refused once their support changes filaments", "[Print][PrimeTower]")
+{
+    Model model;
+    slice_lower_half_finer(*add_object(model, cube(20), 20., 20.));
+    TriangleMesh overhang = mesh(TestMesh::overhang);
+    overhang.scale(2.f);
+    add_object(model, std::move(overhang), 60., 20.);
+    Print print;
+    print.apply(model, prime_tower_config(support_interface_on_filament_2));
+
+    // Before slicing it is not known whether the overhang gets support.
+    CHECK(print.validate().string.empty());
+    REQUIRE_THROWS_WITH(print.process(), Catch::Matchers::ContainsSubstring("prime tower"));
+}
+
+TEST_CASE("Objects that do not share their layers are refused before slicing when their parts use two filaments", "[Print][PrimeTower]")
+{
+    Model model;
+    slice_lower_half_finer(*add_object(model, cube(20), 20., 20.));
+    add_object(model, cube(20), 60., 20.)->config.set_key_value("extruder", new ConfigOptionInt(2));
+    Print print;
+    print.apply(model, prime_tower_config());
+
+    CHECK_THAT(print.validate().string, Catch::Matchers::ContainsSubstring("prime tower"));
+}
+
+// "No sparse layers" refuses an object that rises too far above the compacted tower. Away from the
+// toolhead that limit is the lid clearance above the tower, which slicing alone tells how tall it is.
+TEST_CASE("No sparse layers lets an object away from the tower rise past the lid clearance when the tower keeps up", "[Print][PrimeTower]")
+{
+    Model model;
+    // A tool change on every layer, so the compacted tower is as tall as the objects.
+    add_object(model, make_cube(20., 20., 40.), 20., 20.);
+    add_object(model, make_cube(20., 20., 40.), 60., 20.)->config.set_key_value("extruder", new ConfigOptionInt(2));
+    Print print;
+    print.apply(model, prime_tower_config({
+        { "wipe_tower_no_sparse_layers",      1 },
+        { "extruder_clearance_height_to_lid", 20 },
+        { "extruder_clearance_height_to_rod", 20 },
+    }));
+
+    CHECK(print.validate().string.empty());
+    REQUIRE_NOTHROW(print.process());
+    CHECK_FALSE(print.wipe_tower_data().tool_changes.empty());
+}
+
+TEST_CASE("No sparse layers still refuses an object that rises past the lid clearance above the tower", "[Print][PrimeTower]")
+{
+    Model model;
+    // The filament only changes from 30 mm up, by when the compacted tower is still a few layers tall.
+    print_upper_part_with_filament_2(*add_object(model, make_cube(20., 20., 40.), 20., 20.), 30., 40.);
+    Print print;
+    print.apply(model, prime_tower_config({
+        { "wipe_tower_no_sparse_layers",      1 },
+        { "extruder_clearance_height_to_lid", 20 },
+        { "extruder_clearance_height_to_rod", 20 },
+    }));
+
+    CHECK(print.validate().string.empty());
+    REQUIRE_THROWS_WITH(print.process(), Catch::Matchers::ContainsSubstring("No sparse layers"));
+}
+
+// Only the layers below an object's top count toward its rise above the compacted tower, and a raft lifts that
+// top. The 20 mm cube shares the tower's Y band and may rise 20 mm above it. The tower starts on the first layer
+// above 19.6 mm, where the taller object's second part changes filament, and keeps pace from there, so without a
+// raft the cube rises 19.6 mm at most. The raft lifts the cube's top with every layer, and it is refused.
+TEST_CASE("No sparse layers counts a raft toward an object's rise above the compacted tower", "[Print][PrimeTower]")
+{
+    const bool raft = GENERATE(false, true);
+    Model model;
+    add_object(model, make_cube(20., 20., 20.), 20., 140.);
+    ModelObject *tall = add_object(model, make_cube(20., 20., 19.6), 60., 20.);
+    TriangleMesh upper = make_cube(20., 20., 20.4);
+    upper.translate(0.f, 0.f, 19.6f);
+    tall->add_volume(std::move(upper))->config.set_key_value("extruder", new ConfigOptionInt(2));
+    Print print;
+    print.apply(model, prime_tower_config({
+        { "wipe_tower_no_sparse_layers",      1 },
+        { "wipe_tower_x",                     120 }, // with its rib wall the tower is over 40 mm across
+        { "wipe_tower_y",                     140 },
+        { "extruder_clearance_height_to_lid", 30 }, // the taller cube, away from the rod's band, rises as much
+        { "extruder_clearance_height_to_rod", 20 },
+        { "raft_layers",                      raft ? 3 : 0 },
+    }));
+    REQUIRE((print.objects().front()->slicing_parameters().object_print_z_min > 0.4) == raft);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    CHECK(error.empty());
+    if (raft)
+        REQUIRE_THROWS_WITH(print.process(), Catch::Matchers::ContainsSubstring("No sparse layers"));
+    else
+        REQUIRE_NOTHROW(print.process());
+}
+
+// Within the toolhead radius of the tower the head body limits an object to nozzle_height, however tall the tower
+// grows, so validate() refuses it before slicing.
+TEST_CASE("No sparse layers refuses before slicing an object that rises within the toolhead radius of the tower", "[Print][PrimeTower]")
+{
+    Model model;
+    // 10 mm from the tower in X and in Y, within the 40 mm toolhead radius, and taller than the 2.5 mm nozzle cone.
+    add_object(model, make_cube(10., 10., 10.), 140., 140.);
+    add_object(model, make_cube(20., 20., 10.), 20., 20.)->config.set_key_value("extruder", new ConfigOptionInt(2));
+    Print print;
+    print.apply(model, prime_tower_config({ { "wipe_tower_no_sparse_layers", 1 } }));
+
+    CHECK_THAT(print.validate().string, Catch::Matchers::ContainsSubstring("No sparse layers"));
+}
+
+// The head body passes over an object that stays below nozzle_height however close to the tower it stands. A
+// raft lifts a 2 mm slab past the 2.5 mm nozzle_height, so the same slab within the toolhead radius is refused
+// before slicing once it stands on one.
+TEST_CASE("No sparse layers counts a raft toward whether an object near the tower is short", "[Print][PrimeTower]")
+{
+    const bool raft = GENERATE(false, true);
+    Model model;
+    add_object(model, make_cube(10., 10., 2.), 140., 140.); // 10 mm from the tower in X and in Y
+    add_object(model, make_cube(20., 20., 10.), 20., 20.)->config.set_key_value("extruder", new ConfigOptionInt(2));
+    Print print;
+    print.apply(model, prime_tower_config({
+        { "wipe_tower_no_sparse_layers", 1 },
+        { "nozzle_height",               2.5 },
+        { "raft_layers",                 raft ? 3 : 0 },
+    }));
+    REQUIRE((2. + print.objects().front()->slicing_parameters().object_print_z_min > 2.5) == raft);
+
+    const std::string error = print.validate().string;
+    INFO(error);
+    if (raft)
+        CHECK(error.find("No sparse layers") != std::string::npos);
+    else
+        CHECK(error.empty());
+}
+
+TEST_CASE("An object takes the layer height limits of the extruder of its own filament", "[Print]")
+{
+    CHECK_THAT(slicing_parameters_on_filament(1).max_layer_height, Catch::Matchers::WithinAbs(0.32, EPSILON));
+    CHECK_THAT(slicing_parameters_on_filament(2).max_layer_height, Catch::Matchers::WithinAbs(0.28, EPSILON));
+}
+
+// Supports printed with the object's filament list it twice before the filaments are deduplicated.
+TEST_CASE("A plate that prints a single filament leaves out the prime tower filament", "[Print][Regression]")
+{
+    DynamicPrintConfig config = multifilament_config(2, {
+        { "enable_prime_tower",         true },
+        { "wipe_tower_filament",        2 },
+        { "enable_support",             true },
+        { "support_filament",           0 },
+        { "support_interface_filament", 0 },
+    });
+    Model model;
+    Print print;
+    init_print({ cube(10) }, print, model, config);
+    CHECK(print.extruders() == std::vector<unsigned int>{ 0 });
+    // A single filament needs no prime tower, which is then turned off.
+    CHECK_FALSE(print.has_wipe_tower());
+}
+
+// The limits only bound a variable layer height, so with fixed 0.2 mm layers both objects share every layer.
+TEST_CASE("Objects on extruders with different layer height limits can share a prime tower", "[Print]")
+{
+    DynamicPrintConfig config = multifilament_config(3);
+    config.set_num_extruders(3);
+    config.set_deserialize_strict({
+        { "nozzle_diameter",    "0.4,0.4,0.4" },
+        { "min_layer_height",   "0.08,0.08,0.08" },
+        { "max_layer_height",   "0.32,0.28,0.28" },
+        { "layer_height",       0.2 },
+        { "enable_prime_tower", 1 },
+        { "wipe_tower_x",       150 }, // the default Y is off the default bed
+        { "wipe_tower_y",       20 },
+        { "layer_change_gcode", "G92 E0\n" }, // validate() relative-E reset
+    });
+    size_flush_to_nozzles(config);
+    const std::vector<std::vector<Slic3r::ConfigBase::SetDeserializeItem>> overrides { { { "extruder", 1 } }, { { "extruder", 3 } } };
+
+    Print print;
+    Model model;
+    init_print(std::vector<TriangleMesh>{ cube(20), cube(20) }, print, model, config, &overrides);
+    const StringObjectException error = print.validate();
+    INFO(error.string);
+    CHECK(error.string.empty());
+}
+
+TEST_CASE("Belt printers apply the Z shrinkage compensation to the slicing height once", "[Print][belt][Regression]")
+{
+    // A 20 mm cube printed with a filament that shrinks to xy % / z % is sliced like an uncompensated box
+    // 20 * 100 / xy wide and 20 * 100 / z tall. The span of the layers is compared, as the belt Z offset
+    // depends on where the object is centred.
+    const auto [xy, z, angle] = GENERATE(table<double, double, double>({ { 100., 95., 45. }, { 100., 105., 45. }, { 90., 95., 45. }, { 100., 105., 0. } }));
+    const auto sliced_height = [](const TriangleMesh &mesh, double xy, double z, double angle) {
+        DynamicPrintConfig config = belt_test_config();
+        config.set_deserialize_strict({ { "filament_shrink", xy }, { "filament_shrinkage_compensation_z", z }, { "belt_slice_rotation_angle", angle } });
+        Print print;
+        init_and_process_print({ mesh }, print, config);
+        const PrintObject &object = *print.objects().front();
+        return std::make_pair(object.slicing_parameters().object_print_z_max,
+                              object.layers().back()->print_z - object.layers().front()->print_z);
+    };
+
+    const auto [compensated_max_z, compensated_span] = sliced_height(cube(20.), xy, z, angle);
+    const auto [expected_max_z, expected_span]       = sliced_height(make_cube(20. * 100. / xy, 20. * 100. / xy, 20. * 100. / z), 100., 100., angle);
+    CHECK_THAT(compensated_max_z, Catch::Matchers::WithinAbs(expected_max_z, EPSILON));
+    CHECK_THAT(compensated_span, Catch::Matchers::WithinAbs(expected_span, 0.2 * 100. / z));
+}
+
+TEST_CASE("The belt build height check uses the compensated height", "[Print][belt][validate][Regression]")
+{
+    // printable_height is 100 mm. Z shrinkage 105 % prints 101 mm at about 96.2 mm, which fits, and 106 mm at
+    // about 101 mm, which does not; with 95 % a 97 mm object only becomes too tall through the compensation.
+    const auto [z, height, expected] = GENERATE(table<double, double, std::string>({
+        { 105., 101., "" },
+        { 105., 106., "exceeds the maximum build volume height." },
+        { 95., 92., "" },
+        { 95., 97., "because of material shrinkage compensation" },
+    }));
+    DynamicPrintConfig config = belt_test_config();
+    config.set_deserialize_strict({ { "printable_height", 100. }, { "filament_shrinkage_compensation_z", z } });
+
+    Print print;
+    Model model;
+    init_print({ make_cube(20., 20., height) }, print, model, config);
+    const std::string error = print.validate().string;
+    INFO(error);
+    if (expected.empty())
+        CHECK(error.empty());
+    else
+        CHECK(error.find(expected) != std::string::npos);
+}
+
+// A 20 mm cube on the bed with a height range override.
+static ModelObject* cube_with_height_range(Model &model, const t_layer_height_range &range, DynamicPrintConfig &&range_config)
+{
+    ModelObject *object = model.add_object();
+    object->add_volume(cube(20.));
+    // Every layer range must carry a layer_height (see layer_height_profile_from_ranges).
+    object->layer_config_ranges[range].assign_config(std::move(range_config));
+    object->add_instance()->set_offset(Vec3d(90., 90., 0.));
+    object->ensure_on_bed();
+    return object;
+}
+
+static DynamicPrintConfig height_range_test_config(double shrinkage_z)
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "filament_shrinkage_compensation_z", shrinkage_z },
+        { "layer_height", 0.2 },
+        { "initial_layer_print_height", 0.2 },
+        { "precise_z_height", false },
+        { "sparse_infill_density", "15%" },
+    });
+    return config;
+}
+
+// The 0.1 mm / 50 % height range [10, 15] has to print both its layer height and its infill from 10 * 100 / z
+// up to 15 * 100 / z of the object.
+static void check_thin_dense_height_range(const PrintObject &print_object, double shrinkage_z)
+{
+    size_t mismatched = 0;
+    double first_dense_z = -1.;
+    for (const Layer *layer : print_object.layers()) {
+        const bool thin  = layer->height < 0.15;
+        const bool dense = std::any_of(layer->regions().begin(), layer->regions().end(), [](const LayerRegion *region) {
+            return ! region->slices.empty() && region->region().config().sparse_infill_density.value > 40.;
+        });
+        if (thin != dense)
+            ++ mismatched;
+        if (dense && first_dense_z < 0.)
+            first_dense_z = layer->slice_z;
+    }
+    CHECK(mismatched == 0);
+    CHECK_THAT(first_dense_z, Catch::Matchers::WithinAbs(10. * 100. / shrinkage_z, 0.2));
+}
+
+static DynamicPrintConfig thin_dense_height_range()
+{
+    DynamicPrintConfig range;
+    range.set_key_value("layer_height", new ConfigOptionFloat(0.1));
+    range.set_key_value("sparse_infill_density", new ConfigOptionPercent(50));
+    return range;
+}
+
+TEST_CASE("A height range above the object keeps its layer height up to the compensated top", "[Print][Regression]")
+{
+    // The range [10, 100] covers the top of the 20 mm cube, which the Z shrinkage compensation moves to 20 * 100 / z.
+    const double z = GENERATE(95., 105.);
+    DynamicPrintConfig range;
+    range.set_key_value("layer_height", new ConfigOptionFloat(0.1));
+    Model model;
+    cube_with_height_range(model, { 10., 100. }, std::move(range));
+    Print print;
+    print.apply(model, height_range_test_config(z));
+    print.process();
+
+    const PrintObject &print_object = *print.objects().front();
+    CHECK_THAT(print_object.layers().back()->print_z, Catch::Matchers::WithinAbs(20. * 100. / z, 0.1));
+    const size_t thick_layers_in_range = std::count_if(print_object.layers().begin(), print_object.layers().end(),
+        [z](const Layer *layer) { return layer->slice_z > 11. * 100. / z && layer->height > 0.15; });
+    CHECK(thick_layers_in_range == 0);
+}
+
+TEST_CASE("Height range settings apply where the height range prints", "[Print][Regression]")
+{
+    // The range [10, 15] prints with 0.1 mm layers and 50 % infill. The Z shrinkage compensation moves both
+    // to 10 * 100 / z ... 15 * 100 / z.
+    const double z = GENERATE(100., 95., 105.);
+    Model model;
+    cube_with_height_range(model, { 10., 15. }, thin_dense_height_range());
+    Print print;
+    print.apply(model, height_range_test_config(z));
+    print.process();
+
+    check_thin_dense_height_range(*print.objects().front(), z);
+}
+
+TEST_CASE("Height range settings follow a Z shrinkage change that comes with a modifier change", "[Print][Regression]")
+{
+    // Adding a modifier lets Print::apply() reuse the cached regions; the cached height ranges were
+    // compensated for the old Z shrinkage.
+    Model model;
+    ModelObject *object = cube_with_height_range(model, { 10., 15. }, thin_dense_height_range());
+    Print print;
+    print.apply(model, height_range_test_config(100.));
+    print.process();
+
+    DynamicPrintConfig modifier_config;
+    modifier_config.set_key_value("wall_loops", new ConfigOptionInt(3));
+    object->add_volume(cube(5.), ModelVolumeType::PARAMETER_MODIFIER, false)->config.apply(modifier_config);
+    print.apply(model, height_range_test_config(95.));
+    print.process();
+
+    check_thin_dense_height_range(*print.objects().front(), 95.);
+}
+
+namespace {
+
+// Four distinct objects: they run each slicing step together.
+std::vector<TriangleMesh> distinct_objects()
+{
+    TriangleMesh pyramid = Test::mesh(TestMesh::pyramid);
+    pyramid.scale(Vec3f(1.f, 1.f, 0.25f));
+    return { Test::mesh(TestMesh::cube_with_hole), std::move(pyramid), make_sphere(6., PI / 18.),
+             Test::mesh(TestMesh::overhang) };
+}
+
+// The moves of a G-code, without the export time in the header or the configuration block. The block also lists the
+// filament maps slicing writes back, which the GUI passes to the next apply() and these tests do not.
+std::string toolpaths(const std::string &gcode)
+{
+    std::istringstream in(gcode);
+    std::string        out, line;
+    bool               config = false;
+    while (std::getline(in, line)) {
+        if (line.rfind("; CONFIG_BLOCK_START", 0) == 0)
+            config = true;
+        else if (line.rfind("; CONFIG_BLOCK_END", 0) == 0)
+            config = false;
+        else if (! config && line.rfind("; generated by", 0) != 0)
+            out += line + '\n';
+    }
+    return out;
+}
+
+std::string fresh_slice_toolpaths(const DynamicPrintConfig &config)
+{
+    Print print;
+    Model model;
+    Test::init_print(distinct_objects(), print, model, config);
+    return toolpaths(Test::gcode(print));
+}
+
+// Copies of a model of a cube with a hole, one at each scale, sliced together. Each scale gets a PrintObject of its
+// own, all of them made from the one ModelObject. With `only` set, the other copies stay in the model but do not
+// print, so that copy's PrintObject is the only one and keeps the coordinates it has among the others.
+void slice_copies_at_scales(const std::vector<double> &scales, const DynamicPrintConfig &config, Model &model, Print &print,
+                            std::optional<size_t> only = std::nullopt)
+{
+    ModelObject *object = model.add_object();
+    object->add_volume(Test::mesh(TestMesh::cube_with_hole));
+    for (size_t i = 0; i < scales.size(); ++ i) {
+        ModelInstance *instance = object->add_instance();
+        instance->set_scaling_factor(Vec3d(scales[i], scales[i], scales[i]));
+        instance->set_offset(Vec3d(40. + 30. * double(i), 100., 0.));
+        instance->printable = ! only || *only == i;
+    }
+    object->ensure_on_bed();
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+}
+
+// The perimeters and the infill of every layer of a PrintObject, in its own coordinates.
+std::string layer_extrusions(const PrintObject &object)
+{
+    std::ostringstream out;
+    for (const Layer *layer : object.layers()) {
+        out << "layer " << layer->print_z << '\n';
+        for (const LayerRegion *layerm : layer->regions())
+            for (const ExtrusionEntityCollection *extrusions : { &layerm->perimeters, &layerm->fills })
+                for (const ExtrusionEntity *extrusion : extrusions->flatten().entities) {
+                    for (const Point &point : extrusion->as_polyline().points)
+                        out << point.x() << ',' << point.y() << ' ';
+                    out << '\n';
+                }
+    }
+    return out.str();
+}
+
+// The project of an Assembly crash report at a third of its size: one object of a 9 mm cube and a cylinder of the same
+// size lying along X, in an instance scaled 2x along X, on the bed.
+ModelObject *add_cube_and_lying_cylinder(Model &model)
+{
+    ModelObject *object = model.add_object();
+    object->add_volume(cube(9.))->set_offset(Vec3d(0., 6., 0.));
+    ModelVolume *cylinder = object->add_volume(make_cylinder(4.5, 9.));
+    cylinder->set_rotation(Vec3d(0., 0.5 * PI, 0.));
+    cylinder->set_offset(Vec3d(0., -6., 0.));
+    ModelInstance *instance = object->add_instance();
+    instance->set_scaling_factor(Vec3d(2., 1., 1.));
+    instance->set_offset(Vec3d(100., 100., 4.5));
+    return object;
+}
+
+// The Assembly tool's Parallel with the cube's top face picked first and an end face of the cylinder second, which
+// GLGizmoMeasure::set_to_parallel() does by turning the cylinder until that end face points down.
+// - Turning its whole world transformation about its origin, as set_to_parallel() does now, keeps the cylinder round
+//   and 18 mm long. It stands about its centre, 4.5 mm above the bed, so 4.5 mm of it goes below the bed.
+// - Setting its rotation only, as the crash build's set_to_parallel() did, lets the instance's scaling stretch it
+//   along X instead: it stands 9 mm tall on the bed, an ellipse twice as wide as it is deep.
+void turn_cylinder_end_face_down(ModelObject &object, const Vec3d &end_face_normal, bool whole_transformation)
+{
+    ModelVolume      &cylinder = *object.volumes.back();
+    const Transform3d instance = object.instances.front()->get_matrix();
+    Transform3d       world    = instance * cylinder.get_matrix();
+    Vec3d             axis;
+    double            angle;
+    Matrix3d          rotation;
+    Geometry::rotation_from_two_vectors(end_face_normal, -Vec3d::UnitZ(), axis, angle, &rotation);
+    if (whole_transformation) {
+        world.linear() = rotation * world.linear().eval();
+        cylinder.set_transformation(instance.inverse() * world);
+    } else {
+        const Transform3d turned            = Transform3d(rotation) * Geometry::Transformation(world).get_rotation_matrix();
+        const Transform3d instance_rotation = object.instances.front()->get_transformation().get_rotation_matrix();
+        cylinder.set_rotation(Geometry::extract_euler_angles(instance_rotation.inverse() * turned));
+    }
+    object.invalidate_bounding_box();
+}
+
+// The area of the islands of the lowest layer at or above z, in mm².
+double island_area_at(const PrintObject &object, double z)
+{
+    const auto it = std::find_if(object.layers().begin(), object.layers().end(), [z](const Layer *layer) { return layer->print_z >= z; });
+    REQUIRE(it != object.layers().end());
+    return area((*it)->lslices) * SCALING_FACTOR * SCALING_FACTOR;
+}
+
+// One tray of the device AMS inventory, with the keys build_filament_ams_list() puts in the payload.
+DynamicPrintConfig loaded_filament_tray(const std::string &colour, const std::string &type, const std::string &tray_name)
+{
+    DynamicPrintConfig tray;
+    tray.set_key_value("filament_colour",     new ConfigOptionStrings{ colour });
+    tray.set_key_value("filament_type",       new ConfigOptionStrings{ type });
+    tray.set_key_value("tray_name",           new ConfigOptionStrings{ tray_name });
+    tray.set_key_value("filament_id",         new ConfigOptionStrings{ "GFA00" });
+    tray.set_key_value("filament_is_support", new ConfigOptionBools{ false });
+    return tray;
+}
+
+// Two extruders with one nozzle each, slicing red and green PLA in Convenience (auto for match) mode
+// with the prime tower that the grouping step feeds.
+DynamicPrintConfig machine_inventory_config()
+{
+    DynamicPrintConfig config = multifilament_config(2, {
+        { "printer_technology",             "FFF" },
+        { "print_sequence",                 "by layer" },
+        { "nozzle_diameter",                "0.4,0.4" },
+        { "printer_extruder_id",            "1,2" },
+        { "printer_extruder_variant",       "Direct Drive Standard;Direct Drive Standard" },
+        { "extruder_printable_height",      "0,0" },
+        { "single_extruder_multi_material", 0 },
+        { "extruder_ams_count",             "1#0|4#1;1#0|4#1" },
+        { "filament_ids",                   "GFA00;GFA00" },
+        { "filament_map",                   "1,1" },
+        { "filament_map_mode",              "Auto For Match" },
+        { "enable_prime_tower",             1 },
+        { "wipe_tower_type",                "type1" },
+        { "prime_tower_width",              35 },
+        { "wipe_tower_x",                   "50" },
+        { "wipe_tower_y",                   "50" },
+        { "layer_height",                   "0.3" },
+        // init_print applies it on top, so re-applying this config has no diff of its own.
+        { "gcode_comments",                 "1" },
+    });
+    size_flush_to_nozzles(config);
+    return config;
+}
+
+} // namespace
+
+TEST_CASE("Re-processing several objects after a setting change gives the toolpaths of a fresh slice", "[Print]")
+{
+    // The settings invalidate the perimeters, the infill regions and everything after them, the infill, the ironing,
+    // or only the G-code export.
+    const auto [key, before, after] = GENERATE(table<std::string, std::string, std::string>({
+        { "wall_loops", "2", "3" },
+        { "top_shell_layers", "3", "5" },
+        { "sparse_infill_density", "15%", "40%" },
+        { "sparse_infill_pattern", "grid", "gyroid" },
+        { "ironing_type", "no ironing", "top" },
+        { "seam_position", "aligned", "nearest" },
+        { "outer_wall_speed", "60", "40" },
+    }));
+    INFO(key << ": " << before << " -> " << after);
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    // init_print() turns the G-code comments on, the second apply() has to keep them.
+    config.set_deserialize_strict({ { "gcode_comments", "1" }, { key, before } });
+    Print print;
+    Model model;
+    Test::init_print(distinct_objects(), print, model, config);
+    REQUIRE(print.objects().size() == 4);
+    Test::gcode(print);
+
+    config.set_deserialize_strict(key, after);
+    print.apply(model, config);
+    const std::string reprocessed = toolpaths(Test::gcode(print));
+
+    REQUIRE(! reprocessed.empty());
+    CHECK(reprocessed == fresh_slice_toolpaths(config));
+}
+
+TEST_CASE("Slicing several objects cancelled from another thread and run again gives the toolpaths of a fresh slice", "[Print]")
+{
+    // As the GUI does it: the print is processed on a thread of its own, which the status updates reach from the
+    // threads processing the objects, and a cancel makes process() throw before the print is processed again.
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "gcode_comments", "1" } });
+    const std::string fresh = fresh_slice_toolpaths(config);
+    REQUIRE(! fresh.empty());
+
+    for (const int cancel_at_update : { 1, 3, 6, 9 }) {
+        INFO("cancelled at status update " << cancel_at_update);
+        Print print;
+        Model model;
+        Test::init_print(distinct_objects(), print, model, config);
+        REQUIRE(print.objects().size() == 4);
+
+        std::atomic<int> updates { 0 };
+        print.set_status_callback([&print, &updates, cancel_at_update](const PrintBase::SlicingStatus &) {
+            if (++ updates == cancel_at_update)
+                print.cancel();
+        });
+        bool canceled    = false;
+        bool other_error = false;
+        std::thread background([&print, &canceled, &other_error] {
+            try {
+                print.process();
+            } catch (const CanceledException &) {
+                canceled = true;
+            } catch (...) {
+                other_error = true;
+            }
+        });
+        background.join();
+        CHECK(canceled);
+        CHECK_FALSE(other_error);
+
+        print.restart();
+        CHECK(toolpaths(Test::gcode(print)) == fresh);
+    }
+}
+
+TEST_CASE("Slicing several objects calls the status callback one status at a time", "[Print]")
+{
+    // The objects run their steps concurrently, while a callback such as the command line's appends the warnings
+    // to a vector of its own.
+    Print print;
+    Model model;
+    Test::init_print(distinct_objects(), print, model, DynamicPrintConfig::full_print_config());
+    REQUIRE(print.objects().size() == 4);
+
+    std::atomic<int>  calls { 0 };
+    std::atomic<int>  running { 0 };
+    std::atomic<bool> overlapped { false };
+    print.set_status_callback([&calls, &running, &overlapped](const PrintBase::SlicingStatus &) {
+        ++ calls;
+        if (++ running > 1)
+            overlapped = true;
+        // Stay in the callback long enough for the other objects to report meanwhile.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        -- running;
+    });
+    print.process();
+
+    REQUIRE(calls > 1);
+    CHECK_FALSE(overlapped);
+}
+
+TEST_CASE("Slicing copies of one object at different scales gives each copy the layers it gets alone", "[Print]")
+{
+    // The PrintObjects of the copies share the volumes of their ModelObject and run each slicing step together, while
+    // a copy that is the only one printing runs its steps by itself.
+    const std::vector<double> scales { 1., 0.9, 0.8, 0.7 };
+    const DynamicPrintConfig  config = DynamicPrintConfig::full_print_config();
+    Model                     model;
+    Print                     print;
+    slice_copies_at_scales(scales, config, model, print);
+    REQUIRE(print.objects().size() == scales.size());
+
+    for (size_t i = 0; i < scales.size(); ++ i) {
+        const double scale = scales[i];
+        INFO("scale " << scale);
+        Model alone_model;
+        Print alone;
+        slice_copies_at_scales(scales, config, alone_model, alone, i);
+        REQUIRE(alone.objects().size() == 1);
+        const auto copy = std::find_if(print.objects().begin(), print.objects().end(), [scale](const PrintObject *object) {
+            return std::abs(object->instances().front().model_instance->get_scaling_factor().x() - scale) < EPSILON;
+        });
+        REQUIRE(copy != print.objects().end());
+        // The copy has walls, so the layers compare extrusions and not only their heights.
+        REQUIRE(std::any_of((*copy)->layers().begin(), (*copy)->layers().end(), [](const Layer *layer) {
+            return ! layer->regions().empty() && ! layer->regions().front()->perimeters.empty();
+        }));
+        CHECK(layer_extrusions(**copy) == layer_extrusions(*alone.objects().front()));
+    }
+}
+
+TEST_CASE("Slicing after the Assembly tool's Parallel turns a part of a scaled object gives the toolpaths of a fresh slice", "[Print]")
+{
+    // The steps of a crash report: Parallel turns the cylinder, and the GUI applies and validates the changed model.
+    // The GUI processes the print only while the Preview is open, so it may have been processed before or not. The
+    // crash build set the cylinder's rotation only, and either end face can be the one picked. The rows pair every
+    // value of each of the three choices with every value of the others.
+    const auto [whole_transformation, end_face, processed_before] = GENERATE(table<bool, double, bool>({
+        { false,  1., false },
+        { false, -1., true  },
+        { true,   1., true  },
+        { true,  -1., false },
+    }));
+    INFO((whole_transformation ? "whole transformation" : "rotation only") << ", end face normal " << end_face << " * X, "
+         << (processed_before ? "processed" : "not processed") << " before");
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "layer_height",               "0.2" },
+        { "initial_layer_print_height", "0.2" },
+        // validate() wants the extruder position reset at each layer for the default relative extrusion.
+        { "layer_change_gcode",         "G92 E0" },
+    });
+    Model        model;
+    ModelObject *object = add_cube_and_lying_cylinder(model);
+    Print        print;
+    print.apply(model, config);
+    REQUIRE_THAT(print.validate().string, Catch::Matchers::Equals(std::string()));
+    if (processed_before)
+        Test::gcode(print);
+
+    turn_cylinder_end_face_down(*object, end_face * Vec3d::UnitX(), whole_transformation);
+    print.apply(model, config);
+    CHECK_THAT(print.validate().string, Catch::Matchers::Equals(std::string()));
+    const std::string sliced = toolpaths(Test::gcode(print));
+
+    // Only what is above the bed prints. Up to the cube's top at 9 mm, that is its 18 x 9 mm and the cylinder's
+    // cross-section: the round cylinder's circle of radius 4.5 mm, alone above the cube up to 13.5 mm, or the stretched
+    // cylinder's ellipse, twice as wide, which ends at 9 mm.
+    REQUIRE(print.objects().size() == 1);
+    const PrintObject &print_object = *print.objects().front();
+    REQUIRE(! print_object.layers().empty());
+    const double cylinder_area = whole_transformation ? PI * 4.5 * 4.5 : PI * 9. * 4.5;
+    CHECK_THAT(print_object.layers().back()->print_z, Catch::Matchers::WithinAbs(whole_transformation ? 13.5 : 9., 0.2));
+    CHECK_THAT(island_area_at(print_object, 4.5), Catch::Matchers::WithinRel(18. * 9. + cylinder_area, 0.01));
+    if (whole_transformation)
+        CHECK_THAT(island_area_at(print_object, 11.4), Catch::Matchers::WithinRel(cylinder_area, 0.01));
+
+    Model fresh_model;
+    turn_cylinder_end_face_down(*add_cube_and_lying_cylinder(fresh_model), end_face * Vec3d::UnitX(), whole_transformation);
+    Print fresh;
+    fresh.apply(fresh_model, config);
+    REQUIRE(! sliced.empty());
+    CHECK(sliced == toolpaths(Test::gcode(fresh)));
+}
+
+// The AMS inventory is device state that only feeds filament grouping. A changed inventory has to
+// invalidate the grouping steps, while the refreshes a connected device keeps sending -- the same
+// trays, volatile metadata, or an empty payload while it reconnects -- must not.
+TEST_CASE("A changed AMS filament inventory invalidates the grouping steps", "[Print][MultiNozzle][Regression]")
+{
+    DynamicPrintConfig config = machine_inventory_config();
+    Print               print;
+    Model               model;
+    init_print({ cube(20) }, print, model, config);
+    // A single-extruder print returns early in grouping, which would make the test vacuous.
+    REQUIRE(print.config().nozzle_diameter.size() == 2);
+
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.process();
+    // invalidate_step() only takes back a step that is done.
+    REQUIRE(print.is_step_done(psWipeTower));
+    REQUIRE(print.is_step_done(psSkirtBrim));
+
+    const std::vector<std::vector<DynamicPrintConfig>> red_green = {
+        { loaded_filament_tray("#FF0000", "PLA", "A1") },
+        { loaded_filament_tray("#00FF00", "PLA", "Ext") },
+    };
+
+    // The setter only stashes the payload, apply() installs it.
+    print.set_extruder_filament_info(red_green);
+    CHECK(print.get_extruder_filament_info().empty());
+    // No inventory on the print before this pass means "unknown", not a change.
+    print.apply(model, config);
+    REQUIRE(print.get_extruder_filament_info().size() == 2);
+
+    // The same inventory sent again must not invalidate, even though the engine wrote its grouping
+    // result back into the filament maps during process(), which on its own reports a config change.
+    print.set_extruder_filament_info(red_green);
+    CHECK(print.apply(model, config) != PrintBase::APPLY_STATUS_INVALIDATED);
+
+    // The grouping steps must still be done here, or the invalidation below proves nothing.
+    REQUIRE(print.is_step_done(psWipeTower));
+    REQUIRE(print.is_step_done(psSkirtBrim));
+
+    // One tray's colour changed and both grouping steps were done, so they are taken back.
+    std::vector<std::vector<DynamicPrintConfig>> cyan_green = red_green;
+    cyan_green[0] = { loaded_filament_tray("#00FFFF", "PLA", "A1") };
+    print.set_extruder_filament_info(cyan_green);
+    CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_INVALIDATED);
+    CHECK_FALSE(print.is_step_done(psWipeTower));
+    CHECK_FALSE(print.is_step_done(psSkirtBrim));
+
+    print.process();
+    REQUIRE(print.is_step_done(psWipeTower));
+
+    // Volatile device metadata: the loaded filaments are unchanged, so nothing is invalidated.
+    std::vector<std::vector<DynamicPrintConfig>> retagged = cyan_green;
+    retagged[0][0].set_key_value("filament_changed", new ConfigOptionBool(true));
+    retagged[0][0].set_key_value("tag_uid",          new ConfigOptionStrings{ "A1B2C3D4" });
+    retagged[0][0].set_key_value("slot_id",          new ConfigOptionStrings{ "0" });
+    print.set_extruder_filament_info(retagged);
+    CHECK(print.apply(model, config) != PrintBase::APPLY_STATUS_INVALIDATED);
+
+    // An empty payload means "inventory unknown" (AMS disconnected): install it, never invalidate.
+    print.set_extruder_filament_info({});
+    CHECK(print.apply(model, config) != PrintBase::APPLY_STATUS_INVALIDATED);
+    CHECK(print.get_extruder_filament_info().empty());
+}
+
+TEST_CASE("A changed filament switcher state invalidates the grouping steps", "[Print][MultiNozzle][Regression]")
+{
+    DynamicPrintConfig config = machine_inventory_config();
+    Print               print;
+    Model               model;
+    init_print({ cube(20) }, print, model, config);
+    REQUIRE(print.config().nozzle_diameter.size() == 2);
+
+    print.set_machine(Machine::from_bambu_flag(true));
+    print.process();
+    REQUIRE(print.is_step_done(psWipeTower));
+    REQUIRE(print.is_step_done(psSkirtBrim));
+
+    config.set_key_value("has_filament_switcher", new ConfigOptionBool(true));
+    CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_INVALIDATED);
+    CHECK_FALSE(print.is_step_done(psWipeTower));
+    CHECK_FALSE(print.is_step_done(psSkirtBrim));
+}
+
+TEST_CASE("Print validation warns about crossing sparse infill walls of more than 3 lines", "[Print]")
+{
+    const auto [pattern, strategy, lines, warned] = GENERATE(table<std::string, std::string, int, bool>({
+        { "grid", "crossing", 4, true },
+        { "adaptivecubic", "crossing", 4, true },
+        { "grid", "crossing", 3, false },
+        { "grid", "non_crossing", 4, false },
+        { "grid", "default", 4, false },
+        { "gyroid", "crossing", 4, false } }));
+    CAPTURE(pattern, strategy, lines);
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({ { "sparse_infill_pattern", pattern },
+                                    { "sparse_infill_strategy", strategy },
+                                    { "fill_multiline", lines },
+                                    { "sparse_infill_density", "20%" } });
+    std::vector<StringObjectException> warnings;
+    REQUIRE(validate_cubes(config, warnings).string.empty());
+    CHECK(count_opt_key(warnings, "sparse_infill_strategy") == (warned ? 1u : 0u));
+}
+
+TEST_CASE("A print reports the Bambu flag of the machine it was given", "[Print][Machine]")
+{
+    Print print;
+    CHECK_FALSE(print.is_BBL_printer());
+    CHECK(print.machine().family == MachineFamily::Generic);
+
+    print.set_machine(Machine::from_bambu_flag(true));
+    CHECK(print.is_BBL_printer());
+    CHECK(print.machine().is_bambu());
 }

@@ -391,6 +391,13 @@ void SkeletalTrapezoidation::constructFromPolygons(const Polygons& polys)
     VD voronoi_diagram;
     voronoi_diagram.construct_voronoi(segments.cbegin(), segments.cend());
 
+    // A graph built from a diagram the repair could not fix has edges without twins, and every later
+    // stage dereferences the twin. Leave the graph empty so no toolpaths are generated for this outline.
+    if (!voronoi_diagram.is_valid()) {
+        BOOST_LOG_TRIVIAL(error) << "Arachne: invalid Voronoi diagram, no toolpaths generated for this outline.";
+        return;
+    }
+
 #ifdef ARACHNE_DEBUG_VORONOI
     {
         static int iRun = 0;
@@ -1810,10 +1817,11 @@ void SkeletalTrapezoidation::generateJunctions(ptr_vector_t<BeadingPropagation>&
                 break;
             }
             Point junction(a + (ab.cast<int64_t>() * int64_t(bead_R - start_R) / int64_t(end_R - start_R)).cast<coord_t>());
+            // `supported_area` is the lower layer flattened to a ring set, so a junction over one of its
+            // voids is inside the outer contour alone. Only the even-odd rule over the whole set tells a
+            // void from material; a ring-at-a-time test would call the void supported.
             if (supported_area != nullptr && overhang_spacing_reduction > 0 && junction_idx > 0 &&
-                !std::any_of(supported_area->begin(), supported_area->end(), [&junction](const Polygon &polygon) {
-                    return polygon.contains(junction);
-                })) {
+                !Slic3r::contains(*supported_area, junction, true)) {
                 bead_R = std::max(end_R, bead_R - coord_t(junction_idx) * overhang_spacing_reduction);
                 junction = a + (ab.cast<int64_t>() * int64_t(bead_R - start_R) / int64_t(end_R - start_R)).cast<coord_t>();
             }
@@ -2098,18 +2106,7 @@ void SkeletalTrapezoidation::generateLocalMaximaSingleBeads()
                 generated_toolpaths.resize(inset_index + 1);
             }
             generated_toolpaths[inset_index].emplace_back(inset_index, is_odd);
-            ExtrusionLine& line = generated_toolpaths[inset_index].back();
-            const coord_t width = beading.bead_widths[inset_index];
-            // total area to be extruded is pi*(w/2)^2 = pi*w*w/4
-            // Width a constant extrusion width w, that would be a length of pi*w/4
-            // If we make a small circle to fill up the hole, then that circle would have a circumference of 2*pi*r
-            // So our circle needs to be such that r=w/8
-            const coord_t     r          = width / 8;
-            constexpr coord_t n_segments = 6;
-            for (coord_t segment = 0; segment < n_segments; segment++) {
-                float a = 2.0 * M_PI / n_segments * segment;
-                line.junctions.emplace_back(node.p + Point(r * cos(a), r * sin(a)), width, inset_index);
-            }
+            generated_toolpaths[inset_index].back().make_dot(node.p, beading.bead_widths[inset_index]);
         }
     }
 }

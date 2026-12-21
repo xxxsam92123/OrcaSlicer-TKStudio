@@ -5,6 +5,7 @@
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <boost/nowide/cstdio.hpp>
+#include <boost/format.hpp>
 #include <cassert>
 #include <cstddef>
 #include <cstdio>
@@ -136,12 +137,22 @@ void GCodeReader::update_coordinates(GCodeLine &gline, std::pair<const char*, co
     PROFILE_FUNC();
     if (*command.first == 'G') {
         int cmd_len = int(command.second - command.first);
+        if (cmd_len == 3 && command.first[1] == '9' && (command.first[2] == '0' || command.first[2] == '1')) {
+            m_relative_xyz = command.first[2] == '1';
+            return;
+        }
+        const bool set_position = cmd_len == 3 && command.first[1] == '9' && command.first[2] == '2';
         //BBS: add support of G2 and G3
         if ((cmd_len == 2 && (command.first[1] == '0' || command.first[1] == '1' || command.first[1] == '2' || command.first[1] == '3')) ||
-            (cmd_len == 3 &&  command.first[1] == '9' && command.first[2] == '2')) {
+            set_position) {
             for (size_t i = 0; i < NUM_AXES; ++ i)
-                if (gline.has(Axis(i)))
-                    m_position[i] = gline.value(Axis(i));
+                if (gline.has(Axis(i))) {
+                    // G92 sets the position even in relative mode.
+                    if (m_relative_xyz && ! set_position && i <= size_t(Z))
+                        m_position[i] += gline.value(Axis(i));
+                    else
+                        m_position[i] = gline.value(Axis(i));
+                }
         }
     }
 }
@@ -150,6 +161,17 @@ template<typename ParseLineCallback, typename LineEndCallback>
 bool GCodeReader::parse_file_raw_internal(const std::string &filename, ParseLineCallback parse_line_callback, LineEndCallback line_end_callback)
 {
     FilePtr in{ boost::nowide::fopen(filename.c_str(), "rb") };
+    // fopen() returns nullptr for a file that is gone, locked, or on a volume that went away, and
+    // libc does not hand back an error there: fread()/ferror() on a null stream report an invalid
+    // parameter through the CRT's invalid-parameter handler, which __fastfail()s the process
+    // (0xc0000409 in ucrtbase, FAST_FAIL_INVALID_ARG) instead of returning EOF. Reading a G-code
+    // file that is not readable must not be able to kill the application, whichever caller asked
+    // for it, so the failure is reported the same way a read error is: false, and the caller's own
+    // error path takes over.
+    if (in.f == nullptr) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(": cannot open %1%, the file is gone or not readable") % filename.c_str();
+        return false;
+    }
 
     // Read the input stream 64kB at a time, extract lines and process them.
     std::vector<char> buffer(65536 * 10, 0);

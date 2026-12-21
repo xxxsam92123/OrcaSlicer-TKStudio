@@ -59,6 +59,7 @@ namespace Slic3r {
 
 // Forward declarations.
 class GCode;
+class ExternalBridgeSeams;
 struct WipeInwardSupport;
 
 namespace CustomGCode{ struct Item; }
@@ -127,8 +128,7 @@ public:
         m_is_first_print(true),
         m_print_config(&print_config),
         m_last_wipe_tower_print_z(print_config.z_offset.value),
-        m_sparse_layers_skipped(wipe_tower_sparse_layers_skipped(print_config)),
-        m_sparse_layers_combined(wipe_tower_sparse_layers_combined(print_config))
+        m_sparse_layers_skipped(wipe_tower_sparse_layers_skipped(print_config))
     {
         // Precomputed rather than accumulated while emitting, so that the clearance validator and
         // the emitter cannot disagree about where the compacted tower sits on any given layer.
@@ -142,7 +142,9 @@ public:
     }
 
     std::string prime(GCode &gcodegen);
-    void next_layer() { ++ m_layer_idx; m_tool_change_idx = 0; }
+    void next_layer() { ++ m_layer_idx; m_tool_change_idx = 0; m_layer_joined = false; }
+    // The next object layer joined the current tower layer, so its purges print down at that layer's z.
+    void join_layer() { m_layer_joined = true; }
     std::string tool_change(GCode &gcodegen, int extruder_id, bool finish_layer);
     bool is_empty_wipe_tower_gcode(GCode &gcodegen, int extruder_id, bool finish_layer);
     std::string finalize(GCode &gcodegen);
@@ -158,13 +160,14 @@ public:
 
 private:
     WipeTowerIntegration& operator=(const WipeTowerIntegration&);
-    std::string tower_height_tag(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, const std::string &tcr_gcode) const;
     std::string append_tcr(
         GCode& gcodegen, const WipeTower::ToolChangeResult& tcr, int new_filament_id, size_t tool_change_idx, double z = -1.) const;
     Polyline generate_path_to_wipe_tower(const Point &start_pos, const Point &end_pos, const BoundingBox &avoid_polygon, const Polygons &bed_polygons) const;
     std::string append_tcr2(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, int new_extruder_id, double z = -1.) const;
     std::string travel_to_tower_gap(GCode &gcodegen, const Point &route_start, const Point &start_wipe_pos) const;
     Vec2f transform_wt2_pt(const Vec2f &pt) const;
+    // The current tower layer's z in the G-code frame, where a joined layer prints its purges.
+    double joined_tower_z() const { return m_tool_changes[m_layer_idx].front().print_z + m_print_config->z_offset.value; }
     Polygons shared_printable_area(GCode &gcodegen) const;
     bool physical_extruder_used_after_toolchange(const FullPrintConfig& config,
                                                  int old_physical_extruder_id,
@@ -189,6 +192,7 @@ private:
     int                                                          m_layer_idx;
     int                                                          m_tool_change_idx;
     double                                                       m_last_wipe_tower_print_z;
+    bool                                                         m_layer_joined = false;
 
     // BBS
     Vec3d                                                        m_plate_origin;
@@ -203,9 +207,6 @@ private:
     // wipe_tower_no_sparse_layers, as answered by the shared compaction rule rather than by the raw
     // option: smooth timelapse and wrapping detection keep a tower on every layer regardless.
     const bool                                                   m_sparse_layers_skipped;
-    // Combined tower layers are thicker than the object layer they sit on, the only case where the
-    // tower's height is not the one process_layer already declared.
-    const bool                                                   m_sparse_layers_combined;
     // Print z of the compacted tower per planned layer. Empty when the tower is not compacted.
     std::vector<float>                                           m_compacted_tower_z;
 };
@@ -215,6 +216,15 @@ class ColorPrintColors
     static const std::vector<std::string> Colors;
 public:
     static const std::vector<std::string>& get() { return Colors; }
+};
+
+struct SpiralVaseLayerParams
+{
+    bool  smooth_spiral            { false };
+    float max_xy_smoothing         { 0.f };
+    float starting_flow_ratio      { 0.f };
+    float finishing_flow_ratio     { 0.f };
+    bool  filter_short_extrusions  { false };
 };
 
 struct LayerResult {
@@ -227,9 +237,16 @@ struct LayerResult {
 	// Is indicating if this LayerResult should be processed, or it is just inserted artificial LayerResult.
     // It is used for the pressure equalizer because it needs to buffer one layer back.
     bool        nop_layer_result { false };
+    SpiralVaseLayerParams spiral_params;
+    // Last layer of a spiral vase height-range zone (flow ramp-out), not necessarily the object's last layer.
+    bool        spiral_vase_zone_last { false };
 
     static LayerResult make_nop_layer_result() { return {"", std::numeric_limits<size_t>::max(), false, false, true}; }
 };
+
+// The exclude-object label for one instance, with the characters Klipper cannot parse replaced.
+// GCode::instance_name() caches the result per instance.
+std::string get_instance_name(const PrintObject *object, size_t inst_id);
 
 class GCode {
 
@@ -248,13 +265,13 @@ public:
         //m_volumetric_speed(0),
         m_last_pos_defined(false),
         m_last_extrusion_role(erNone),
+        m_last_notgapfill_extrusion_role(erNone),
         m_last_width(0.0f),
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
         m_last_mm3_per_mm(0.0),
 #endif // ENABLE_GCODE_VIEWER_DATA_CHECKING
         m_brim_done(false),
         m_second_layer_things_done(false),
-        m_silent_time_estimator_enabled(false),
         m_last_obj_copy(nullptr, Point(std::numeric_limits<coord_t>::max(), std::numeric_limits<coord_t>::max())),
         // BBS
         m_toolchange_count(0),
@@ -265,7 +282,8 @@ public:
 public:
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
-    void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr,
+                              bool preview_payload = true);
     void            export_layer_filaments(GCodeProcessorResult* result);
     //BBS: set offset for gcode writer
     void set_gcode_offset(double x, double y) { m_writer.set_xy_offset(x, y); m_processor.set_xy_offset(x, y);}
@@ -422,6 +440,8 @@ protected:
 
         bool is_open() const { return f; }
         bool is_error() const;
+        // The OS error of the first failed write or flush, empty if none.
+        std::string last_error() const;
 
         void flush();
         void close();
@@ -441,6 +461,7 @@ protected:
     private:
         FILE *f = nullptr;
         GCodeProcessor &m_processor;
+        int m_write_errno = 0;
     };
 
     // Virtual hooks for belt printer subclass (BeltGCode).
@@ -454,7 +475,7 @@ protected:
     virtual bool should_disable_arc_fitting() const
         { return ! m_writer.kinematics().supports_arc_moves(); }
 
-    void            _do_export(Print &print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb);
+    void            _do_export(Print &print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb, bool preview_payload);
 
     static std::vector<LayerToPrint>        		                   collect_layers_to_print(const PrintObject &object, bool skip_empty_first_layer = false);
     static std::vector<std::pair<coordf_t, std::vector<LayerToPrint>>> collect_layers_to_print(const Print &print);
@@ -814,6 +835,9 @@ protected:
     FarthestPointTimelapseContext m_farthest_point_timelapse;
 
     bool                                m_enable_loop_clipping;
+    bool                                m_spiral_vase_layer { false };
+    bool                                m_range_spiral_vase_loop_end_valid { false };
+    Point                               m_range_spiral_vase_loop_end;
     //resonance avoidance
     bool                                m_resonance_avoidance; 
     // If enabled, the G-code generator will put following comments at the ends
@@ -830,11 +854,32 @@ protected:
     // ORCA: Add support for role based fan speed control
     std::array<bool, ExtrusionRole::erCount> m_is_role_based_fan_on;
     std::array<int, ExtrusionRole::erCount>  m_role_based_fan_marker_layer;
+    // Open tier marker: 0 = none, positive = ordinary wall, negative = legacy bridge tier.
+    int m_overhang_tier_fan_open = 0;
+    int m_overhang_tier_fan_layer = -1;
+
+    // ORCA: External bridge seam fan, ordinary-wall side. The classifier is a value scoped to one
+    // object layer: it is built the first time a wall of that layer asks for it and dropped as soon as
+    // the emitter works on another layer. `m_external_bridge_seam_region` is the print region whose
+    // ordinary walls are being emitted, or -1 while anything else (fill, support, skirt, brim, wipe) is
+    // emitted, so no such path can borrow a wall's provenance. A shared pointer keeps the private
+    // geometry header out of this one, which every translation unit includes.
+    std::shared_ptr<ExternalBridgeSeams> m_external_bridge_seams;
+    const Layer                         *m_external_bridge_seams_layer { nullptr };
+    size_t                               m_external_bridge_seams_layer_id { size_t(-1) };
+    int                                  m_external_bridge_seam_region { -1 };
+    // Null whenever the feature cannot apply to the layer being emitted.
+    const ExternalBridgeSeams          *external_bridge_seams_for_current_layer();
     // Markers for the Pressure Equalizer to recognize the extrusion type.
     // The Pressure Equalizer removes the markers from the final G-code.
     bool                                m_enable_extrusion_role_markers;
     // Keeps track of the last extrusion role passed to the processor
     ExtrusionRole                       m_last_processor_extrusion_role;
+    // Orca: the last extruded wall is an outer wall with retract_after_outer_wall on,
+    // so the next travel ignores the retraction threshold
+    bool                                m_retract_after_last_path { false };
+    // Orca: the next extruded path starts an outer wall on an overhang; tag it for the preview.
+    bool                                m_outer_overhang_tag_pending{false};
     // How many times will change_layer() be called?
     // change_layer() will update the progress bar.
     unsigned int                        m_layer_count;
@@ -857,8 +902,8 @@ protected:
     float                               m_last_layer_z{ 0.0f };
     float                               m_max_layer_z{ 0.0f };
     float                               m_last_width{ 0.0f };
-    // Bedslinger mass model: cumulative printed mass at the previous layer, used to derive
-    // the current layer mass for the per-layer Y acceleration limit (curr_y_acceleration_limit).
+    // Bedslinger mass model: cumulative printed mass at the previous layer change, used to derive
+    // previous_layer_mass, the mass of the layer printed since then.
     double                              m_last_layer_accumulated_mass{ 0.0 };
 
     // Always check gcode placeholders when building in debug mode.
@@ -919,7 +964,6 @@ protected:
     int m_timelapse_warning_code = 0;
     bool m_support_traditional_timelapse = true;
 
-    bool m_silent_time_estimator_enabled;
 
     Print *m_print{nullptr};
 
@@ -937,6 +981,19 @@ protected:
 
     // BBS
     Print* m_curr_print = nullptr;
+    // The layers of every object below the layer being exported, which needs_retraction() searches for
+    // overhangs a travel crosses: collected once per z range rather than once per travel.
+    struct OverhangLayersCache
+    {
+        bool                     valid = false;
+        float                    z_min = 0.f;
+        float                    z_max = 0.f;
+        std::vector<size_t>      idx_of_object_sorted;
+        // Of each object, sorted by the area of their overhangs' bounding box, largest first.
+        std::vector<LayerPtrs>   layers_of_objects;
+        std::vector<BoundingBox> boundingBox_for_objects;
+        VecOfPoints              objects_instances_shift;
+    } m_overhang_layers_cache;
     unsigned int m_toolchange_count;
     coordf_t m_nominal_z;
     // Mixed-color sublayer state. Non-zero only while emitting a mixed slot's sub-layer:
@@ -972,6 +1029,12 @@ protected:
 
     // The last extrusion segment was inside the belt's first-layer fan band (see _extrude()).
     bool m_belt_in_band{false};
+    // The path that the travel being emitted leads to, for the writer's first-layer test on a
+    // belt; null for any other travel.
+    const ExtrusionPath *m_belt_travel_target{nullptr};
+    // For a path cut at the edges of the bands above a belt (see _extrude()), the length, mm,
+    // of the uncut line each of its lines comes from; null for any other path.
+    const std::vector<double> *m_belt_uncut_line_lengths{nullptr};
 
     std::set<unsigned int>                  m_initial_layer_extruders;
     std::vector<std::vector<unsigned int>>  m_sorted_layer_filaments;
@@ -983,6 +1046,17 @@ protected:
 
     double      calc_max_volumetric_speed(const double layer_height, const double line_width, const std::string co_str);
     std::string _extrude(const ExtrusionPath &path, const std::string &path_description = "", double speed = -1);
+    ExtrusionPaths belt_cut_at_band_edges(const ExtrusionPath &path, std::vector<std::vector<double>> &uncut_line_lengths) const;
+    // _extrude() of a path that stays in one band above the belt (see belt_cut_at_band_edges()).
+    std::string _extrude_piece(const ExtrusionPath &path, const std::string &path_description, double speed);
+    // First point of the path in the slicing frame, for the per-point first-layer test.
+    Vec3d path_slicing_point(const ExtrusionPath &path) const;
+    // Flow in mm³ per mm the path is extruded with, after the flow ratios (the first layer's when `on_first_layer`).
+    double extrusion_mm3_per_mm(const ExtrusionPath &path, bool on_first_layer) const;
+    // Feed rate of a feature: its linear `speed`, or with volumetric speeds its flow divided by `mm3_per_mm`.
+    double feature_speed(double speed, const ConfigOptionFloatsOrPercentsNullable &volumetric_flow, double mm3_per_mm) const;
+    // Max flow in mm³/s of a path with this role, 0 for no limit.
+    double volumetric_speed_limit(ExtrusionRole role) const;
     bool _needSAFC(const ExtrusionPath &path);
     void print_machine_envelope(GCodeOutputStream& file, Print& print);
     void _print_first_layer_bed_temperature(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait);
@@ -993,10 +1067,12 @@ protected:
     // Per-point first-layer test.  On a belt printer the result depends on the
     // supplied slicing-frame point (its height above the belt); otherwise we
     // delegate to the legacy per-layer test.  This is the entry point used by
-    // per-path call sites in _extrude.
-    bool on_first_layer(const Vec3d &point_slicing_mm) const {
+    // per-path call sites in _extrude and by travels, which pass the width of the
+    // extrusion they lead to (see belt_height_above_floor()).  _extrude_piece()
+    // judges a belt path by all of its points (see belt_path_height()).
+    bool on_first_layer(const Vec3d &point_slicing_mm, double width = 0.) const {
         double h;
-        if (this->belt_height_above_floor(point_slicing_mm, h))
+        if (this->belt_height_above_floor(point_slicing_mm, h, width))
             return h <= m_config.initial_layer_print_height.value + EPSILON;
         return on_first_layer();
     }
@@ -1005,11 +1081,13 @@ protected:
     // first_layer_band_mm() units; otherwise it is the legacy slicing layer index.
     int effective_layer_index_for_point(const Vec3d &point_slicing_mm) const {
         double h;
-        if (this->belt_height_above_floor(point_slicing_mm, h)) {
-            const double lh = this->first_layer_band_mm();
-            return h <= 0. ? 0 : int(std::floor(h / lh));
-        }
+        if (this->belt_height_above_floor(point_slicing_mm, h))
+            return this->belt_band_index(h);
         return on_first_layer() ? 0 : layer_id();
+    }
+    // The effective layer index of a height above the belt.
+    int belt_band_index(double height_mm) const {
+        return height_mm <= 0. ? 0 : int(std::floor(height_mm / this->first_layer_band_mm()));
     }
 
     // Band thickness for the *effective layer index*: one first layer height, so
@@ -1026,7 +1104,17 @@ protected:
     // parameters (belt_floor_shear_factor / _from_axis / _z_shift) -- the same
     // description the support generator uses, independent of every remap and
     // back-transform.
-    bool belt_height_above_floor(const Vec3d &point_slicing_mm, double &height_mm) const;
+    //
+    // With `width`, the point is the nozzle over an extrusion that wide, and the height
+    // is taken above the highest belt under the bead: the belt rises across it, so the
+    // wall of a tilted layer that rests on the belt has its nozzle half a layer plus
+    // half its width x tan(tilt) up, more than one first layer at 45 degrees.
+    bool belt_height_above_floor(const Vec3d &point_slicing_mm, double &height_mm, double width = 0.) const;
+    // Height above the belt of a point of `path` on the layer being emitted, with the nozzle
+    // over the path's bead and the Z offset of a contoured path; false when this is not a belt
+    // print.  A brim line rests on the belt by construction, however narrow the spacing of the
+    // bands makes its bead, so it is at 0.
+    bool belt_path_height(const ExtrusionPath &path, const Point3 &p, double &height_mm) const;
     // 1 / 0 / -1: the object layer is entirely past the first-layer band above the
     // belt / reaches into it / the belt surface is not known for it.
     int  belt_layer_past_first_layer_band(const Layer *object_layer) const;

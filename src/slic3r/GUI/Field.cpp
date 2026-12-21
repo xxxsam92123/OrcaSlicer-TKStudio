@@ -8,6 +8,7 @@
 #include "Plater.hpp"
 #include "MainFrame.hpp"
 #include "format.hpp"
+#include "GUI_Utils.hpp"
 
 #include "libslic3r/PrintConfig.hpp"
 
@@ -69,6 +70,7 @@
 #include <wx/listbook.h>
 #include <wx/tokenzr.h>
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/format.hpp>
 #include <wx/types.h>
 #include "OG_CustomCtrl.hpp"
 #include "MsgDialog.hpp"
@@ -87,6 +89,7 @@
 #include "../Utils/ColorSpaceConvert.hpp"
 #include "../Utils/NetworkAgentFactory.hpp"
 #include <wx/sizer.h>
+#include <nlohmann/json.hpp>
 #ifdef __WXOSX__
 #define wxOSX true
 #else
@@ -95,6 +98,18 @@
 
 namespace Slic3r { namespace GUI {
 
+// Orca: some enum values alias an existing pattern and have no SVG of their own (the ironing-only
+// Archimedean spiral renders with the Archimedean Chords generator). Point them at that pattern's
+// icon so the drop-down stays visually consistent without duplicating the asset.
+static std::string param_icon_key(const std::string &enum_value)
+{
+    static const std::map<std::string, std::string> s_aliases = {
+        { "ironingarchimedeanspiral", "archimedeanchords" },
+    };
+    auto it = s_aliases.find(enum_value);
+    return "param_" + (it == s_aliases.end() ? enum_value : it->second);
+}
+
 wxString double_to_string(double const value, const int max_precision /*= 4*/)
 {
 // Style_NoTrailingZeroes does not work on OSX. It also does not work correctly with some locales on Windows.
@@ -102,12 +117,11 @@ wxString double_to_string(double const value, const int max_precision /*= 4*/)
 
 	wxString s = wxNumberFormatter::ToString(value, max_precision, wxNumberFormatter::Style_None);
 
-	// The following code comes from wxNumberFormatter::RemoveTrailingZeroes(wxString& s)
-	// with the exception that here one sets the decimal separator explicitely to dot.
+	// The following code comes from wxNumberFormatter::RemoveTrailingZeroes(wxString& s).
     // If number is in scientific format, trailing zeroes belong to the exponent and cannot be removed.
     if (s.find_first_of("eE") == wxString::npos) {
-        char dec_sep = is_decimal_separator_point() ? '.' : ',';
-        const size_t posDecSep = s.find(dec_sep);
+        // The separator ToString() wrote, from the UI locale, which can differ from the C locale's.
+        const size_t posDecSep = s.find(wxNumberFormatter::GetDecimalSeparator());
 	    // No decimal point => removing trailing zeroes irrelevant for integer number.
 	    if (posDecSep != wxString::npos) {
 		    // Find the last character to keep.
@@ -123,6 +137,14 @@ wxString double_to_string(double const value, const int max_precision /*= 4*/)
 	}
 
     return s;
+}
+
+bool string_to_double_any_separator(wxString str, double* value)
+{
+    // The text may carry the UI locale's separator or the C locale's, and the two can differ.
+    const char dec_sep = is_decimal_separator_point() ? '.' : ',';
+    str.Replace(dec_sep == '.' ? ',' : '.', dec_sep, false);
+    return str.ToDouble(value);
 }
 
 wxString get_thumbnail_string(const Vec2d& value)
@@ -355,44 +377,12 @@ void Field::PostInitialize()
 
 	BUILD();
 
-	// For the mode, when settings are in non-modal dialog, neither dialog nor tabpanel doesn't receive wxEVT_KEY_UP event, when some field is selected.
-	// So, like a workaround check wxEVT_KEY_UP event for the Filed and switch between tabs if Ctrl+(1-4) was pressed
     if (getWindow()) {
         if (m_opt.readonly) {
             this->disable();
         } else {
             this->enable();
         }
-		getWindow()->Bind(wxEVT_KEY_UP, [](wxKeyEvent& evt) {
-		    if ((evt.GetModifiers() & wxMOD_CONTROL) != 0) {
-			    int tab_id = -1;
-			    switch (evt.GetKeyCode()) {
-			    case '1': { tab_id = 0; break; }
-			    case '2': { tab_id = 1; break; }
-				case '3': { tab_id = 2; break; }
-				case '4': { tab_id = 3; break; }
-#ifdef __APPLE__
-				case 'f':
-#else /* __APPLE__ */
-				case WXK_CONTROL_F:
-#endif /* __APPLE__ */
-                case 'F': {
-                    //wxGetApp().plater()->search(false, Preset::TYPE_MODEL, nullptr, nullptr);
-                    break;
-                }
-			    default: break;
-			    }
-			    if (tab_id >= 0) {
-					static constexpr const char* kShortcutTabIds[] = {TAB_ID_HOME, TAB_ID_PREPARE, TAB_ID_PREVIEW, TAB_ID_MONITOR};
-					wxGetApp().mainframe->select_tab(kShortcutTabIds[tab_id]);
-				}
-				if (tab_id > 0)
-					// tab panel should be focused for correct navigation between tabs
-				    wxGetApp().tab_panel()->SetFocus();
-		    }
-
-		    evt.Skip();
-	    }, getWindow()->GetId());
     }
 }
 
@@ -830,6 +820,15 @@ void Field::get_value_by_opt_type(wxString& str, const bool check_value/* = true
             }
         }
 
+        if (m_opt_id == "bed_exclude_area" && out_values.size() > 1 && !is_valid_bed_exclude_area(out_values)) {
+            wxString text_value;
+            if (const auto *previous_values = boost::any_cast<std::vector<Vec2d>>(&m_value); previous_values != nullptr)
+                text_value = from_u8(ConfigOptionPoints(*previous_values).serialize());
+            set_value(text_value, true);
+            show_error(m_parent, _L("The excluded bed area is invalid. It must be a simple, non-self-intersecting polygon."));
+            break;
+        }
+
         m_value = out_values;
         break; }
 
@@ -946,6 +945,9 @@ void free_window(wxWindow *win)
     win->Reparent(wxGetApp().mainframe);
     if (win->GetClientData())
         reinterpret_cast<std::deque<wxWindow *>*>(win->GetClientData())->push_back(win);
+    else
+        // Not from a Builder pool, so nothing reuses it. Deferred, as this can run from one of its own event handlers.
+        wxGetApp().ScheduleForDestruction(win);
 #else
     delete win;
 #endif
@@ -1027,7 +1029,10 @@ void TextCtrl::BUILD() {
     auto temp = m_opt.multiline
         ? (wxWindow*)builder1.build(m_parent, wxID_ANY, "", wxDefaultPosition, size, wxTE_MULTILINE)
         : builder2.build(m_parent, "", "", "", wxDefaultPosition, size, wxTE_PROCESS_ENTER);
-    temp->SetLabel(_L(m_opt.sidetext));
+    // multiline: temp is a plain wxTextCtrl whose SetLabel() asserts in wx 3.3+.
+    // Only set the label on the TextInput composite.
+    if (!m_opt.multiline)
+        temp->SetLabel(_L(m_opt.sidetext));
 	auto text_ctrl = m_opt.multiline ? (wxTextCtrl *)temp : ((TextInput *) temp)->GetTextCtrl();
     text_ctrl->SetValue(text_value);
     temp->SetSize(size);
@@ -1049,7 +1054,7 @@ void TextCtrl::BUILD() {
 		// This does not apply to the multi-line edit field, where the last line and a narrow frame around the text is not cleared.
 		temp->SetBackgroundStyle(wxBG_STYLE_PAINT);
 #ifdef __WXOSX__
-    text_ctrl->OSXDisableAllSmartSubstitutions(); // BBS
+    textctrl_set_substitutions(text_ctrl, m_opt.is_code);
 #endif // __WXOSX__
 
 	temp->SetToolTip(get_tooltip_text(text_value));
@@ -1410,7 +1415,6 @@ void SpinCtrl::BUILD() {
 		wxSP_ARROW_KEYS);
     temp->SetSize(size);
     temp->SetLabel(_L(m_opt.sidetext));
-    temp->GetTextCtrl()->SetLabel(text_value);
     temp->SetRange(min_val, max_val);
     temp->SetValue(default_value);
     m_combine_side_text = true;
@@ -1485,7 +1489,7 @@ void SpinCtrl::propagate_value()
             ctrl->SetValue(tmp_value); // Clamp now when the user is done typing (kill focus / Enter / spin arrows)
 
         if (m_value.empty()
-            ? !ctrl->GetTextCtrl()->GetLabel().IsEmpty()
+            ? !ctrl->GetTextCtrl()->GetValue().IsEmpty()
             : ctrl->GetValue() != boost::any_cast<int>(m_value))
             on_change_field();
     }
@@ -1620,7 +1624,7 @@ void Choice::BUILD()
             boost::filesystem::path image_path(Slic3r::resources_dir());
             image_path /= "images";
             for (auto el : m_opt.enum_labels) {
-                auto icon_name = "param_" + m_opt.enum_values[i];
+                std::string icon_name = param_icon_key(m_opt.enum_values[i]);
                 if (boost::filesystem::exists(image_path / (icon_name + ".svg"))) {
                     ScalableBitmap bm(temp, icon_name, 24);
 				    temp->Append(_(el), bm.bmp());
@@ -1869,7 +1873,7 @@ void Choice::set_value(const boost::any& value, bool change_event)
 
             if (m_opt_id == "top_surface_pattern" || m_opt_id == "bottom_surface_pattern" ||
                 m_opt_id == "internal_solid_infill_pattern" || m_opt_id == "sparse_infill_pattern" ||
-                m_opt_id == "support_base_pattern" || m_opt_id == "support_interface_pattern" ||
+                m_opt_id == "support_base_pattern" || m_opt_id == "support_interface_pattern" || m_opt_id == "bridge_pattern" ||
                 m_opt_id == "ironing_pattern" || m_opt_id == "support_ironing_pattern" ||
                 m_opt_id == "support_style" || m_opt_id == "curr_bed_type" || m_opt_id == "wipe_tower_wall_type")
 		{
@@ -1972,7 +1976,7 @@ boost::any& Choice::get_value()
         }
         else if (   m_opt_id == "top_surface_pattern" || m_opt_id == "bottom_surface_pattern" ||
                     m_opt_id == "internal_solid_infill_pattern" || m_opt_id == "sparse_infill_pattern" ||
-                    m_opt_id == "support_base_pattern" || m_opt_id == "support_interface_pattern" ||
+                    m_opt_id == "support_base_pattern" || m_opt_id == "support_interface_pattern" || m_opt_id == "bridge_pattern" ||
                     m_opt_id == "ironing_pattern" || m_opt_id == "support_ironing_pattern" ||
                     m_opt_id == "support_style" || m_opt_id == "curr_bed_type" || m_opt_id == "wipe_tower_wall_type")
         {
@@ -2074,7 +2078,7 @@ void Choice::msw_rescale()
         int i = 0;
         auto temp = dynamic_cast<choice_ctrl *>(window);
         for (auto el : m_opt.enum_values) {
-            auto icon_name = "param_" + m_opt.enum_values[i];
+            std::string icon_name = param_icon_key(m_opt.enum_values[i]);
             if (boost::filesystem::exists(image_path / (icon_name + ".svg"))) {
                 ScalableBitmap bm(window, icon_name, 24);
                 temp->SetItemBitmap(i, bm.bmp());
@@ -2919,8 +2923,8 @@ void PointCtrl::set_value(const boost::any& value, bool change_event)
 boost::any& PointCtrl::get_value()
 {
 	double x, y;
-	if (!x_textctrl->GetValue().ToDouble(&x) ||
-		!y_textctrl->GetValue().ToDouble(&y))
+	if (!string_to_double_any_separator(x_textctrl->GetValue(), &x) ||
+		!string_to_double_any_separator(y_textctrl->GetValue(), &y))
 	{
 		set_value(m_value.empty() ? Vec2d(0.0, 0.0) : m_value, true);
         show_error(m_parent, _L("Invalid numeric."));
@@ -3007,7 +3011,7 @@ void SliderCtrl::BUILD()
 	m_slider->Bind(wxEVT_SLIDER, ([this](wxCommandEvent e) {
 		if (!m_disable_change_event) {
 			int val = boost::any_cast<int>(get_value());
-			m_textctrl->SetLabel(wxString::Format("%d", val));
+			m_textctrl->ChangeValue(wxString::Format("%d", val));
 			on_change_field();
 		}
 	}), m_slider->GetId());
@@ -3031,7 +3035,7 @@ void SliderCtrl::set_value(const boost::any& value, bool change_event)
 
 	m_slider->SetValue(boost::any_cast<int>(value)*m_scale);
 	int val = boost::any_cast<int>(get_value());
-	m_textctrl->SetLabel(wxString::Format("%d", val));
+	m_textctrl->ChangeValue(wxString::Format("%d", val));
 
 	m_disable_change_event = false;
 }

@@ -13,6 +13,7 @@
 #include "libslic3r/Color.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/PrintBase.hpp"
+#include "libslic3r/CustomGCode.hpp"
 #include <map>
 #include <cstddef>
 #include <cereal/access.hpp>
@@ -32,6 +33,7 @@
 #include "libslic3r/ObjectID.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
+#include "libslic3r/IMEXZones.hpp"
 #include "libslic3r/Slicing.hpp"
 #include "libslic3r/GCode/WipeTowerEstimate.hpp"
 #include "libslic3r/Arrange.hpp"
@@ -102,6 +104,16 @@ struct WipeTowerRelocation
 {
     bool moved            = false; // re-placed, not just snapped onto the bound it was dropped past
     bool overlaps_objects = false; // no spot on the plate was clear of the objects, so it sits on one
+};
+
+// What PartPlate::release_finished_slice_resources() managed to give back. The preview payload and
+// the print's sliced objects are released by two separate calls, and only the second one can be
+// refused (the print still has a running step), so a caller has to know how much is gone before it
+// hands memory back to the OS: a partial release still has live PrintObjects.
+enum class SliceResourceRelease {
+    Nothing,     // nothing was given back: the plate is unsliced, has no print, or its G-code file cannot be read back
+    PayloadOnly, // the preview payload is gone, the print still owns its sliced objects
+    Complete     // the preview payload and the print's sliced objects are both gone
 };
 
 class PartPlate : public ObjectBase
@@ -181,10 +193,23 @@ private:
     std::vector<GLModel>       m_imex_margin_overlay;       // amber advisory bands just inside collision strips
     std::optional<BoundingBoxf> m_imex_primary_zone_box;   // primary zone extents in mm; empty when IDEX/IQEX is off/primary-only
     std::map<int, Vec2d> m_imex_head_zone_centers;         // physical-head → zone-center (mm); populated by calc_imex_zones
-    int m_imex_primary_head{ -1 };                         // physical-head index of the primary tool in the active mode; -1 when no mode
-    std::string m_imex_zones_mode_cache{ "\x01" }; // cached mode+topology key; sentinel = unbuilt
+    // What the zones, the ghosts and m_imex_active_mode were last built from; nullopt rebuilds all three.
+    std::optional<ImexLayoutKey> m_imex_layout_key;
+    unsigned m_imex_layout_key_version{ 0 };  // bumped whenever m_imex_layout_key changes
+    bool m_imex_zones_stale{ true };          // set when the key changes, cleared by the zone rebuild
+    // Resolved only when m_imex_layout_key changes, because find_imex_mode() copies the whole
+    // mode, G-code included.
+    struct ImexActiveMode
+    {
+        std::string tools;        // the mode's imex_mode_active_tools entry; empty if there's none
+        int         primary = -1; // physical head of the mode's Primary tool
+        bool        resolved() const { return primary >= 0; }
+    };
+    ImexActiveMode m_imex_active_mode;
     std::vector<std::unique_ptr<GLVolume>> m_imex_ghost_volumes;
-    std::string m_imex_ghost_cache_key{ "\x01" };  // sentinel = unbuilt
+    // The layout key version and the objects the ghosts were built from; nullopt = unbuilt.
+    std::optional<unsigned> m_imex_ghost_layout_version;
+    std::set<std::pair<int, int>> m_imex_ghost_objects;
     GLModel m_height_limit_common;
     GLModel m_height_limit_bottom;
     GLModel m_height_limit_top;
@@ -218,6 +243,9 @@ private:
     wxCoord m_name_texture_width;
     wxCoord m_name_texture_height;
 
+    // Copies m_name to the Print; invalidates the G-code export if a G-code template uses {plate_name}.
+    void sync_plate_name_to_print();
+
     void init();
     bool valid_instance(int obj_id, int instance_id) const;
     void generate_print_polygon(ExPolygon &print_polygon);
@@ -230,16 +258,14 @@ private:
     void calc_gridlines(const ExPolygon& poly, const BoundingBox& pp_bbox);
     void calc_height_limit();
     void calc_imex_zones();
-    void ensure_imex_zones();
-    std::string build_imex_cache_key() const;
+    void ensure_imex_zones();           // checks the layout key, then rebuild_stale_imex_zones()
+    void rebuild_stale_imex_zones();    // rebuilds the zones if they're stale; doesn't refresh the key
+    // Brings m_imex_layout_key up to date; when it changes, re-resolves m_imex_active_mode and
+    // marks the zones stale. Reads per-plate mode first, falling back to the process preset.
+    // render() calls it once a frame, and ensure_imex_zones() for callers outside render().
+    void refresh_imex_layout_key();
     void calc_imex_ghosts();            // full rebuild
     void ensure_imex_ghosts();          // cached rebuild on key change
-    std::string build_imex_ghost_cache_key() const;
-    // Resolves the currently-active IMEX mode's tools string + primary physical head.
-    // Plate override wins; else falls back to process preset `imex_parallel_mode`.
-    // Returns false (and leaves outputs untouched) if IMEX is off, mode is empty/"primary",
-    // mode config is missing, the mode isn't listed, or no primary is found.
-    bool resolve_active_mode_tools(std::string& out_tools_str, int& out_primary_phys) const;
     void render_imex_zones(bool force_default_color);
     void refresh_imex_icon();
     float icon_scale_factor() const;
@@ -270,6 +296,9 @@ private:
     void render_icon_texture(GLModel &buffer, GLTexture &texture);
     void set_hover_tooltip(const std::string& tooltip);
     void render_icons(bool bottom, bool only_name = false, int hover_id = -1);
+    // Returns true when IMEX parallel mode is active (non-primary) AND the plate
+    // has objects assigned to more than one filament — a combination that warrants caution.
+    bool has_imex_multimaterial_conflict() const;
     void render_only_numbers(bool bottom);
     void render_plate_name_texture();
     void invalidate_plate_name_texture();
@@ -416,7 +445,7 @@ public:
     void update_imex_ghost_colors();
 
     // Invalidate the ghost cache so the next render_imex_zones() call rebuilds fully.
-    void invalidate_imex_ghosts() { m_imex_ghost_cache_key = "\x01"; }
+    void invalidate_imex_ghosts() { m_imex_ghost_layout_version.reset(); }
 
     std::vector<Vec2d> get_plate_wrapping_detection_area() const;
 
@@ -493,7 +522,9 @@ public:
     // Callers that mirror Print::validate need that form: validate counts the mixed slot itself,
     // so an expanded list makes the two disagree.
     std::vector<int> get_extruders(bool conside_custom_gcode = false, bool expand_mixed_slots = true) const;
-    std::vector<int> get_extruders(bool conside_custom_gcode, const DynamicPrintConfig& glb_config, const DynamicPrintConfig& project_config, bool expand_mixed_slots = true) const;
+    // reset_print_wide_ids = true resolves a print-wide filament id past the last slot as PresetBundle::full_config()
+    // does for the edited print preset, and false resolves it as the slicer does.
+    std::vector<int> get_extruders(bool conside_custom_gcode, const DynamicPrintConfig& glb_config, const DynamicPrintConfig& project_config, bool expand_mixed_slots = true, bool reset_print_wide_ids = false) const;
     std::vector<int> get_extruders_under_cli(bool conside_custom_gcode, DynamicPrintConfig& full_config, bool expand_mixed_slots = true) const;
     std::vector<int> get_extruders_without_support(bool conside_custom_gcode = false) const;
     // get used filaments from gcode result, 1 based idx
@@ -564,7 +595,7 @@ public:
     //whether it is empty
     bool empty() { return obj_to_instance_set.empty(); }
 
-    int printable_instance_size();
+    int printable_instance_size() const;
 
     //whether it is has printable instances
     bool has_printable_instances();
@@ -595,9 +626,12 @@ public:
     const BoundingBoxf3& get_bounding_box(bool extended = false) { return extended ? m_extended_bounding_box : m_bounding_box; }
     const BoundingBox get_bounding_box_crd();
     BoundingBoxf3 get_plate_box() {return get_build_volume();}
+    // The volume to place objects in. With use_share it is bounded by the area every extruder
+    // reaches, or by the whole plate when there is none.
     BoundingBoxf3 get_build_volume(bool use_share = false);
-    // Polygon counterpart of get_build_volume(true), in scaled world coordinates. The bounding box
-    // that one returns hides the corners a non-rectangular bed does not have.
+    // The area every extruder reaches, in scaled world coordinates: unlike the bounding box of
+    // get_build_volume(true) it keeps the corners a non-rectangular bed does not have, and it is
+    // empty when the extruder areas do not overlap.
     Polygon get_shared_printable_polygon() const;
 
     const std::vector<BoundingBoxf3>& get_exclude_areas() { return m_exclude_bounding_box; }
@@ -632,9 +666,6 @@ public:
     // Footprint of the prime tower as the scene draws it, in scaled plate-list coords.
     // Empty when the plate has no tower.
     Polygon imex_wipe_tower_hull() const;
-    // Returns true when IMEX parallel mode is active (non-primary) AND the plate
-    // has objects assigned to more than one filament — a combination that warrants caution.
-    bool has_imex_multimaterial_conflict() const;
     // Returns the primary-zone bounding box in mm when an IDEX/IQEX parallel mode is active.
     // Empty (nullopt) when IDEX/IQEX is off or the mode is "primary" (full-bed).
     std::optional<BoundingBoxf> imex_primary_zone() { ensure_imex_zones(); return m_imex_primary_zone_box; }
@@ -696,6 +727,41 @@ public:
     Print* fff_print() { return m_print; }
     //return the slice result
     GCodeProcessorResult* get_slice_result() { return m_gcode_result; }
+
+    // Slice-all memory: the per-move preview payload is derived data, re-readable from the plate's
+    // own G-code file, so it does not have to stay resident for every plate of the project at once.
+    // Only the payload is dropped: filename, statistics, filament data and the valid flag stay, so
+    // the plate keeps reporting its slice result to the statistics, the 3MF export and the send path.
+    bool has_slice_payload() const;
+    // Drops the payload of a sliced plate whose G-code file is on disk. Returns false, and does
+    // nothing, when there is nothing to drop or the file it would have to be restored from is gone.
+    bool release_slice_payload();
+    // Brings the payload back from the G-code file through GCodeProcessor::process_file(). Returns
+    // true when the payload is resident afterwards, so callers can fall back to re-slicing.
+    bool restore_slice_payload();
+    // Slice-all memory: gives back everything this plate's slice round still holds after its G-code
+    // has been exported - the preview payload and the print's sliced objects, which is the larger
+    // half. Both are derived from the plate's own G-code file and its model, so neither has to stay
+    // resident for every plate of a project at once. Statistics, the valid flag, the G-code file
+    // name and the config stay, so the 3MF export, the statistics panel and the send path keep
+    // working.
+    //   Nothing      the payload cannot be read back from the G-code file, so nothing is given
+    //                back: neither half is touched.
+    //   PayloadOnly  the payload was given back, then the print refused to let go of its objects
+    //                because one of its steps is still running. The plate is left released but
+    //                restorable (restore_slice_payload() reads the payload back), and its
+    //                PrintObjects are still live.
+    //   Complete     both halves are gone.
+    // The release trims the allocator caches by itself for the partial case, and the full process
+    // footprint for Complete. The caller must have stopped the background processing that owns this
+    // plate's print (Print::release_slicing_state() checks that and refuses otherwise).
+    SliceResourceRelease release_finished_slice_resources();
+    // The statistics document of this plate's G-code, or an empty string when there is none to be
+    // had. Served from the cache the export filled, summed from the moves when they are still
+    // resident, and read back from the plate's own G-code file when both are gone - a project opened
+    // from a sliced 3MF has only the file. That last source is cached on the slice result, so the
+    // next export of the same project does not parse the file again.
+    std::string slice_statistics_json();
 
     std::string           get_tmp_gcode_path();
     std::string           get_temp_config_3mf_path();
@@ -772,6 +838,8 @@ class PartPlateList : public ObjectBase
     PrinterTechnology  printer_technology;
 
     std::vector<PartPlate*> m_plate_list;
+    // Orca: custom G-codes of plates removed by undo / redo, restored if the plate comes back.
+    std::map<ObjectID, CustomGCode::Info> m_custom_gcodes_by_plate_id;
     std::map<int, PrintBase*> m_print_list;
     std::map<int, GCodeResult*> m_gcode_result_list;
     std::mutex m_plates_mutex;
@@ -935,6 +1003,13 @@ public:
 
     //destroy print which has the index of print_index
     int destroy_print(int print_index);
+    // Slice all: give back every finished plate's slice resources except `keep_plate_index`, which
+    // is the plate the preview shows and therefore has to keep its payload and its sliced objects.
+    // Pass -1 to keep none (no caller does that today: the command line releases plate by plate
+    // through PartPlate::release_finished_slice_resources() as it exports each one, and the GUI
+    // goes through this list so that it cannot release the plate under the preview).
+    // Returns the number of plates released.
+    int release_finished_plate_resources(int keep_plate_index);
 
     //delete a plate by index
     int delete_plate(int index);
@@ -999,6 +1074,9 @@ public:
 
     //move the plate to position index
     int move_plate_to_index(int old_index, int new_index);
+    // Orca: custom G-codes are keyed by plate index; re-key them by plate ID after plates are reordered.
+    std::vector<ObjectID> get_plate_ids() const;
+    void remap_custom_gcodes(const std::vector<ObjectID>& plate_ids_before);
 
     //lock plate
     int lock_plate(int index, bool state);
@@ -1116,7 +1194,7 @@ public:
     /* load/store releted functions, with_gcode = true and plate_idx = -1, export all gcode
     * if with_gcode = true and specify plate_idx, export plate_idx gcode only
     */
-    int store_to_3mf_structure(PlateDataPtrs& plate_data_list, bool with_slice_info = true, int plate_idx = -1, bool with_statistics = false);
+    int store_to_3mf_structure(PlateDataPtrs& plate_data_list, bool with_slice_info = true, int plate_idx = -1, bool with_statistics = false, bool statistics_required = false);
     int load_from_3mf_structure(PlateDataPtrs& plate_data_list, int filament_count = 1);
     //load gcode files
     int load_gcode_files();
