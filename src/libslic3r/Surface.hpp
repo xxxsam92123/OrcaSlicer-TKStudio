@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <iterator>
 #include "BoundingBox.hpp"
+#include "ExternalBridgeSourceKey.hpp"
 
 namespace Slic3r {
 
@@ -54,6 +55,22 @@ public:
     std::shared_ptr<const ExPolygon> external_bridge_grid_area;
     bool            internal_solid_grid { false };
     unsigned short  internal_solid_grid_index { 0 };
+    // ORCA: generation-time external bridge provenance. Metadata only -- it is never read by any
+    // geometric decision, never influences a role, a flow, an ordering or an E value, and it is
+    // propagated verbatim through every copy/move/assignment so that a downstream consumer can
+    // refuse a surface it cannot certify instead of guessing where it came from.
+    //
+    // `external_bridge_source_key` resolves in the owning Layer's record table as the pair
+    // (Layer::id(), key) -- a key on its own does not identify a layer; 0 means "no provenance"
+    // (plain solid/sparse/top surfaces, and every surface whose source could not be proved at
+    // generation time). `external_bridge_source_state` says whether that key may be used at all:
+    // only ExternalBridgeSourceState::Single is certifiable.
+    // The grid cell identity is the explicit (x, y) the grid generator used for that cell, never a
+    // position in the split output; 0xffff means "not a grid cell".
+    ExternalBridgeSourceKey   external_bridge_source_key { 0 };
+    ExternalBridgeSourceState external_bridge_source_state { ExternalBridgeSourceState::None };
+    unsigned short  external_bridge_grid_cell_x { 0xffff };
+    unsigned short  external_bridge_grid_cell_y { 0xffff };
 
     Surface(SurfaceType _surface_type = stInternal)
         : surface_type(_surface_type),
@@ -66,7 +83,11 @@ public:
             external_bridge_grid(rhs.external_bridge_grid),
             external_bridge_grid_walls(rhs.external_bridge_grid_walls),
             external_bridge_grid_area(rhs.external_bridge_grid_area),
-            internal_solid_grid(rhs.internal_solid_grid), internal_solid_grid_index(rhs.internal_solid_grid_index)
+            internal_solid_grid(rhs.internal_solid_grid), internal_solid_grid_index(rhs.internal_solid_grid_index),
+            external_bridge_source_key(rhs.external_bridge_source_key),
+            external_bridge_source_state(rhs.external_bridge_source_state),
+            external_bridge_grid_cell_x(rhs.external_bridge_grid_cell_x),
+            external_bridge_grid_cell_y(rhs.external_bridge_grid_cell_y)
         {};
 
     Surface(SurfaceType _surface_type, const ExPolygon &_expolygon)
@@ -80,7 +101,11 @@ public:
             external_bridge_grid(other.external_bridge_grid),
             external_bridge_grid_walls(other.external_bridge_grid_walls),
             external_bridge_grid_area(other.external_bridge_grid_area),
-            internal_solid_grid(other.internal_solid_grid), internal_solid_grid_index(other.internal_solid_grid_index)
+            internal_solid_grid(other.internal_solid_grid), internal_solid_grid_index(other.internal_solid_grid_index),
+            external_bridge_source_key(other.external_bridge_source_key),
+            external_bridge_source_state(other.external_bridge_source_state),
+            external_bridge_grid_cell_x(other.external_bridge_grid_cell_x),
+            external_bridge_grid_cell_y(other.external_bridge_grid_cell_y)
         {};
     Surface(Surface &&rhs) noexcept
         : surface_type(rhs.surface_type), expolygon(std::move(rhs.expolygon)),
@@ -89,7 +114,11 @@ public:
             external_bridge_grid(rhs.external_bridge_grid),
             external_bridge_grid_walls(rhs.external_bridge_grid_walls),
             external_bridge_grid_area(rhs.external_bridge_grid_area),
-            internal_solid_grid(rhs.internal_solid_grid), internal_solid_grid_index(rhs.internal_solid_grid_index)
+            internal_solid_grid(rhs.internal_solid_grid), internal_solid_grid_index(rhs.internal_solid_grid_index),
+            external_bridge_source_key(rhs.external_bridge_source_key),
+            external_bridge_source_state(rhs.external_bridge_source_state),
+            external_bridge_grid_cell_x(rhs.external_bridge_grid_cell_x),
+            external_bridge_grid_cell_y(rhs.external_bridge_grid_cell_y)
         {};
     Surface(SurfaceType _surface_type, const ExPolygon &&_expolygon)
         : surface_type(_surface_type), expolygon(std::move(_expolygon)),
@@ -102,7 +131,11 @@ public:
             external_bridge_grid(other.external_bridge_grid),
             external_bridge_grid_walls(other.external_bridge_grid_walls),
             external_bridge_grid_area(other.external_bridge_grid_area),
-            internal_solid_grid(other.internal_solid_grid), internal_solid_grid_index(other.internal_solid_grid_index)
+            internal_solid_grid(other.internal_solid_grid), internal_solid_grid_index(other.internal_solid_grid_index),
+            external_bridge_source_key(other.external_bridge_source_key),
+            external_bridge_source_state(other.external_bridge_source_state),
+            external_bridge_grid_cell_x(other.external_bridge_grid_cell_x),
+            external_bridge_grid_cell_y(other.external_bridge_grid_cell_y)
         {};
 
     Surface& operator=(const Surface &rhs)
@@ -118,6 +151,10 @@ public:
         external_bridge_grid_area = rhs.external_bridge_grid_area;
         internal_solid_grid = rhs.internal_solid_grid;
         internal_solid_grid_index = rhs.internal_solid_grid_index;
+        external_bridge_source_key = rhs.external_bridge_source_key;
+        external_bridge_source_state = rhs.external_bridge_source_state;
+        external_bridge_grid_cell_x = rhs.external_bridge_grid_cell_x;
+        external_bridge_grid_cell_y = rhs.external_bridge_grid_cell_y;
         return *this;
     }
 
@@ -134,7 +171,32 @@ public:
         external_bridge_grid_area = rhs.external_bridge_grid_area;
         internal_solid_grid = rhs.internal_solid_grid;
         internal_solid_grid_index = rhs.internal_solid_grid_index;
+        external_bridge_source_key = rhs.external_bridge_source_key;
+        external_bridge_source_state = rhs.external_bridge_source_state;
+        external_bridge_grid_cell_x = rhs.external_bridge_grid_cell_x;
+        external_bridge_grid_cell_y = rhs.external_bridge_grid_cell_y;
         return *this;
+    }
+
+    // Convenience accessors: callers never touch the two fields one at a time.
+    ExternalBridgeSourceRef external_bridge_source_ref() const
+    { return ExternalBridgeSourceRef{ external_bridge_source_key, external_bridge_source_state }; }
+
+    void set_external_bridge_source(const ExternalBridgeSourceRef &ref)
+    {
+        external_bridge_source_key   = ref.key;
+        external_bridge_source_state = ref.state;
+    }
+
+    // Every non-bridge surface must carry no provenance at all. Used by the surface-type
+    // conversions (solid/sparse/top), so a key can never be inherited by an infill region that
+    // merely happens to reuse the same polygon.
+    void clear_external_bridge_source()
+    {
+        external_bridge_source_key   = 0;
+        external_bridge_source_state = ExternalBridgeSourceState::None;
+        external_bridge_grid_cell_x  = 0xffff;
+        external_bridge_grid_cell_y  = 0xffff;
     }
 
 	double area() 		 const { return this->expolygon.area(); }

@@ -5,6 +5,7 @@
 #include "Semver.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/UpdateHandoff.hpp"
 #include "libslic3r/Format/DRC.hpp"
 #include "AppConfig.hpp"
 //BBS
@@ -108,8 +109,8 @@ std::string AppConfig::get_hms_host()
 
 bool AppConfig::get_stealth_mode()
 {
-    // always return true when user did not finish setup wizard yet
-    if (!get_bool("firstguide","finish")) {
+    // Until the wizard is finished, default to stealth unless a cloud account is signed in.
+    if (!m_cloud_logged_in && !get_bool("firstguide","finish")) {
         return true;
     }
     return get_bool("stealth_mode");
@@ -203,16 +204,15 @@ void AppConfig::set_defaults()
         if (get("toolkit_size").empty())
             set("toolkit_size", "100");
 
-#if ENABLE_ENVIRONMENT_MAP
-        if (get("use_environment_map").empty())
-            set("use_environment_map", false);
-#endif // ENABLE_ENVIRONMENT_MAP
-
         if (get("use_inches").empty())
             set("use_inches", "0");
 
         if (get("default_page").empty())
             set("default_page", "0");
+
+        // The legacy check_stable_update_only key is not migrated: it defaulted to false in every
+        // saved config, so it does not record a choice. An empty update_channel means Stable until
+        // the user picks a channel in Preferences.
     }
     else {
 #ifdef _WIN32
@@ -223,6 +223,15 @@ void AppConfig::set_defaults()
 
     if (get("seq_top_layer_only").empty())
         set("seq_top_layer_only", "1");
+
+    // what the preview draws while the user drags it
+    {
+        const std::string mode = get("preview_reduced_detail_mode");
+        if (mode != "off" && mode != "solid" && mode != "shell")
+            set("preview_reduced_detail_mode", "off");
+    }
+    if (get("show_preview_slow_render_hint").empty())
+        set_bool("show_preview_slow_render_hint", true);
 
     // ORCA: darken the layers the preview layer slider is not scrubbed to
     if (get("preview_dim_previous_layers").empty())
@@ -342,6 +351,9 @@ void AppConfig::set_defaults()
     if (get(SETTING_OPENGL_REALISTIC_PREVIEW).empty())
         set_bool(SETTING_OPENGL_REALISTIC_PREVIEW, false);
 
+    if (get(SETTING_OPENGL_REALISTIC_ENV_MAP).empty())
+        set(SETTING_OPENGL_REALISTIC_ENV_MAP, SETTING_OPENGL_REALISTIC_ENV_MAP_DISABLED);
+
     if (get(SETTING_OPENGL_SHADING_MODEL).empty())
         set(SETTING_OPENGL_SHADING_MODEL, "gouraud");
 
@@ -413,6 +425,13 @@ void AppConfig::set_defaults()
 
     if (get("show_outline").empty())
         set_bool("show_outline", false);
+
+    if (get(SETTING_OPENGL_OUTLINE_PERSISTENT).empty())
+        set_bool(SETTING_OPENGL_OUTLINE_PERSISTENT, false);
+    if (get(SETTING_OPENGL_OUTLINE_COLOR).empty())
+        set(SETTING_OPENGL_OUTLINE_COLOR, "#FFFFFF");
+    if (get(SETTING_OPENGL_SELECTION_OUTLINE_COLOR).empty())
+        set(SETTING_OPENGL_SELECTION_OUTLINE_COLOR, "#FFFFFF");
     
     if (get("show_axes").empty())
         set_bool("show_axes", true);
@@ -500,10 +519,6 @@ void AppConfig::set_defaults()
     if (get(SETTING_USE_ENCRYPTED_TOKEN_FILE).empty())
         set_bool(SETTING_USE_ENCRYPTED_TOKEN_FILE, false);
 #endif
-
-    if(get("check_stable_update_only").empty()) {
-        set_bool("check_stable_update_only", false);
-    }
 
     // Orca
     if(get("show_splash_screen").empty()) {
@@ -982,8 +997,15 @@ std::string AppConfig::load(bool read_only)
                         local_machine.printer_type = p["printer_type"].get<std::string>();
                     if (p.contains("printer_agent_id"))
                         local_machine.printer_agent_id = p["printer_agent_id"].get<std::string>();
+                    // Entries saved before agents were recorded have none. Bambu printers are keyed by
+                    // serial number; the other agents used the address, which is the IP or has a '.' or ':'.
+                    if (local_machine.printer_agent_id.empty() && local_machine.dev_id != local_machine.dev_ip &&
+                        local_machine.dev_id.find_first_of(".:") == std::string::npos)
+                        local_machine.printer_agent_id = "bbl";
                     if (p.contains("access_code"))
                         local_machine.access_code = p["access_code"].get<std::string>();
+                    if (p.contains("ca_file"))
+                        local_machine.ca_file = p["ca_file"].get<std::string>();
                     m_local_machines[local_machine.dev_id] = local_machine;
                 }
             } else {
@@ -1197,6 +1219,8 @@ void AppConfig::save()
         m_json["printer_type"]     = local_machine.second.printer_type;
         m_json["printer_agent_id"] = local_machine.second.printer_agent_id;
         m_json["access_code"]      = local_machine.second.access_code;
+        if (!local_machine.second.ca_file.empty())
+            m_json["ca_file"] = local_machine.second.ca_file;
 
         j["local_machines"][local_machine.first] = m_json;
     }
@@ -1991,6 +2015,40 @@ bool AppConfig::exists()
 std::string AppConfig::load_if_exists()
 {
     return boost::filesystem::exists(loading_path()) ? load(/*read_only=*/true) : std::string();
+}
+
+std::string AppConfig::installed_channel(const std::string& install_root) const
+{
+    return get(install_identity_key(install_root) + ".channel");
+}
+
+void AppConfig::set_installed_build(const std::string& install_root, const std::string& channel,
+                                    const std::string& artifact)
+{
+    const std::string key = install_identity_key(install_root);
+    set(key, artifact);
+    set(key + ".channel", channel);
+}
+
+void AppConfig::migrate_installed_artifact(const std::string& install_root)
+{
+    const std::string key = install_identity_key(install_root);
+
+    const std::string legacy_artifact = get("installed_artifact");
+    if (!legacy_artifact.empty()) {
+        if (get(key).empty())
+            set(key, legacy_artifact);
+        // The keyed slot is authoritative from here on, or the unkeyed value would be claimed
+        // by whichever copy of the application starts next.
+        erase("app", "installed_artifact");
+    }
+
+    const std::string legacy_channel = get("installed_channel");
+    if (!legacy_channel.empty()) {
+        if (get(key + ".channel").empty())
+            set(key + ".channel", legacy_channel);
+        erase("app", "installed_channel");
+    }
 }
 
 }; // namespace Slic3r

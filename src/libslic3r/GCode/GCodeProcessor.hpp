@@ -10,6 +10,7 @@
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
@@ -114,6 +115,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::map<size_t, double>                            total_volumes_per_extruder;
         //BBS: the flush amount of every filament
         std::map<size_t, double>                            flush_per_filament;
+        // Per-filament load / unload time in seconds (Bambu Studio writes them into slice_info).
+        std::map<size_t, double>                            load_time_per_filament;
+        std::map<size_t, double>                            unload_time_per_filament;
         std::map<ExtrusionRole, std::pair<double, double>>  used_filaments_per_role;
 
         std::array<Mode, static_cast<size_t>(ETimeMode::Count)> modes;
@@ -146,6 +150,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             support_volumes_per_extruder.clear();
             total_volumes_per_extruder.clear();
             flush_per_filament.clear();
+            load_time_per_filament.clear();
+            unload_time_per_filament.clear();
             used_filaments_per_role.clear();
             total_filament_changes = 0;
             total_flush_filament_changes = 0;
@@ -222,6 +228,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // g-code. Consumed by the print-dispatch nozzle mapping (DevNozzleMappingCtrl) via
         // DevUtilBackend::GetNozzleGroupResult.
         std::shared_ptr<MultiNozzleUtils::NozzleGroupResultBase> nozzle_group_result;
+        // The bounds supplied to first_layer_print_min/max, in print-space mm.
+        std::optional<BoundingBoxf> first_layer_print_bbox;
         float initial_layer_time;
 
         struct SettingsIds
@@ -753,6 +761,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             filament_change_count_map = std::forward<Other>(other).filament_change_count_map;
             // Keep the SKIPPABLE per-type time on a copied result.
             skippable_part_time = std::forward<Other>(other).skippable_part_time;
+            first_layer_print_bbox = std::forward<Other>(other).first_layer_print_bbox;
             initial_layer_time = std::forward<Other>(other).initial_layer_time;
             belt_tilt_angle = std::forward<Other>(other).belt_tilt_angle;
             belt_z_origin = std::forward<Other>(other).belt_z_origin;
@@ -916,11 +925,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             Total_Cost_Placeholder,
             Total_Wipe_Tower_Cost_Placeholder,
             Total_Wipe_Tower_Filament_Placeholder,
+            Outer_Overhang_Wall,
         };
 
-        static const std::string& reserved_tag(ETags tag) { return s_IsBBLPrinter ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
-        // checks the given gcode for reserved tags and returns true when finding the 1st (which is returned into found_tag) 
-        static bool contains_reserved_tag(const std::string& gcode, std::string& found_tag);
+        static const std::string& reserved_tag(ETags tag, bool bbl_tags) { return bbl_tags ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
         // checks the given gcode for reserved tags and returns true when finding any
         // (the first max_count found tags are returned into found_tag)
         static bool contains_reserved_tags(const std::string& gcode, unsigned int max_count, std::vector<std::string>& found_tag, bool is_bbl_printer);
@@ -931,14 +939,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         static const float Wipe_Width;
         static const float Wipe_Height;
-
-        // Process-wide, and written from more than one thread: the slicing pipeline sets it on the
-        // background worker (GCode.cpp, WipeTower), the GUI sets it before it processes a file on
-        // the UI thread. Atomic, so a parse reading it concurrently sees one of the two values
-        // rather than a torn or stale one. That a later write also changes the reserved tags of a
-        // parse already running is a property of the process-wide design, not something the type
-        // can prevent.
-        static std::atomic<bool> s_IsBBLPrinter;
 
     private:
         using AxisCoords = std::array<double, 4>;
@@ -963,6 +963,18 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             float feedrate; // mm/s
 
             void reset();
+        };
+
+        // Klipper SAVE_GCODE_STATE: what RESTORE_GCODE_STATE puts back.
+        struct KlipperGCodeState
+        {
+            AxisCoords origin;                     // G92 offsets, mm
+            std::array<bool, 3> axis_origin_known;
+            AxisCoords position;                   // internal mm, the MOVE=1 target and the E restored after it
+            std::array<bool, 3> axis_position_known;
+            EPositioningType global_positioning_type;
+            EPositioningType e_local_positioning_type;
+            float feedrate;                        // mm/s
         };
 
         struct CpColor
@@ -1178,7 +1190,16 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             double role_cache;
             std::map<ExtrusionRole, std::pair<double, double>> filaments_per_role;
 
+            // Tracks how far each filament is retracted behind the nozzle tip (in mm^3),
+            // used on SEMM printers with filament ramming (e.g. Prusa MMU) so cooling,
+            // stamping, and loading moves inside the cooling tube are not counted as extrusion.
+            std::vector<double> filament_retracted_volume;
+            bool recent_toolchange{ false };
+
             void reset();
+
+            void on_toolchange() { recent_toolchange = true; }
+            double apply_retraction_tracking(double extruded_volume, size_t filament_id, double parking_volume, double extra_loading_volume);
 
             void increase_support_caches(double extruded_volume);
             void increase_model_caches(double extruded_volume);
@@ -1376,6 +1397,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
             bool is_active() const { return m_active; }
             bool has_first_vertex() const { return m_first_vertex.has_value(); }
+            // Orca: activate(false) keeps the first vertex; a new export must not inherit it.
+            void reset() { m_active = false; m_first_vertex.reset(); }
         };
 
         // Helper class used to fix the z for color change, pause print and
@@ -1554,10 +1577,20 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         bool m_processing_homing_move { false };
         ExclusionVolumePathChecker m_exclusion_volume_path_checker;
         CachedPosition m_cached_position;
+        // Klipper SAVE_GCODE_STATE states by NAME.
+        std::unordered_map<std::string, KlipperGCodeState> m_klipper_gcode_states;
+        // One entry per RESTORE_GCODE_STATE seen by the analysis pass, in command order: non-zero
+        // when that restore ran its internal MOVE=1 travel. Such a travel consumes a g1 line id
+        // (a time block and a move vertex) but has no line of its own in the exported file, so
+        // run_post_process replays the slot to keep the M73/backtrace id space aligned.
+        std::vector<unsigned char> m_klipper_restore_motion_slots;
         bool m_wiping;
         bool m_flushing; // mark a section with real flush
         bool m_virtual_flushing; // mark a section with virtual flush, only for statistics
         bool m_wipe_tower;
+        bool m_track_retracted_filament{ false };
+        float m_parking_position{ 0.0f };
+        float m_extra_loading_move{ 0.0f };
         // Current-section SKIPPABLE state. Set by process_tags when inside a SKIPPABLE_* region;
         // stamped onto each TimeBlock. The shipping time_lapse_gcode template emits SKIPPABLE_*
         // widely, so these commonly go active (true / stTimelapse) and stamp blocks on most slices.
@@ -1632,6 +1665,18 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         unsigned int m_line_id;
         unsigned int m_last_line_id;
         float m_feedrate; // mm/s
+        // Orca: Bambu Lab firmware runs a G2/G3 as one smooth arc. While process_G2_G3() times such an arc as
+        // chords, this describes it, so the chords take the arc's own speed limit and neither meet each other
+        // nor the moves around the arc at jerk limited corners.
+        struct SmoothArc
+        {
+            float radius; // mm
+            Vec3f start_tangent;
+            Vec3f end_tangent;
+            bool first_chord;
+            bool last_chord;
+        };
+        std::optional<SmoothArc> m_smooth_arc;
         float m_width; // mm
         float m_height; // mm
         float m_forced_width; // mm
@@ -1647,6 +1692,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<unsigned char> m_last_filament_id;
         std::vector<unsigned char> m_filament_id;
         unsigned char m_extruder_id;
+        // Number of the last T command, even one naming a tool with no filament; -1 before any.
+        int m_selected_tool{-1};
+        bool m_is_imex{false};
         // Cached get_machine_config_idx() value; its inputs (active extruder + recorder occupancy)
         // change only on filament-change events, where it is recomputed.
         int m_machine_config_idx{0};
@@ -1663,10 +1711,17 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         unsigned int m_layer_id;
         CpColor m_cp_color;
         SeamsDetector m_seams_detector;
+        // Orca: an outer wall tagged in the G-code starts on the next printing move
+        // (docs/HLSD/overhang-seam-preview.md).
+        bool m_outer_overhang_pending{false};
+        // Orca: the seam detector candidate is such a wall, so "Overhang wall" counts as "Outer wall".
+        bool m_outer_overhang_candidate{false};
         OptionsZCorrector m_options_z_corrector;
         size_t m_last_default_color_id;
         bool m_detect_layer_based_on_tag {false};
         int m_seams_count;
+        // Not cleared by reset(): G-code export and the cooling buffer both call it after setting this.
+        Machine m_machine{Machine::from_bambu_flag(true)};
         bool m_measure_g29_time {false};
         bool m_g29_time_added {false};
         bool m_single_extruder_multi_material = false;
@@ -1863,8 +1918,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // Orca: if true, only change new layer if ETags::Layer_Change occurs
         // otherwise when we got a lift of z during extrusion, a new layer will be added
         void detect_layer_based_on_tag(bool enabled) { m_detect_layer_based_on_tag = enabled; }
+        const Machine& machine() const { return m_machine; }
+        void set_machine(const Machine& machine) { m_machine = machine; }
 
     private:
+        const std::string& machine_tag(ETags tag) const { return reserved_tag(tag, m_machine.is_bambu()); }
         void register_commands();
         void apply_config(const DynamicPrintConfig& config);
         void apply_config_simplify3d(const std::string& filename);
@@ -1955,6 +2013,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Set extruder temperature
         void process_M104(const GCodeReader::GCodeLine& line);
+        // Store the nozzle temperature an M104 or M109 sets for the tool its T names
+        void set_nozzle_temperature(const GCodeReader::GCodeLine& line, float temperature);
 
         // Process virtual command of M104, in order to help gcodeviewer work
         void process_VM104(const GCodeReader::GCodeLine& line);
@@ -2009,6 +2069,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Klipper SET_VELOCITY_LIMIT
         void process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& line);
+
+        // Klipper SAVE_GCODE_STATE / RESTORE_GCODE_STATE
+        void process_SAVE_GCODE_STATE(const GCodeReader::GCodeLine& line);
+        void process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& line);
 
         // Set extrude factor override percentage
         void process_M221(const GCodeReader::GCodeLine& line);
@@ -2141,9 +2205,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         int get_last_filament_id(bool force_initialize = true) const;
         //get current used extruder
         int get_extruder_id(bool force_initialize = true)const;
-        // Temperature slots are addressed in hotend space (see get_temperature_target_id_for_extruder);
-        // the per-vertex reader and the writers (the every-hotend branch fills the table directly) go
-        // through this pair so they cannot disagree.
+        // Temperature slots are addressed in hotend space on physical-hotend machines (see
+        // get_temperature_target_id_for_extruder), and by filament everywhere else; the per-vertex
+        // reader and the writers go through this pair so they cannot disagree.
+        bool  temperature_slots_are_physical_hotends() const;
         int   get_temperature_target_id_for_extruder(int extruder_id) const;
         bool  set_hotend_temperature(int slot, float temperature);
         float hotend_temperature(int slot) const;

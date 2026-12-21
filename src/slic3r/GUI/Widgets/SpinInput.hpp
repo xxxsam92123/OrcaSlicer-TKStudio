@@ -64,8 +64,6 @@ public:
               int            initial = 0,
               int            step    = 1);
 
-    void SetCornerRadius(double radius);
-
     void SetLabel(const wxString &label) wxOVERRIDE;
 
     void SetLabelColor(StateColor const &color);
@@ -104,6 +102,10 @@ private:
     void render(wxDC& dc);
 
     void messureSize();
+
+    // Installs the character filter matching the current range: a range starting below zero also
+    // accepts the minus sign (-1 means "follow the current layer's fan"), otherwise digits only.
+    void updateTextValidator();
 
     Button *createButton(bool inc);
 

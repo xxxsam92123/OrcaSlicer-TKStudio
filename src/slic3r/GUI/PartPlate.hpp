@@ -13,6 +13,7 @@
 #include "libslic3r/Color.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/PrintBase.hpp"
+#include "libslic3r/CustomGCode.hpp"
 #include <map>
 #include <cstddef>
 #include <cereal/access.hpp>
@@ -103,6 +104,16 @@ struct WipeTowerRelocation
 {
     bool moved            = false; // re-placed, not just snapped onto the bound it was dropped past
     bool overlaps_objects = false; // no spot on the plate was clear of the objects, so it sits on one
+};
+
+// What PartPlate::release_finished_slice_resources() managed to give back. The preview payload and
+// the print's sliced objects are released by two separate calls, and only the second one can be
+// refused (the print still has a running step), so a caller has to know how much is gone before it
+// hands memory back to the OS: a partial release still has live PrintObjects.
+enum class SliceResourceRelease {
+    Nothing,     // nothing was given back: the plate is unsliced, has no print, or its G-code file cannot be read back
+    PayloadOnly, // the preview payload is gone, the print still owns its sliced objects
+    Complete     // the preview payload and the print's sliced objects are both gone
 };
 
 class PartPlate : public ObjectBase
@@ -511,7 +522,9 @@ public:
     // Callers that mirror Print::validate need that form: validate counts the mixed slot itself,
     // so an expanded list makes the two disagree.
     std::vector<int> get_extruders(bool conside_custom_gcode = false, bool expand_mixed_slots = true) const;
-    std::vector<int> get_extruders(bool conside_custom_gcode, const DynamicPrintConfig& glb_config, const DynamicPrintConfig& project_config, bool expand_mixed_slots = true) const;
+    // reset_print_wide_ids = true resolves a print-wide filament id past the last slot as PresetBundle::full_config()
+    // does for the edited print preset, and false resolves it as the slicer does.
+    std::vector<int> get_extruders(bool conside_custom_gcode, const DynamicPrintConfig& glb_config, const DynamicPrintConfig& project_config, bool expand_mixed_slots = true, bool reset_print_wide_ids = false) const;
     std::vector<int> get_extruders_under_cli(bool conside_custom_gcode, DynamicPrintConfig& full_config, bool expand_mixed_slots = true) const;
     std::vector<int> get_extruders_without_support(bool conside_custom_gcode = false) const;
     // get used filaments from gcode result, 1 based idx
@@ -582,7 +595,7 @@ public:
     //whether it is empty
     bool empty() { return obj_to_instance_set.empty(); }
 
-    int printable_instance_size();
+    int printable_instance_size() const;
 
     //whether it is has printable instances
     bool has_printable_instances();
@@ -613,9 +626,12 @@ public:
     const BoundingBoxf3& get_bounding_box(bool extended = false) { return extended ? m_extended_bounding_box : m_bounding_box; }
     const BoundingBox get_bounding_box_crd();
     BoundingBoxf3 get_plate_box() {return get_build_volume();}
+    // The volume to place objects in. With use_share it is bounded by the area every extruder
+    // reaches, or by the whole plate when there is none.
     BoundingBoxf3 get_build_volume(bool use_share = false);
-    // Polygon counterpart of get_build_volume(true), in scaled world coordinates. The bounding box
-    // that one returns hides the corners a non-rectangular bed does not have.
+    // The area every extruder reaches, in scaled world coordinates: unlike the bounding box of
+    // get_build_volume(true) it keeps the corners a non-rectangular bed does not have, and it is
+    // empty when the extruder areas do not overlap.
     Polygon get_shared_printable_polygon() const;
 
     const std::vector<BoundingBoxf3>& get_exclude_areas() { return m_exclude_bounding_box; }
@@ -728,13 +744,18 @@ public:
     // half. Both are derived from the plate's own G-code file and its model, so neither has to stay
     // resident for every plate of a project at once. Statistics, the valid flag, the G-code file
     // name and the config stay, so the 3MF export, the statistics panel and the send path keep
-    // working. Returns false when the payload cannot be read back from the G-code file: nothing is
-    // given back then. It also returns false when the print refuses to let go of its objects because
-    // one of its steps is still running - the preview payload has already been given back at that
-    // point, and restore_slice_payload() reads it back, so the plate is left released but
-    // restorable, not changed. The caller must have stopped the background processing that owns
-    // this plate's print (Print::release_slicing_state() checks that and refuses otherwise).
-    bool release_finished_slice_resources();
+    // working.
+    //   Nothing      the payload cannot be read back from the G-code file, so nothing is given
+    //                back: neither half is touched.
+    //   PayloadOnly  the payload was given back, then the print refused to let go of its objects
+    //                because one of its steps is still running. The plate is left released but
+    //                restorable (restore_slice_payload() reads the payload back), and its
+    //                PrintObjects are still live.
+    //   Complete     both halves are gone.
+    // The release trims the allocator caches by itself for the partial case, and the full process
+    // footprint for Complete. The caller must have stopped the background processing that owns this
+    // plate's print (Print::release_slicing_state() checks that and refuses otherwise).
+    SliceResourceRelease release_finished_slice_resources();
     // The statistics document of this plate's G-code, or an empty string when there is none to be
     // had. Served from the cache the export filled, summed from the moves when they are still
     // resident, and read back from the plate's own G-code file when both are gone - a project opened
@@ -817,6 +838,8 @@ class PartPlateList : public ObjectBase
     PrinterTechnology  printer_technology;
 
     std::vector<PartPlate*> m_plate_list;
+    // Orca: custom G-codes of plates removed by undo / redo, restored if the plate comes back.
+    std::map<ObjectID, CustomGCode::Info> m_custom_gcodes_by_plate_id;
     std::map<int, PrintBase*> m_print_list;
     std::map<int, GCodeResult*> m_gcode_result_list;
     std::mutex m_plates_mutex;
@@ -1051,6 +1074,9 @@ public:
 
     //move the plate to position index
     int move_plate_to_index(int old_index, int new_index);
+    // Orca: custom G-codes are keyed by plate index; re-key them by plate ID after plates are reordered.
+    std::vector<ObjectID> get_plate_ids() const;
+    void remap_custom_gcodes(const std::vector<ObjectID>& plate_ids_before);
 
     //lock plate
     int lock_plate(int index, bool state);

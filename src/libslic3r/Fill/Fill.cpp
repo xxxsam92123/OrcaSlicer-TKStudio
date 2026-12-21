@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <assert.h>
+#include <cstdint>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -13,6 +14,7 @@
 #include <string>
 #include <vector>
 #include <queue>
+#include <random>
 #include <unordered_set>
 #include <utility>
 
@@ -31,6 +33,8 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "ExtrusionEntity.hpp"
 #include "Fill.hpp"
+#include "ExternalBridgeProvenance.hpp"
+#include "ExternalBridgeSourceKey.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "libslic3r/Fill/FillBase.hpp"
 #include "FillAdaptive.hpp"
@@ -72,6 +76,8 @@ namespace Slic3r {
 //     Z,z horizontal sinus (z = lazy/half amplitude);
 //     $ arcsin; L quarter circle H→V; l quarter circle V→H;
 //     U,u squared; Q,q cubic; ~ random; ^ pseudorandom; | middle step; # vertical step at end.
+//     The random joints draw from a generator seeded with the layer index, so a layer gets the same angle on every
+//     slice and for every caller, such as the ironing of the layer or a bridge over its infill.
 // - Counting / range length:
 //     After the joint (or after α) a count determines duration of the turn:
 //       N = layer count, B = bottom_shell_layers, T = top_shell_layers.
@@ -99,8 +105,11 @@ double calculate_infill_rotation_angle(const PrintObject* object,
     double             angle = 0.0;
     ConfigOptionFloats rotate_angles;
     const std::string  search_string = "/NnZz$LlUuQq~^|#";
-    if (regex_search(template_string, std::regex("[+\\-%*@\'\"cm" + search_string + "]"))) { // template metalanguage of rotating infill
-        std::regex                 del("[\\s,]+");
+    // Built once: layers and objects are filled in parallel, and building a std::regex writes to a cache of the
+    // shared locale, which is a data race.
+    static const std::regex metalanguage("[+\\-%*@\'\"cm" + search_string + "]");
+    static const std::regex del("[\\s,]+");
+    if (regex_search(template_string, metalanguage)) { // template metalanguage of rotating infill
         std::sregex_token_iterator it(template_string.begin(), template_string.end(), del, -1);
         std::vector<std::string>   tk;
         std::sregex_token_iterator end;
@@ -121,6 +130,10 @@ double calculate_infill_rotation_angle(const PrintObject* object,
         bool              _absolute = false;
         bool              _negative = false;
         std::vector<bool> stop(tk.size(), false);
+        // Not rand(): layers and objects are filled in parallel, so a generator shared between them would make the
+        // angles depend on the thread scheduling.
+        std::mt19937_64   rng(layer_id);
+        const double      random_value = double(rng()) / double(std::mt19937_64::max());
 
         for (int i = 0; i <= layer_id; i++) {
             double fill_z = object->get_layer(i)->bottom_z();
@@ -240,8 +253,8 @@ double calculate_infill_rotation_angle(const PrintObject* object,
             case 9: negvalue = pow(1 - negvalue, 2); break;                 // u-joint, squared, x2 inverse
             case 10: negvalue = 1. - pow(1. - negvalue, 3); break;          // Q-joint, cubic, x3
             case 11: negvalue = pow(1. - negvalue, 3); break;               // q-joint, cubic, x3 inverse
-            case 12: negvalue = (double) rand() / RAND_MAX; break;          // ~-joint, random, fill the whole angle
-            case 13: negvalue += (double) rand() / RAND_MAX - 0.5; break;   // ^-joint, pseudorandom, disperse at middle line
+            case 12: negvalue = random_value; break;                        // ~-joint, random, fill the whole angle
+            case 13: negvalue += random_value - 0.5; break;                 // ^-joint, pseudorandom, disperse at middle line
             case 14: negvalue = 0.5; break;                                 // |-joint, like #-joint but placed at middle angle
             case 15: negvalue = _negative ? 0. : 1.; break;                 // #-joint, vertical at the end angle
             }
@@ -287,6 +300,7 @@ struct SurfaceFillParams
     float       	density = 0.f;
     // Infill line multiplier count.
     int   multiline = 1;
+    InfillStrategy infill_strategy = InfillStrategy::Default;
     // Don't adjust spacing to fill the space evenly.
 //    bool        	dont_adjust = false;
     // Length of the infill anchor along the perimeter line.
@@ -307,6 +321,10 @@ struct SurfaceFillParams
     size_t 			idx = 0;
 	// Infill speed setting for the effective extrusion role.
 	float role_speed = 0;
+	// Its volumetric alternative, used with enable_volumetric_speeds.
+	FloatOrPercent role_volumetric_flow;
+	// Orca: the flow ratio the G-code applies to the effective extrusion role, taken from the region the fill is assigned to.
+	double role_flow_ratio = 1.;
 
     // Params for lattice infill angles
     float lateral_lattice_angle_1 = 0.f;
@@ -337,6 +355,7 @@ struct SurfaceFillParams
 
     // Orca: forced print order of surface fill loops/fragments for center-based patterns.
     SurfaceFillOrder fill_order = SurfaceFillOrder::Default;
+    bool             global_fill{false};
 
 	bool operator<(const SurfaceFillParams &rhs) const {
 #define RETURN_COMPARE_NON_EQUAL(KEY) if (this->KEY < rhs.KEY) return true; if (this->KEY > rhs.KEY) return false;
@@ -360,6 +379,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(fixed_angle);
 		RETURN_COMPARE_NON_EQUAL(density);
 		RETURN_COMPARE_NON_EQUAL(multiline);
+		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, infill_strategy);
 //		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, dont_adjust);
 		RETURN_COMPARE_NON_EQUAL(anchor_length);
 		RETURN_COMPARE_NON_EQUAL(anchor_length_max);
@@ -369,6 +389,9 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, bridge);
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, extrusion_role);
 		RETURN_COMPARE_NON_EQUAL(role_speed);
+		RETURN_COMPARE_NON_EQUAL(role_volumetric_flow.value);
+		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, role_volumetric_flow.percent);
+		RETURN_COMPARE_NON_EQUAL(role_flow_ratio);
         RETURN_COMPARE_NON_EQUAL(lateral_lattice_angle_1);
 		RETURN_COMPARE_NON_EQUAL(lateral_lattice_angle_2);
 		RETURN_COMPARE_NON_EQUAL(symmetric_infill_y_axis);
@@ -384,6 +407,7 @@ struct SurfaceFillParams
         RETURN_COMPARE_NON_EQUAL(center_of_surface_pattern);
         RETURN_COMPARE_NON_EQUAL(separated_infills);
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, fill_order);
+        RETURN_COMPARE_NON_EQUAL(global_fill);
 
 		return false;
 	}
@@ -405,12 +429,15 @@ struct SurfaceFillParams
 				this->internal_solid_grid_angle_step == rhs.internal_solid_grid_angle_step &&
 				this->density                 == rhs.density                 &&
 				this->multiline               == rhs.multiline               &&
+				this->infill_strategy         == rhs.infill_strategy         &&
 //				this->dont_adjust             == rhs.dont_adjust             &&
 				this->anchor_length           == rhs.anchor_length           &&
 				this->anchor_length_max       == rhs.anchor_length_max       &&
 				this->flow                    == rhs.flow                    &&
 				this->extrusion_role          == rhs.extrusion_role          &&
 				this->role_speed              == rhs.role_speed              &&
+				this->role_volumetric_flow    == rhs.role_volumetric_flow    &&
+				this->role_flow_ratio         == rhs.role_flow_ratio         &&
                 this->lateral_lattice_angle_1 == rhs.lateral_lattice_angle_1 &&
 				this->lateral_lattice_angle_2 == rhs.lateral_lattice_angle_2 &&
 				this->infill_lock_depth       == rhs.infill_lock_depth       &&
@@ -423,7 +450,8 @@ struct SurfaceFillParams
                 this->adaptive_infill_interior_density   == rhs.adaptive_infill_interior_density   &&
                 this->adaptive_infill_gradient  == rhs.adaptive_infill_gradient  &&
                 this->smooth_factor           == rhs.smooth_factor           &&
-                this->fill_order              == rhs.fill_order;
+                this->fill_order              == rhs.fill_order              &&
+                this->global_fill             == rhs.global_fill;
 	}
 };
 
@@ -437,6 +465,11 @@ struct SurfaceFill {
     // BBS
     std::vector<size_t> region_id_group;
     ExPolygons          no_overlap_expolygons;
+    // ORCA: external bridge provenance of this fill's inputs, in lock step with `expolygons`
+    // (pushed by the very same statements that push the polygon, so the two cannot drift apart).
+    // Deliberately NOT part of SurfaceFillParams: adding it to the comparison/sort key would
+    // change the grouping and therefore the fill order, which this revision must not do.
+    std::vector<ExternalBridgeSourceRef> expolygon_sources;
 };
 
 
@@ -998,7 +1031,9 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         params.pattern = region_config.internal_solid_infill_pattern.value;
                         params.density = 100.f;
                     } else {
-                        if (region_config.top_surface_pattern == ipMonotonic || region_config.top_surface_pattern == ipMonotonicLine)
+                        if (surface.is_external() && (region_config.bridge_pattern != ipRectilinear || region_config.bridge_global_fill))
+                            params.pattern = region_config.bridge_pattern.value;
+                        else if (region_config.top_surface_pattern == ipMonotonic || region_config.top_surface_pattern == ipMonotonicLine)
                             params.pattern = ipMonotonic;
                         else
                             params.pattern = ipRectilinear;
@@ -1028,16 +1063,35 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     params.extruder = region_config.bottom_surface_filament_id;
                 else if (params.extrusion_role == erSolidInfill)
                     params.extruder = region_config.internal_solid_filament_id;
-                // Orca: forced fill order applies only to top/bottom surfaces filled with a
+                // Orca: forced fill order applies only to top/bottom surfaces and bridges filled with a
                 // center-based pattern; everything else stays at Default to keep batching together.
-                if (params.pattern == ipConcentric || params.pattern == ipSpiralInset || params.pattern == ipArchimedeanChords || params.pattern == ipOctagramSpiral) {
+                params.fill_order  = SurfaceFillOrder::Default;
+                params.global_fill = false;
+                if (params.pattern == ipConcentric || params.pattern == ipContourConcentric || params.pattern == ipSpiralInset ||
+                    params.pattern == ipArchimedeanChords || params.pattern == ipOctagramSpiral) {
                     if (params.extrusion_role == erTopSolidInfill)
                         params.fill_order = region_config.top_surface_fill_order.value;
                     else if (params.extrusion_role == erBottomSurface)
                         params.fill_order = region_config.bottom_surface_fill_order.value;
+                    else if (params.extrusion_role == erBridgeInfill)
+                        // Orca: never Default, whose shortest path may lay a loop in the air before those that hold it.
+                        params.fill_order = region_config.bridge_fill_order == SurfaceFillOrder::Outward ? SurfaceFillOrder::Outward : SurfaceFillOrder::Inward;
+                }
+                if (is_global_fill_pattern(params.pattern) &&
+                    ((params.extrusion_role == erTopSolidInfill && region_config.top_surface_global_fill) ||
+                     (params.extrusion_role == erBottomSurface && region_config.bottom_surface_global_fill) ||
+                     (params.extrusion_role == erBridgeInfill && region_config.bridge_global_fill))) {
+                    // Orca: a fill order already prints rings and spirals along their own path, across the holes.
+                    if (params.pattern == ipMonotonicLine || params.pattern == ipRectilinear || params.pattern == ipAlignedRectilinear)
+                        params.global_fill = true;
+                    else if (params.fill_order == SurfaceFillOrder::Default)
+                        params.fill_order = params.pattern == ipContourConcentric ? SurfaceFillOrder::Inward : SurfaceFillOrder::Outward;
                 }
                 // Orca: apply fill multiline only for sparse infill
                 params.multiline = params.extrusion_role == erInternalInfill ? int(region_config.fill_multiline) : 1;
+                // Orca: resolved, so the regions printing the same paths share a fill.
+                params.infill_strategy = params.extrusion_role != erInternalInfill || !has_infill_strategy(params.pattern) ? InfillStrategy::Default :
+                                         is_non_crossing_strategy(region_config.sparse_infill_strategy.value, params.multiline) ? InfillStrategy::NonCrossing : InfillStrategy::Crossing;
 
                 // Orca: Pass through separated_infills only where it can move the pattern.
                 params.separated_infills = region_config.separated_infills && is_separable_infill_pattern(params.pattern) &&
@@ -1063,7 +1117,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 
                     // Orca: the smoothing factor only applies to the sparse infill patterns that
                     // implement it. The fills clamp and validate the value themselves.
-                    if (is_smoothable_infill_pattern(params.pattern, params.multiline))
+                    if (is_smoothable_infill_pattern(params.pattern, params.multiline, params.infill_strategy))
                         params.smooth_factor = 0.01 * region_config.sparse_infill_smooth_factor.value;
                 } else {
                     const bool top_layer_direction_set    = surface.is_top() && region_config.top_layer_direction.value >= 0.;
@@ -1105,16 +1159,27 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 					layerm.flow(extrusion_role, (surface.thickness == -1) ? layer.height : surface.thickness);
 
 				params.role_speed = 0;
-                if (params.extrusion_role == erBridgeInfill)
-                    params.role_speed = region_config.bridge_speed.get_at(layer.get_extruder_id(params.extruder));
-                else if (params.extrusion_role == erInternalBridgeInfill)
-                    params.role_speed = region_config.get_abs_value_at("internal_bridge_speed", layer.get_extruder_id(params.extruder));
-                else if (params.extrusion_role == erInternalInfill)
-                    params.role_speed = region_config.sparse_infill_speed.get_at(layer.get_extruder_id(params.extruder));
-                else if (params.extrusion_role == erTopSolidInfill)
-                    params.role_speed = region_config.top_surface_speed.get_at(layer.get_extruder_id(params.extruder));
-                else if (params.extrusion_role == erSolidInfill)
-                    params.role_speed = region_config.internal_solid_infill_speed.get_at(layer.get_extruder_id(params.extruder));
+				params.role_flow_ratio = 1.;
+                const size_t role_extruder_id = layer.get_extruder_id(params.extruder);
+                if (params.extrusion_role == erBridgeInfill) {
+                    params.role_speed = region_config.bridge_speed.get_at(role_extruder_id);
+                    params.role_volumetric_flow = region_config.bridge_volumetric_flow.get_at(role_extruder_id);
+                } else if (params.extrusion_role == erInternalBridgeInfill) {
+                    params.role_speed = region_config.get_abs_value_at("internal_bridge_speed", role_extruder_id);
+                    params.role_volumetric_flow = region_config.internal_bridge_volumetric_flow.get_at(role_extruder_id);
+                } else if (params.extrusion_role == erInternalInfill) {
+                    params.role_speed = region_config.sparse_infill_speed.get_at(role_extruder_id);
+                    params.role_volumetric_flow = region_config.sparse_infill_volumetric_flow.get_at(role_extruder_id);
+                    // Orca: a modifier's sparse infill flow ratio is lost if its fill merges with another region's.
+                    if (object_config.set_other_flow_ratios)
+                        params.role_flow_ratio = region_config.sparse_infill_flow_ratio;
+                } else if (params.extrusion_role == erTopSolidInfill) {
+                    params.role_speed = region_config.top_surface_speed.get_at(role_extruder_id);
+                    params.role_volumetric_flow = region_config.top_surface_volumetric_flow.get_at(role_extruder_id);
+                } else if (params.extrusion_role == erSolidInfill) {
+                    params.role_speed = region_config.internal_solid_infill_speed.get_at(role_extruder_id);
+                    params.role_volumetric_flow = region_config.internal_solid_infill_volumetric_flow.get_at(role_extruder_id);
+                }
 				// Calculate flow spacing for infill pattern generation.
 		        if (surface.is_solid() || is_bridge) {
 		            params.spacing = params.flow.spacing();
@@ -1138,7 +1203,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 				//get locked region param
 				if (params.pattern == ipLockedZag){
 					const PrintObject *object = layerm.layer()->object();
-					auto nozzle_diameter = float(nozzle_diameter_for_filament(object->print()->config(), layerm.region().extruder(extrusion_role), object->print()->is_BBL_printer()));
+					auto nozzle_diameter = float(nozzle_diameter_for_filament(object->print()->config(), layerm.region().extruder(extrusion_role), object->print()->filament_map_assigns_tools()));
 					Flow skin_flow = params.bridge ? params.flow : Flow::new_from_config_width(extrusion_role, region_config.skin_infill_line_width, nozzle_diameter, float((surface.thickness == -1) ? layer.height : surface.thickness));
 					//add skin flow
 					append_flow_param(lock_param.skin_flow_params, skin_flow, surface.expolygon);
@@ -1181,11 +1246,13 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	        			fill.surface = surface;
             		    fill.surface.bridge_angle = params->bridge_angle;
 	        			fill.expolygons.emplace_back(std::move(fill.surface.expolygon));
+						fill.expolygon_sources.emplace_back(surface.external_bridge_source_ref());
 						//BBS
 						fill.region_id_group.push_back(region_id);
 						fill.no_overlap_expolygons = layerm.fill_no_overlap_expolygons;
 					} else {
 						fill.expolygons.emplace_back(surface.expolygon);
+						fill.expolygon_sources.emplace_back(surface.external_bridge_source_ref());
 						//BBS
 						auto t = find(fill.region_id_group.begin(), fill.region_id_group.end(), region_id);
 						if (t == fill.region_id_group.end()) {
@@ -1201,7 +1268,27 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
         Polygons all_polygons;
 		for (SurfaceFill &fill : surface_fills)
 			if (! fill.expolygons.empty()) {
-                if (fill.params.preserve_bridge_grid) {
+			    // ORCA: the labelled inputs of this fill are captured before the geometry is moved
+			    // away, so the provenance of the result can be decided from labelled inputs only. The
+			    // geometry below is untouched; this copy only feeds the label algebra.
+			    // ORCA: tracking a fill is only worthwhile when at least one of its inputs actually
+			    // carries a key. Otherwise every sparse / solid / top fill would deep-copy its
+			    // expolygons and run a label algebra whose only possible outcome is a refusal.
+			    const bool provenance_lockstep =
+			        fill.expolygon_sources.size() == fill.expolygons.size();
+			    if (!provenance_lockstep)
+			        fill.expolygon_sources.assign(fill.expolygons.size(),
+			            ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown });
+			    const bool fill_track_provenance = provenance_lockstep && std::any_of(
+			        fill.expolygon_sources.begin(), fill.expolygon_sources.end(),
+			        [](const ExternalBridgeSourceRef &ref) { return ref.key != 0; });
+			    ExPolygons fill_provenance_inputs;
+			    std::vector<ExternalBridgeSourceRef> fill_provenance_refs;
+			    if (fill_track_provenance && ! fill.params.preserve_bridge_grid) {
+			        fill_provenance_inputs = fill.expolygons;
+			        fill_provenance_refs   = fill.expolygon_sources;
+			    }
+				if (fill.params.preserve_bridge_grid) {
 					// Grid cells already have disjoint boundaries. Safety-unioning them
 					// here can merge adjacent cells and erase their angle clusters.
 					append(all_polygons, to_polygons(fill.expolygons));
@@ -1213,6 +1300,16 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 				    // Bridges are processed first (see SurfaceFill::operator<())
 		            fill.expolygons = all_polygons.empty() ? union_safety_offset_ex(polys) : diff_ex(polys, all_polygons, ApplySafetyOffset::Yes);
 					append(all_polygons, std::move(polys));
+					// ORCA: re-label the outputs of that boolean from its labelled inputs. A key is kept
+					// only when exactly one input source contributed; anything mixing inputs is a refusal.
+					if (fill_track_provenance)
+					    fill.expolygon_sources = external_bridge_provenance::relabel_outputs(
+					        fill.expolygons, fill_provenance_inputs, fill_provenance_refs);
+					else
+					    // A missing or already-drifted label vector cannot be repaired by position.
+					    // Keep the boolean geometry, but reject the whole output batch.
+					    fill.expolygon_sources.assign(fill.expolygons.size(),
+					        ExternalBridgeSourceRef{ 0, ExternalBridgeSourceState::Unknown });
 				} else if (&fill != &surface_fills.back())
 					append(all_polygons, to_polygons(fill.expolygons));
 	        }
@@ -1294,9 +1391,17 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 				surface_fills.back().surface.surface_type = stInternalSolid;
 				surface_fills.back().surface.thickness = layer.height;
 				surface_fills.back().expolygons = std::move(extensions);
+				// ORCA: the polygon vector was just replaced, so its label vector is rebuilt with it.
+				// Keeping the two vectors in lock-step is what stops `expoly_idx` from reading a label
+				// that belonged to a different polygon; a solid infill carries no bridge source.
+				surface_fills.back().expolygon_sources.assign(surface_fills.back().expolygons.size(),
+				                                              ExternalBridgeSourceRef{});
 	        } else {
 	        	append(extensions, std::move(internal_solid_fill->expolygons));
 	        	internal_solid_fill->expolygons = union_ex(extensions);
+			// ORCA: same lock-step rule as above.
+			internal_solid_fill->expolygon_sources.assign(internal_solid_fill->expolygons.size(),
+			                                              ExternalBridgeSourceRef{});
 	        }
 		}
     }
@@ -1331,8 +1436,12 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 surface_fills.back().no_overlap_expolygons = surface_fills[i].no_overlap_expolygons;
 			    // BBS: move the narrow expolygons to new surface_fills.back();
 			    surface_fills.back().expolygons = std::move(narrow_infill);
+			    surface_fills.back().expolygon_sources.assign(surface_fills.back().expolygons.size(),
+			                                                  ExternalBridgeSourceRef{});
 			    // BBS: delete the narrow expolygons from old surface_fills
                 surface_fills[i].expolygons = std::move(normal_infill);
+                surface_fills[i].expolygon_sources.assign(surface_fills[i].expolygons.size(),
+                                                          ExternalBridgeSourceRef{});
 			}
 		}
 	}
@@ -1498,12 +1607,13 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         FillParams params;
         params.density 		     = float(0.01 * surface_fill.params.density);
         params.multiline         = surface_fill.params.multiline;
+        params.infill_strategy   = surface_fill.params.infill_strategy;
 		params.dont_adjust		 = surface_fill.params.pattern == ipInternalSolidGrid;
         params.anchor_length     = surface_fill.params.anchor_length;
 		params.anchor_length_max = surface_fill.params.anchor_length_max;
 		params.resolution        = resolution;
-        params.use_arachne       = surface_fill.params.pattern == ipConcentric || surface_fill.params.pattern == ipSpiralInset ||
-                                   surface_fill.params.pattern == ipConcentricInternal;
+        params.use_arachne       = surface_fill.params.pattern == ipConcentric || surface_fill.params.pattern == ipContourConcentric ||
+                                   surface_fill.params.pattern == ipSpiralInset || surface_fill.params.pattern == ipConcentricInternal;
         params.layer_height      = layerm->layer()->height;
         params.lateral_lattice_angle_1   = surface_fill.params.lateral_lattice_angle_1;
         params.lateral_lattice_angle_2   = surface_fill.params.lateral_lattice_angle_2;
@@ -1620,6 +1730,7 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
                 m_regions[surface_fill.region_id]->fills.entities.push_back(wall_batch);
             }
         }
+        params.global_fill          = surface_fill.params.global_fill;
 
         // Orca: Checking the filling of a centered surface by drawing for each model parts
         bool is_top_or_bottom = params.extrusion_role == erTopSolidInfill || params.extrusion_role == erBottomSurface;
@@ -1649,7 +1760,13 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         }
 		if (surface_fill.params.pattern == ipGrid)
 			params.can_reverse = false;
-		for (ExPolygon& expoly : surface_fill.expolygons) {
+		#ifndef NDEBUG
+		// The label vector is rebuilt together with `expolygons` at every place that replaces it,
+		// so an index into one is an index into the other. A debug build checks instead of trusting.
+		assert(surface_fill.expolygons.size() == surface_fill.expolygon_sources.size());
+		#endif
+		for (size_t expoly_idx = 0; expoly_idx < surface_fill.expolygons.size(); ++ expoly_idx) {
+		    ExPolygon& expoly = surface_fill.expolygons[expoly_idx];
 
             // Orca: Reuse the body box and octree used for bridge anchoring, resetting them for each surface.
             const int body = infill_body(*this, surface_fill, expoly);
@@ -1689,10 +1806,37 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
 			// Spacing is modified by the filler to indicate adjustments. Reset it for each expolygon.
 			f->spacing = surface_fill.params.spacing;
 			surface_fill.surface.expolygon = std::move(expoly);
+			// ORCA: the provenance of *this* polygon, taken from the lock-step vector that was built
+			// with `expolygons`. A missing entry is a refusal, never a guess: the fill is still
+			// generated exactly as before, it just carries no source key.
+			const ExternalBridgeSourceRef expoly_provenance =
+			    expoly_idx < surface_fill.expolygon_sources.size()
+			        ? surface_fill.expolygon_sources[expoly_idx]
+			        : ExternalBridgeSourceRef{};
+			surface_fill.surface.set_external_bridge_source(expoly_provenance);
+            // ORCA: only the entities this very call appends can carry its source, and only a
+            // certifiable source can tag anything -- so the scan is bounded to [first_entity, end)
+            // and skipped entirely for a refusal. No full-region rescan per expolygon.
+            const size_t first_entity = m_regions[surface_fill.region_id]->fills.entities.size();
             // make fill
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
 				m_regions[surface_fill.region_id]->fills.entities);
+            // ORCA: record what actually got certified, so a bridge fill that ran without a usable
+            // source is visible as data instead of looking like a tagged one. A bridge role that
+            // produced no tagged path is a refusal, counted as such.
+            if (external_bridge_provenance::is_external_bridge_role(params.extrusion_role)) {
+                ExternalBridgeSourceStats &provenance_stats =
+                    m_regions[surface_fill.region_id]->external_bridge_source_stats();
+                const uint32_t tagged = expoly_provenance.certifiable()
+                    ? external_bridge_provenance::count_bridge_tagged_paths(
+                          m_regions[surface_fill.region_id]->fills.entities, first_entity)
+                    : 0u;
+                if (tagged > 0)
+                    provenance_stats.paths_tagged += tagged;
+                else
+                    ++ provenance_stats.paths_rejected;
+            }
 		}
     }
 
@@ -1762,6 +1906,7 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(const FillAdapti
         case ipCubic:
         case ipLine:
         case ipConcentric:
+        case ipContourConcentric:
         case ipSpiralInset:
         case ipHoneycomb:
         case ipLateralHoneycomb:
@@ -1829,6 +1974,7 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(const FillAdapti
         params.lateral_lattice_angle_2   = surface_fill.params.lateral_lattice_angle_2;
         params.infill_overhang_angle   = surface_fill.params.infill_overhang_angle;
         params.multiline         = surface_fill.params.multiline;
+        params.infill_strategy   = surface_fill.params.infill_strategy;
         params.gyroid_optimized          = surface_fill.params.gyroid_optimized;
         params.adaptive_infill_mode             = surface_fill.params.adaptive_infill_mode;
         params.adaptive_infill_interior_density     = float(0.01 * surface_fill.params.adaptive_infill_interior_density);
@@ -2016,7 +2162,7 @@ void Layer::make_ironing()
 
 		// Create the ironing extrusions for regions <i, j)
 		ExPolygons ironing_areas;
-		double nozzle_dmr = nozzle_diameter_for_filament(this->object()->print()->config(), ironing_params.extruder, this->object()->print()->is_BBL_printer());
+		double nozzle_dmr = nozzle_diameter_for_filament(this->object()->print()->config(), ironing_params.extruder, this->object()->print()->filament_map_assigns_tools());
 		if (ironing_params.just_infill) {
 			//TODO just_infill is currently not used.
 			// Just infill.

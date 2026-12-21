@@ -17,11 +17,15 @@
 #include <boost/log/expressions/formatters/stream.hpp>
 #include <boost/log/expressions/attr.hpp>
 #include <boost/log/expressions/formatters/date_time.hpp>
+#include <boost/date_time/c_time.hpp>
+#include <boost/date_time/gregorian/conversion.hpp>
+#include <boost/date_time/gregorian/gregorian_types.hpp>
 #include <boost/date_time/posix_time/ptime.hpp>
 #include <boost/log/attributes/current_thread_id.hpp>
 #include <boost/log/expressions/message.hpp>
 #include <boost/log/keywords/auto_flush.hpp>
 #include <initializer_list>
+#include <optional>
 #include <boost/filesystem/file_status.hpp>
 #include <cstdint>
 #include <boost/filesystem/directory.hpp>
@@ -43,6 +47,7 @@
 #include <stdio.h>
 #include <cstdlib>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <pwd.h>
 #include <unistd.h>
 #endif
@@ -121,6 +126,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/nowide/fstream.hpp>
+#include <boost/nowide/iostream.hpp>
 #include <boost/nowide/convert.hpp>
 #include <boost/nowide/cstdio.hpp>
 
@@ -156,6 +162,11 @@ namespace boost::posix_time { class ptime; }
 namespace Slic3r {
 
 static boost::log::trivial::severity_level logSeverity = boost::log::trivial::error;
+
+// Declared up here so that set_logging_file() can keep the sink it installs: flush_logs() and
+// the shutdown path both look at these.
+boost::shared_ptr<boost::log::sinks::synchronous_sink<boost::log::sinks::text_file_backend>> g_log_sink;
+boost::shared_ptr<boost::log::sinks::asynchronous_sink<boost::log::sinks::text_ostream_backend>> g_console_log_sink;
 
 static boost::log::trivial::severity_level level_to_boost(unsigned level)
 {
@@ -194,9 +205,47 @@ void set_logging_level(unsigned int level)
     );
 }
 
+// init_app_config() sets the level first and runs from the GUI_App constructor, which is before
+// GUI_Run assigns the GUI_InitParams.
+static std::optional<unsigned int> g_command_line_log_level;
+
+void set_command_line_logging_level(std::optional<unsigned int> level)
+{
+    g_command_line_log_level = level;
+    if (level.has_value())
+        set_logging_level(*level);
+}
+
+unsigned int command_line_logging_level(unsigned int fallback)
+{
+    return g_command_line_log_level.value_or(fallback);
+}
+
 void set_logging_file(const std::string &file)
 {
-	boost::log::add_file_log(file);
+    // Orca: an empty name keeps boost's default "%5N.log" pattern, i.e. it logs into the cwd.
+    if (file.empty())
+        return;
+    try {
+        g_log_sink = boost::log::add_file_log(file);
+        // Orca: boost opens and rotates the file inside the sink, on the first record, so a bad
+        // location never fails here - it unwinds whichever thread logged and kills the process
+        // (CLI runs from an unwritable cwd died with 0xe06d7363). The sink handler covers the
+        // whole lifetime: open, rotation, full disk, a dropped network share.
+        if (g_log_sink)
+            g_log_sink->set_exception_handler([file]() {
+                static std::atomic<bool> reported{false};
+                if (reported.exchange(true))
+                    return;
+                // Straight to cerr: the log core would route this back into the failed sink.
+                boost::nowide::cerr << "warning: log file \"" << file
+                                    << "\" cannot be written, continuing without a log file" << std::endl;
+            });
+    } catch (const std::exception &ex) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed to install the file sink \"" << file << "\": " << ex.what();
+    } catch (...) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed to install the file sink \"" << file << "\"";
+    }
 }
 
 unsigned int level_string_to_boost(std::string level)
@@ -237,9 +286,6 @@ unsigned get_logging_level()
     default: return 1;
     }
 }
-
-boost::shared_ptr<boost::log::sinks::synchronous_sink<boost::log::sinks::text_file_backend>> g_log_sink;
-boost::shared_ptr<boost::log::sinks::asynchronous_sink<boost::log::sinks::text_ostream_backend>> g_console_log_sink;
 
 // Force set_logging_level(<=error) after loading of the DLL.
 // This is currently only needed if libslic3r is loaded as a shared library into Perl interpreter
@@ -397,6 +443,33 @@ std::string xdg_config_dir(const std::string &app_name)
         base = std::string(home != nullptr ? home : "") + "/.config";
     }
     return base + "/" + app_name;
+}
+
+bool is_running_in_flatpak()
+{
+    // Only the sandbox has this file, while a host process started from a Flatpak can inherit FLATPAK_ID.
+    return ::access("/.flatpak-info", F_OK) == 0;
+}
+
+bool wayland_socket_available()
+{
+    if (const char *socket_fd = ::getenv("WAYLAND_SOCKET")) {
+        char *end = nullptr;
+        errno = 0;
+        const long fd = std::strtol(socket_fd, &end, 10);
+        return errno == 0 && end != socket_fd && *end == '\0' && ::fcntl(static_cast<int>(fd), F_GETFD) != -1;
+    }
+    const char *name = ::getenv("WAYLAND_DISPLAY");
+    if (name == nullptr)
+        name = "wayland-0";
+    // libwayland uses an empty WAYLAND_DISPLAY as given, and connecting to it fails.
+    if (*name == '\0')
+        return false;
+    if (name[0] == '/')
+        return ::access(name, F_OK) == 0;
+    const char *runtime_dir = ::getenv("XDG_RUNTIME_DIR");
+    return runtime_dir != nullptr && runtime_dir[0] == '/' &&
+           ::access((std::string(runtime_dir) + "/" + name).c_str(), F_OK) == 0;
 }
 #endif
 
@@ -1352,6 +1425,37 @@ bool is_shapes_dir(const std::string& dir)
 #endif /* WIN32 */
 
 namespace Slic3r {
+
+std::string get_bbl_monitor_end_time_dhm(float time_in_secs, bool use_12h_format, std::time_t now)
+{
+    // Less than a second left, or no estimate: there is no end time to show.
+    if (time_in_secs < 1)
+        return {};
+
+    // Both instants go through the local time zone on their own, so the end time is what the wall clock
+    // will read then, also when a daylight saving change falls in between.
+    // Boost fills the buffer it is given only where the C library has localtime_r; elsewhere, as on Windows, it
+    // returns the library's own buffer instead, so the result is copied from what it returns.
+    const auto local_tm = [](std::time_t t) {
+        std::tm buffer{};
+        return *boost::date_time::c_time::localtime(&t, &buffer);
+    };
+    const std::time_t end    = now + static_cast<std::time_t>(time_in_secs);
+    const std::tm     now_tm = local_tm(now);
+    const std::tm     end_tm = local_tm(end);
+
+    std::string result = format_clock_time(end_tm.tm_hour, end_tm.tm_min, use_12h_format);
+
+    const long day_offset = (boost::gregorian::date_from_tm(end_tm) - boost::gregorian::date_from_tm(now_tm)).days();
+    if (day_offset != 0)
+        result += " +" + std::to_string(day_offset);
+    return result;
+}
+
+std::string get_bbl_monitor_end_time_dhm(float time_in_secs, bool use_12h_format)
+{
+    return get_bbl_monitor_end_time_dhm(time_in_secs, use_12h_format, std::time(nullptr));
+}
 
 size_t get_utf8_sequence_length(const std::string& text, size_t pos)
 {
