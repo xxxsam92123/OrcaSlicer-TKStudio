@@ -53,11 +53,16 @@ PressureEqualizer::PressureEqualizer(const Slic3r::GCodeConfig &config)
     m_current_extruder = 0;
     // Zero the position of the XYZE axes + the current feed
     memset(m_current_pos, 0, sizeof(float) * 5);
+    m_current_e = 0.0;
+    m_max_volumetric_extrusion_rate_slope_positive = 0.f;
+    m_max_volumetric_extrusion_rate_slope_negative = 0.f;
     m_current_extrusion_role = ExtrusionRole::erNone;
     // Expect the first command to fill the nozzle (deretract).
     m_retracted = true;
     
     m_max_segment_length = 2.f;
+    m_min_segment_length = 0.2f;
+    m_extrusion_rate_smoothing_external_perimeter_only = false;
 
     // Calculate filamet crossections for the multiple extruders.
     m_filament_crossections.clear();
@@ -74,6 +79,8 @@ PressureEqualizer::PressureEqualizer(const Slic3r::GCodeConfig &config)
 		m_max_volumetric_extrusion_rate_slope_positive = float(config.max_volumetric_extrusion_rate_slope.value) * 60.f * 60.f;
     	m_max_volumetric_extrusion_rate_slope_negative = float(config.max_volumetric_extrusion_rate_slope.value) * 60.f * 60.f;
     	m_max_segment_length = float(config.max_volumetric_extrusion_rate_slope_segment_length.value);
+        const float requested_min_segment = std::clamp(float(config.extrusion_rate_smoothing_min_segment_length.value), 0.05f, 1.0f);
+        m_min_segment_length = std::min(m_max_segment_length, requested_min_segment);
         m_extrusion_rate_smoothing_external_perimeter_only = bool(config.extrusion_rate_smoothing_external_perimeter_only.value);
     }
 
@@ -97,6 +104,24 @@ PressureEqualizer::PressureEqualizer(const Slic3r::GCodeConfig &config)
 #ifdef PRESSURE_EQUALIZER_DEBUG
     line_idx = 0;
 #endif
+}
+
+size_t PressureEqualizer::num_segments_for_length(double length, double rate_delta, double nominal_rate) const
+{
+    if (length <= 0.0)
+        return 1;
+    const double min_segment = double(m_min_segment_length);
+    // The configured minimum length is stored as float; tolerate the representation error
+    // when checking exact multiples of it.
+    constexpr double eps = 1e-5;
+    size_t n_base = std::max<size_t>(1, size_t(std::ceil(length / double(m_max_segment_length))));
+    if (n_base == 1 &&
+        length + eps >= 2.0 * min_segment &&
+        rate_delta >= std::max<double>(10.0, 0.05 * nominal_rate)) {
+        const size_t n = std::min<size_t>(MAX_SHORT_SEGMENT_SPLITS, size_t(std::floor(length / min_segment + eps)));
+        return std::max<size_t>(n, 2);
+    }
+    return n_base;
 }
 
 void PressureEqualizer::process_layer(const std::string &gcode)
@@ -263,6 +288,19 @@ static inline float parse_float(const char *&line, const size_t line_length)
     return result;
 }
 
+// Parse a double starting at the current position of a line.
+// Used for the E axis so large cumulative E values keep their small deltas.
+static inline double parse_double(const char *&line, const size_t line_length)
+{
+    double out = 0.0;
+    const auto result = fast_float::from_chars(line, line + line_length, out);
+    const size_t endptr = size_t(result.ptr - line);
+    if (endptr == 0 || !is_ws_or_eol(*(line + endptr)))
+        throw Slic3r::RuntimeError("PressureEqualizer: Error parsing a double");
+    line = line + endptr;
+    return out;
+}
+
 bool PressureEqualizer::process_line(const char *line, const char *line_end, GCodeLine &buf)
 {
     const size_t len = line_end - line;
@@ -288,7 +326,18 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
 
     memcpy(buf.pos_start, m_current_pos, sizeof(float)*5);
     memcpy(buf.pos_end, m_current_pos, sizeof(float)*5);
+    buf.e_start = m_current_e;
+    buf.e_end   = m_current_e;
     memset(buf.pos_provided, 0, 5);
+
+    buf.is_arc           = false;
+    buf.arc_ccw          = false;
+    buf.arc_center[0]    = 0.f;
+    buf.arc_center[1]    = 0.f;
+    buf.arc_radius       = 0.f;
+    buf.arc_start_angle  = 0.f;
+    buf.arc_sweep        = 0.f;
+    buf.arc_length       = 0.f;
 
     buf.volumetric_extrusion_rate = 0.f;
     buf.volumetric_extrusion_rate_start = 0.f;
@@ -310,6 +359,16 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
     // Parse the G-code line, store the result into the buf.
     switch (toupper(*line ++)) {
     case 'G': {
+        const bool g90_1 = (line_end - line) >= 4 && strncmp(line, "90.1", 4) == 0;
+        const bool g91_1 = (line_end - line) >= 4 && strncmp(line, "91.1", 4) == 0;
+        if (g90_1 || g91_1) {
+            // G90.1 / G91.1: absolute / relative arc centre mode. Absolute I/J arcs are
+            // passed through unchanged (unsupported by the equalizer).
+            m_use_absolute_ij = g90_1;
+            while (!is_eol(*line))
+                ++line;
+            break;
+        }
         int gcode = -1;
         try {
             gcode = parse_int(line);
@@ -322,6 +381,15 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
         assert(gcode != -1);
         eatws(line);
         switch (gcode) {
+        case 17:
+            m_arc_plane = 17;
+            break;
+        case 18:
+            m_arc_plane = 18;
+            break;
+        case 19:
+            m_arc_plane = 19;
+            break;
         case 0:
         case 1:
         {
@@ -331,18 +399,26 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
             buf.extrude_end_tag = found_extrude_end_tag;
             float new_pos[5];
             memcpy(new_pos, m_current_pos, sizeof(float)*5);
-            bool  changed[5] = { false, false, false, false, false };
+            double new_e = m_current_e;
+            bool  changed[3] = { false, false, false };
             while (!is_eol(*line)) {
                 const char axis = toupper(*line++);
+                if (axis == 'E') {
+                    buf.pos_provided[3] = true;
+                    double value = parse_double(line, line_end - line);
+                    if (m_use_relative_e_distances)
+                        value += m_current_e;
+                    new_e = value;
+                    new_pos[3] = float(value);
+                    eatws(line);
+                    continue;
+                }
                 int  i = -1;
                 switch (axis) {
                 case 'X':
                 case 'Y':
                 case 'Z':
                     i = axis - 'X';
-                    break;
-                case 'E':
-                    i = 3;
                     break;
                 case 'F':
                     i = 4;
@@ -353,16 +429,15 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
                 if (i != -1) {
                     buf.pos_provided[i] = true;
                     new_pos[i] = parse_float(line, line_end - line);
-                    if (i == 3 && m_use_relative_e_distances)
-                        new_pos[i] += m_current_pos[i];
-                    changed[i] = new_pos[i] != m_current_pos[i];
+                    if (i != 4)
+                        changed[i] = new_pos[i] != m_current_pos[i];
                     eatws(line);
                 }
             }
-            if (changed[3]) {
+            const double diff_e = new_e - m_current_e;
+            if (diff_e != 0.0) {
                 // Extrusion, retract or unretract.
-                float diff = new_pos[3] - m_current_pos[3];
-                if (diff < 0) {
+                if (diff_e < 0.0) {
                     buf.type = GCODELINETYPE_RETRACT;
                     m_retracted = true;
                 } else if (! changed[0] && ! changed[1] && ! changed[2]) {
@@ -374,12 +449,12 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
                     // Moving in XY plane.
                     buf.type = GCODELINETYPE_EXTRUDE;
                     // Calculate the volumetric extrusion rate.
-                    float diff[4];
-                    for (size_t i = 0; i < 4; ++ i)
+                    float diff[3];
+                    for (size_t i = 0; i < 3; ++ i)
                         diff[i] = new_pos[i] - m_current_pos[i];
                     // volumetric extrusion rate = A_filament * F_xyz * L_e / L_xyz [mm^3/min]
                     float len2 = diff[0]*diff[0]+diff[1]*diff[1]+diff[2]*diff[2];
-                    float rate = m_filament_crossections[m_current_extruder] * new_pos[4] * sqrt((diff[3]*diff[3])/len2);
+                    float rate = m_filament_crossections[m_current_extruder] * new_pos[4] * float(sqrt((diff_e*diff_e)/double(len2)));
                     buf.volumetric_extrusion_rate       = rate;
                     buf.volumetric_extrusion_rate_start = rate;
                     buf.volumetric_extrusion_rate_end   = rate;
@@ -390,7 +465,7 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
 #ifdef PRESSURE_EQUALIZER_DEBUG
                     if (rate < 40.f) {
                         printf("Extremely low flow rate: %f. Line %d, Length: %f, extrusion: %f Old position: (%f, %f, %f), new position: (%f, %f, %f)\n",
-                               rate, int(line_idx), sqrt(len2), sqrt((diff[3] * diff[3]) / len2), m_current_pos[0], m_current_pos[1], m_current_pos[2],
+                               rate, int(line_idx), sqrt(len2), float(diff_e) / sqrt(len2), m_current_pos[0], m_current_pos[1], m_current_pos[2],
                                new_pos[0], new_pos[1], new_pos[2]);
                     }
 #endif
@@ -399,6 +474,164 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
                 // Moving without extrusion.
                 buf.type = GCODELINETYPE_MOVE;
             }
+            m_current_e = new_e;
+            memcpy(m_current_pos, new_pos, sizeof(float) * 5);
+            break;
+        }
+        case 2:
+        case 3:
+        {
+            // G2/G3: clockwise/counter-clockwise arc in the XY plane.
+            buf.adjustable_flow = this->opened_extrude_set_speed_block;
+            buf.extrude_set_speed_tag = found_extrude_set_speed_tag;
+            buf.extrude_end_tag = found_extrude_end_tag;
+            const bool is_ccw = (gcode == 3);
+            float new_pos[5];
+            memcpy(new_pos, m_current_pos, sizeof(float)*5);
+            double new_e = m_current_e;
+            bool  changed[3] = { false, false, false };
+            float ij[2] = { 0.f, 0.f };
+            bool  has_r = false;
+            bool  has_p = false;
+            bool  has_k = false;
+            while (!is_eol(*line)) {
+                const char axis = toupper(*line++);
+                if (axis == 'E') {
+                    buf.pos_provided[3] = true;
+                    double value = parse_double(line, line_end - line);
+                    if (m_use_relative_e_distances)
+                        value += m_current_e;
+                    new_e = value;
+                    new_pos[3] = float(value);
+                    eatws(line);
+                    continue;
+                }
+                if (axis == 'I' || axis == 'J') {
+                    const float value = parse_float(line, line_end - line);
+                    ij[axis == 'I' ? 0 : 1] = value;
+                    eatws(line);
+                    continue;
+                }
+                if (axis == 'R' || axis == 'P') {
+                    // Radius-form arcs and multi-turn P arcs are not rewritten by the equalizer;
+                    // consume the value and pass the line through while still tracking position.
+                    (void) parse_float(line, line_end - line);
+                    if (axis == 'R')
+                        has_r = true;
+                    else
+                        has_p = true;
+                    eatws(line);
+                    continue;
+                }
+                if (axis == 'K') {
+                    // K belongs to the ZX / YZ planes; only a zero K is valid for a G17 arc.
+                    const float value = parse_float(line, line_end - line);
+                    if (std::fabs(value) > 1e-4f)
+                        has_k = true;
+                    eatws(line);
+                    continue;
+                }
+                int i = -1;
+                switch (axis) {
+                case 'X':
+                case 'Y':
+                case 'Z':
+                    i = axis - 'X';
+                    break;
+                case 'F':
+                    i = 4;
+                    break;
+                default:
+                    break;
+                }
+                if (i != -1) {
+                    buf.pos_provided[i] = true;
+                    new_pos[i] = parse_float(line, line_end - line);
+                    if (i != 4)
+                        changed[i] = new_pos[i] != m_current_pos[i];
+                    eatws(line);
+                }
+            }
+
+            const double start_x = double(m_current_pos[0]);
+            const double start_y = double(m_current_pos[1]);
+            const double center_x = start_x + double(ij[0]);
+            const double center_y = start_y + double(ij[1]);
+            const double radius = std::hypot(double(ij[0]), double(ij[1]));
+            const double end_x = double(new_pos[0]);
+            const double end_y = double(new_pos[1]);
+            const double end_radius = std::hypot(end_x - center_x, end_y - center_y);
+            // Firmware treats coincident arc endpoints as a full circle; the equalizer uses
+            // the same criterion and does not add further correction for that ambiguity.
+            const double endpoint_move = std::hypot(end_x - start_x, end_y - start_y);
+            const bool is_full_circle = endpoint_move < 1e-4;
+            const double radius_tolerance = std::max(1e-4, radius * 5e-3);
+            // Only XY-plane arcs with relative I/J are understood by the equalizer. ZX/YZ plane
+            // arcs (G18/G19), absolute I/J (G90.1), R/P forms, nonzero K and degenerate arcs pass
+            // through unchanged and still advance the position / E state.
+            bool valid_arc = m_arc_plane == 17 && ! m_use_absolute_ij &&
+                             ! has_r && ! has_p && ! has_k &&
+                             radius > 1e-4 &&
+                             (is_full_circle || std::fabs(end_radius - radius) <= radius_tolerance);
+            double arc_length = 0.0;
+            double start_angle = 0.0;
+            double sweep = 0.0;
+            if (valid_arc) {
+                start_angle = std::atan2(start_y - center_y, start_x - center_x);
+                if (is_full_circle) {
+                    sweep = 2.0 * M_PI;
+                } else {
+                    const double end_angle = std::atan2(end_y - center_y, end_x - center_x);
+                    double delta = end_angle - start_angle;
+                    if (is_ccw) {
+                        while (delta <= 0.0)
+                            delta += 2.0 * M_PI;
+                    } else {
+                        while (delta >= 0.0)
+                            delta -= 2.0 * M_PI;
+                    }
+                    sweep = std::fabs(delta);
+                }
+                arc_length = radius * sweep;
+                valid_arc = arc_length > 1e-9;
+            }
+
+            if (valid_arc) {
+                buf.is_arc          = true;
+                buf.arc_ccw         = is_ccw;
+                buf.arc_center[0]   = float(center_x);
+                buf.arc_center[1]   = float(center_y);
+                buf.arc_radius      = float(radius);
+                buf.arc_start_angle = float(start_angle);
+                buf.arc_sweep       = float(sweep);
+                buf.arc_length      = float(arc_length);
+
+                const double diff_e = new_e - m_current_e;
+                if (diff_e < 0.0) {
+                    buf.type = GCODELINETYPE_RETRACT;
+                    m_retracted = true;
+                } else if (diff_e > 0.0) {
+                    buf.type = GCODELINETYPE_EXTRUDE;
+                    // volumetric extrusion rate = A_filament * F * L_e / L_arc [mm^3/min]
+                    const float len_arc = float(arc_length);
+                    const float rate = m_filament_crossections[m_current_extruder] * new_pos[4] * float(diff_e / arc_length);
+                    buf.volumetric_extrusion_rate       = rate;
+                    buf.volumetric_extrusion_rate_start = rate;
+                    buf.volumetric_extrusion_rate_end   = rate;
+#ifdef PRESSURE_EQUALIZER_STATISTIC
+                    m_stat.update(rate, len_arc);
+#endif
+                } else {
+                    buf.type = GCODELINETYPE_MOVE;
+                }
+            } else {
+                // Malformed or unsupported (R-form, degenerate) arc: leave the line untouched,
+                // but still advance the position / extruder state for following moves.
+                buf.is_arc          = false;
+                buf.adjustable_flow = false;
+                buf.type            = GCODELINETYPE_OTHER;
+            }
+            m_current_e = new_e;
             memcpy(m_current_pos, new_pos, sizeof(float) * 5);
             break;
         }
@@ -415,9 +648,12 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
                 case 'Z':
                     m_current_pos[axis - 'X'] = (!is_ws_or_eol(*line)) ? parse_float(line, line_end - line) : 0.f;
                     break;
-                case 'E':
-                    m_current_pos[3] = (!is_ws_or_eol(*line)) ? parse_float(line, line_end - line) : 0.f;
+                case 'E': {
+                    const double value = (!is_ws_or_eol(*line)) ? parse_double(line, line_end - line) : 0.0;
+                    m_current_e = value;
+                    m_current_pos[3] = float(value);
                     break;
+                }
                 default:
                     break;
                 }
@@ -473,6 +709,7 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
     }
 
     buf.extruder_id = m_current_extruder;
+    buf.e_end = m_current_e;
     memcpy(buf.pos_end, m_current_pos, sizeof(float)*5);
 #ifdef PRESSURE_EQUALIZER_DEBUG
     ++line_idx;
@@ -495,11 +732,113 @@ void PressureEqualizer::output_gcode_line(const size_t line_idx)
     if (*comment != ';')
         comment = nullptr;
 
-    // get the gcode line length
-    float l = line.dist_xyz();
-    // number of segments this line can be broken down to
-    auto nSegments = size_t(ceil(l / m_max_segment_length));
-    
+    const double l = double(line.path_length());
+    const float original_feedrate = line.feedrate();
+    const float nominal_rate = line.volumetric_extrusion_rate;
+
+    // Keep the original geometry of the line, as emitting writes intermediate positions
+    // into line.pos_start/pos_end.
+    float pos_start0[5];
+    float pos_end0[5];
+    bool  pos_provided0[5];
+    memcpy(pos_start0, line.pos_start, sizeof(float) * 5);
+    memcpy(pos_end0, line.pos_end, sizeof(float) * 5);
+    memcpy(pos_provided0, line.pos_provided, sizeof(bool) * 5);
+    const double e_start0 = line.e_start;
+    const double e_end0   = line.e_end;
+
+    const bool   is_arc          = line.is_arc;
+    const double arc_center_x    = double(line.arc_center[0]);
+    const double arc_center_y    = double(line.arc_center[1]);
+    const double arc_radius      = double(line.arc_radius);
+    const double arc_start_angle = double(line.arc_start_angle);
+    const double arc_sweep       = double(line.arc_sweep);
+    const double arc_direction   = line.arc_ccw ? 1.0 : -1.0;
+
+    // Extrusion along the line at fraction t. Kept in double because a large cumulative E
+    // in absolute mode (or a large relative accumulator) would otherwise quantize the small
+    // deltas of subdivided short segments.
+    auto compute_e = [&](double t) -> double {
+        if (t <= 0.0)
+            return e_start0;
+        if (t >= 1.0)
+            return e_end0;
+        return e_start0 + (e_end0 - e_start0) * t;
+    };
+
+    // Position along the line at fraction t of its length. For arcs the fraction is the
+    // fraction of the swept angle (equal arc length), for lines it is linear interpolation.
+    auto compute_position = [&](double t, float out[5]) {
+        if (t <= 0.0) {
+            memcpy(out, pos_start0, sizeof(float) * 5);
+            return;
+        }
+        if (t >= 1.0) {
+            memcpy(out, pos_end0, sizeof(float) * 5);
+            return;
+        }
+        if (is_arc) {
+            const double angle = arc_start_angle + arc_direction * arc_sweep * t;
+            out[0] = float(arc_center_x + arc_radius * std::cos(angle));
+            out[1] = float(arc_center_y + arc_radius * std::sin(angle));
+        } else {
+            out[0] = float(double(pos_start0[0]) + (double(pos_end0[0]) - double(pos_start0[0])) * t);
+            out[1] = float(double(pos_start0[1]) + (double(pos_end0[1]) - double(pos_start0[1])) * t);
+        }
+        out[2] = float(double(pos_start0[2]) + (double(pos_end0[2]) - double(pos_start0[2])) * t);
+        out[3] = float(compute_e(t));
+        out[4] = original_feedrate;
+    };
+
+    auto emit_piece = [&](double f0, double f1, float feedrate) {
+        const double e0 = compute_e(f0);
+        const double e1 = compute_e(f1);
+        compute_position(f0, line.pos_start);
+        compute_position(f1, line.pos_end);
+        line.pos_start[3] = float(e0);
+        line.pos_end[3]   = float(e1);
+        line.e_start = e0;
+        line.e_end   = e1;
+        line.pos_start[4] = feedrate;
+        line.pos_end[4]   = feedrate;
+        line.pos_provided[0] = is_arc ? true : pos_provided0[0];
+        line.pos_provided[1] = is_arc ? true : pos_provided0[1];
+        line.pos_provided[2] = pos_provided0[2];
+        line.pos_provided[3] = pos_provided0[3];
+        push_line_to_output(line_idx, feedrate, comment);
+        comment = nullptr;
+    };
+
+    auto emit_steady = [&](double f0, double f1, float feedrate) {
+        if (f1 <= f0)
+            return;
+        // Arcs are split into maximum-length subarcs even at a constant rate so that every
+        // emitted subarc stays within the configured segment length. Straight moves keep
+        // the existing behaviour of emitting the steady part as one move.
+        const size_t n = is_arc
+            ? std::max<size_t>(1, size_t(std::ceil((f1 - f0) * l / double(m_max_segment_length))))
+            : size_t(1);
+        for (size_t i = 1; i <= n; ++i) {
+            const double a = f0 + (f1 - f0) * double(i - 1) / double(n);
+            const double b = f0 + (f1 - f0) * double(i) / double(n);
+            emit_piece(a, b, feedrate);
+        }
+    };
+
+    auto emit_ramp = [&](double f0, double f1, float feed0, float feed1, double rate_delta, size_t force_n) {
+        if (f1 <= f0)
+            return;
+        const double seg_len = (f1 - f0) * l;
+        const size_t n = force_n > 0 ? force_n : num_segments_for_length(seg_len, rate_delta, double(nominal_rate));
+        for (size_t i = 1; i <= n; ++i) {
+            const double a = f0 + (f1 - f0) * double(i - 1) / double(n);
+            const double b = f0 + (f1 - f0) * double(i) / double(n);
+            // Interpolate the feed rate at the center of the piece.
+            const float feed = feed0 + (feed1 - feed0) * ((float(i) - 0.5f) / float(n));
+            emit_piece(a, b, feed);
+        }
+    };
+
     // Orca:
     // Calculate the absolute difference in volumetric extrusion rate between the start and end point of the line.
     // Quantize it to 1mm3/min (0.016mm3/sec).
@@ -509,225 +848,147 @@ void PressureEqualizer::output_gcode_line(const size_t line_idx)
         fabs(line.volumetric_extrusion_rate - line.volumetric_extrusion_rate_start),
         fabs(line.volumetric_extrusion_rate - line.volumetric_extrusion_rate_end),
     }));
-    
-    // Emit the line with lowered extrusion rates.
+
     // Orca:
     // First, check if the change in volumetric extrusion rate is trivial (less than 10mm3/min -> 0.16mm3/sec (5mm/sec speed for a 0.25 mm nozzle).
-    // Or if the line size is equal in length with the smallest segment.
-    // If so, then emit the line as a single extrusion, i.e. dont split into segments.
+    // Also determine how many segments this line is broken into. Short segments (shorter than
+    // m_max_segment_length) are split according to m_min_segment_length when the rate change
+    // is non-trivial.
     constexpr int NON_TRIVIAL_RATE_DELTA = 10;
-    if (nSegments == 1 || delta_volumetric_rate < NON_TRIVIAL_RATE_DELTA) {
-        push_line_to_output(line_idx, line.feedrate() * line.volumetric_correction_avg(), comment);
-    } else // The line needs to be split the line into segments and apply extrusion rate smoothing
-    {
-        const float original_feedrate = line.feedrate();
-        // Update the initial and final feed rate values.
-        line.pos_start[4] = line.volumetric_extrusion_rate_start * line.pos_end[4] / line.volumetric_extrusion_rate;
-        line.pos_end  [4] = line.volumetric_extrusion_rate_end   * line.pos_end[4] / line.volumetric_extrusion_rate;
+    const size_t n_base = std::max<size_t>(1, size_t(std::ceil(l / double(m_max_segment_length))));
+    const double endpoint_rate_delta = std::fabs(double(line.volumetric_extrusion_rate_end) - double(line.volumetric_extrusion_rate_start));
+    const size_t nSegments = num_segments_for_length(l, endpoint_rate_delta, double(nominal_rate));
+    const bool   short_split = n_base == 1 && nSegments > 1;
 
-        // Handle special case where both start & end extrusion rates are smaller than the original extrusion rate,
-        // which means we need to do an accel-then-decel movements to achieve potentially max print speed
-        if (line.volumetric_extrusion_rate > line.volumetric_extrusion_rate_start &&
-            line.volumetric_extrusion_rate > line.volumetric_extrusion_rate_end) {
-            // total extrusion amount of the original line
-            const double original_extrusion = (double) l * line.volumetric_extrusion_rate / original_feedrate;
+    if (delta_volumetric_rate < NON_TRIVIAL_RATE_DELTA || nSegments <= 1) {
+        push_line_to_output(line_idx, original_feedrate * line.volumetric_correction_avg(), comment);
+        return;
+    }
 
-            // make sure there is a steady segment that's no shorter than `m_max_segment_length`
-            const double min_steady_extrusion = original_extrusion * m_max_segment_length / l;
-            const double max_sloped_extrusion = original_extrusion - min_steady_extrusion;
-            assert(max_sloped_extrusion > 0);
+    // The line needs to be split into segments and extrusion rate smoothing applied.
+    const float start_feedrate = line.volumetric_extrusion_rate_start * original_feedrate / nominal_rate;
+    const float end_feedrate   = line.volumetric_extrusion_rate_end   * original_feedrate / nominal_rate;
+    line.pos_start[4] = start_feedrate;
+    line.pos_end  [4] = end_feedrate;
 
-            // Calculate the maximum possible peak extrusion rate
-            // amount of extrusion if accelerate from volumetric_extrusion_rate_start to volumetric_extrusion_rate then
-            // decelerate from volumetric_extrusion_rate to volumetric_extrusion_rate_end with max slope rate
-            const auto   pow2              = [](const double x) { return x * x; };
-            const double e_2               = pow2(line.volumetric_extrusion_rate);
-            const double e0_2              = pow2(line.volumetric_extrusion_rate_start);
-            const double e1_2              = pow2(line.volumetric_extrusion_rate_end);
-            const double sp                = line.max_volumetric_extrusion_rate_slope_positive;
-            const double sn                = line.max_volumetric_extrusion_rate_slope_negative;
-            const double sloped_extrusion  = (e_2 - e0_2) / 2 / sp + (e_2 - e1_2) / 2 / sn;
+    // Handle special case where both start & end extrusion rates are smaller than the original extrusion rate,
+    // which means we need to do an accel-then-decel movements to achieve potentially max print speed
+    if (line.volumetric_extrusion_rate > line.volumetric_extrusion_rate_start &&
+        line.volumetric_extrusion_rate > line.volumetric_extrusion_rate_end) {
+        const double sp = double(line.max_volumetric_extrusion_rate_slope_positive);
+        const double sn = double(line.max_volumetric_extrusion_rate_slope_negative);
+        if (sp <= 0.0 || sn <= 0.0)
+            goto single_slope_fallback;
 
-            double target_max_extrusion_rate = line.volumetric_extrusion_rate;
-            if (sloped_extrusion > max_sloped_extrusion) {
-                // We don't have enough time to accel to max possible extrusion rate
-                // now we calculate the actual possible value
-                target_max_extrusion_rate = std::sqrt((2 * max_sloped_extrusion * sp * sn + sn * e0_2 + sp * e1_2) / (sp + sn));
+        // total extrusion amount of the original line
+        const double original_extrusion = l * double(line.volumetric_extrusion_rate) / double(original_feedrate);
 
-                // Worst case: we don't have enough time to do an accl-steady-decel movement at all, fallback to the old fashion
-                // single slope mode
-                if (target_max_extrusion_rate <= line.volumetric_extrusion_rate_start ||
-                    target_max_extrusion_rate <= line.volumetric_extrusion_rate_end) {
-                    goto single_slope_fallback;  // TODO: FIXIT: better way than a goto?
-                }
-            }
-            assert(target_max_extrusion_rate > line.volumetric_extrusion_rate_start);
-            assert(target_max_extrusion_rate > line.volumetric_extrusion_rate_end);
-            assert(target_max_extrusion_rate <= line.volumetric_extrusion_rate);
+        // make sure there is a steady segment that's no shorter than `m_max_segment_length`
+        // (a short line may have no room for a steady segment at all)
+        const double min_steady_extrusion = (l > double(m_max_segment_length)) ? original_extrusion * double(m_max_segment_length) / l : 0.0;
+        const double max_sloped_extrusion = original_extrusion - min_steady_extrusion;
+        assert(max_sloped_extrusion > 0);
 
-            // if the extrusion rate change is trivial, then ignore this algorithm and use the single sloped version instead
-            delta_volumetric_rate = std::round(std::min({ // important! it's MIN here not max!
-                fabs(target_max_extrusion_rate - line.volumetric_extrusion_rate_start),
-                fabs(target_max_extrusion_rate - line.volumetric_extrusion_rate_end),
-            }));
+        // Calculate the maximum possible peak extrusion rate
+        // amount of extrusion if accelerate from volumetric_extrusion_rate_start to volumetric_extrusion_rate then
+        // decelerate from volumetric_extrusion_rate to volumetric_extrusion_rate_end with max slope rate
+        const auto   pow2              = [](const double x) { return x * x; };
+        const double e_2               = pow2(line.volumetric_extrusion_rate);
+        const double e0_2              = pow2(line.volumetric_extrusion_rate_start);
+        const double e1_2              = pow2(line.volumetric_extrusion_rate_end);
+        const double sloped_extrusion  = (e_2 - e0_2) / 2 / sp + (e_2 - e1_2) / 2 / sn;
 
-            if (delta_volumetric_rate >= NON_TRIVIAL_RATE_DELTA) {
-                // we then have the target max feedrate when we reach target_max_extrusion_rate
-                const double target_max_feedrate = original_feedrate * target_max_extrusion_rate / line.volumetric_extrusion_rate;
-                assert(target_max_feedrate <= original_feedrate);
+        double target_max_extrusion_rate = line.volumetric_extrusion_rate;
+        if (sloped_extrusion > max_sloped_extrusion) {
+            // We don't have enough time to accel to max possible extrusion rate
+            // now we calculate the actual possible value
+            target_max_extrusion_rate = std::sqrt((2 * max_sloped_extrusion * sp * sn + sn * e0_2 + sp * e1_2) / (sp + sn));
 
-                // calculate the accel and deccel time & length
-                const double t_acc = (target_max_extrusion_rate - line.volumetric_extrusion_rate_start) / sp;
-                const double l_acc = t_acc * (target_max_feedrate + line.pos_start[4]) / 2;
-                const double t_dec = (target_max_extrusion_rate - line.volumetric_extrusion_rate_end) / sn;
-                const double l_dec = t_dec * (target_max_feedrate + line.pos_end[4]) / 2;
-
-                float pos_end_bak[5];
-                memcpy(pos_end_bak, line.pos_end, sizeof(float) * 5); // backup the final pos
-                float pos_start[5];
-                float pos_end[5];
-                memcpy(pos_start, line.pos_start, sizeof(float) * 5);
-                memcpy(pos_end, line.pos_end, sizeof(float) * 5);
-
-                // calculate the end pos of the accel slope
-                float t = l_acc / l;
-                for (int i = 0; i < 4; ++i) {
-                    pos_end[i]           = pos_start[i] + (pos_end_bak[i] - pos_start[i]) * t;
-                    line.pos_provided[i] = true;
-                }
-                // emit accel slope in nSegments
-                nSegments = size_t(ceil(l_acc / m_max_segment_length));
-                assert(nSegments > 0);
-                for (size_t i = 1; i <= nSegments; ++i) {
-                    t = float(i) / float(nSegments);
-                    for (size_t j = 0; j < 4; ++j) {
-                        line.pos_end[j]      = pos_start[j] + (pos_end[j] - pos_start[j]) * t;
-                        line.pos_provided[j] = true;
-                    }
-                    // Interpolate the feed rate at the center of the segment.
-                    push_line_to_output(line_idx, pos_start[4] + (target_max_feedrate - pos_start[4]) * (float(i) - 0.5f) / float(nSegments), comment);
-                    comment = nullptr;
-                    memcpy(line.pos_start, line.pos_end, sizeof(float)*5);
-                }
-
-                // calculate the end pos of the steady segment
-                t = (l - l_dec) / l;
-                for (int i = 0; i < 4; ++i) {
-                    line.pos_end[i] = pos_start[i] + (pos_end_bak[i] - pos_start[i]) * t;
-                }
-                // emit the steady feed rate segment
-                push_line_to_output(line_idx, target_max_feedrate, nullptr);
-                memcpy(line.pos_start, line.pos_end, sizeof(float) * 5);
-
-                // calculate the start pos of the decl slope
-                memcpy(pos_start, line.pos_end, sizeof(float) * 5);
-                line.pos_start[4] = target_max_feedrate;
-                pos_start[4]      = target_max_feedrate;
-                // emit deccel slope in nSegments
-                nSegments = size_t(ceil(l_dec / m_max_segment_length));
-                assert(nSegments > 0);
-                for (size_t i = 1; i <= nSegments; ++ i) {
-                    t = float(i) / float(nSegments);
-                    for (size_t j = 0; j < 4; ++ j) {
-                        line.pos_end[j] = pos_start[j] + (pos_end_bak[j] - pos_start[j]) * t;
-                    } 
-                    // Interpolate the feed rate at the center of the segment.
-                    push_line_to_output(line_idx, pos_start[4] + (pos_end_bak[4] - pos_start[4]) * (float(i) - 0.5f) / float(nSegments), nullptr);
-                    memcpy(line.pos_start, line.pos_end, sizeof(float)*5);
-                }
-
-                // finish the movement by moving to end pos
-                for (int i = 0; i < 4; ++i) {
-                    line.pos_end[i] = pos_end_bak[i];
-                }
-                push_line_to_output(line_idx, pos_end_bak[4], nullptr);
-
-                return;
+            // Worst case: we don't have enough time to do an accl-steady-decel movement at all, fallback to the old fashion
+            // single slope mode
+            if (target_max_extrusion_rate <= line.volumetric_extrusion_rate_start ||
+                target_max_extrusion_rate <= line.volumetric_extrusion_rate_end) {
+                goto single_slope_fallback;
             }
         }
+        assert(target_max_extrusion_rate > line.volumetric_extrusion_rate_start);
+        assert(target_max_extrusion_rate > line.volumetric_extrusion_rate_end);
+        assert(target_max_extrusion_rate <= line.volumetric_extrusion_rate);
+
+        // if the extrusion rate change is trivial, then ignore this algorithm and use the single sloped version instead
+        const double accel_decel_delta = std::round(std::min({ // important! it's MIN here not max!
+            fabs(target_max_extrusion_rate - line.volumetric_extrusion_rate_start),
+            fabs(target_max_extrusion_rate - line.volumetric_extrusion_rate_end),
+        }));
+
+        if (accel_decel_delta >= NON_TRIVIAL_RATE_DELTA) {
+            // we then have the target max feedrate when we reach target_max_extrusion_rate
+            const double target_max_feedrate = double(original_feedrate) * target_max_extrusion_rate / double(line.volumetric_extrusion_rate);
+            assert(target_max_feedrate <= double(original_feedrate));
+
+            // calculate the accel and deccel time & length
+            const double t_acc = (target_max_extrusion_rate - line.volumetric_extrusion_rate_start) / sp;
+            const double l_acc = t_acc * (target_max_feedrate + double(start_feedrate)) / 2;
+            const double t_dec = (target_max_extrusion_rate - line.volumetric_extrusion_rate_end) / sn;
+            const double l_dec = t_dec * (target_max_feedrate + double(end_feedrate)) / 2;
+
+            const double f_acc_end   = std::clamp(l_acc / l, 0.0, 1.0);
+            double       f_dec_start = std::clamp((l - l_dec) / l, 0.0, 1.0);
+            if (f_dec_start < f_acc_end)
+                f_dec_start = f_acc_end;
+            const float target_feedrate = float(target_max_feedrate);
+
+            // emit accel slope
+            emit_ramp(0.0, f_acc_end, start_feedrate, target_feedrate,
+                      target_max_extrusion_rate - double(line.volumetric_extrusion_rate_start), 0);
+            // emit the steady feed rate segment
+            emit_steady(f_acc_end, f_dec_start, target_feedrate);
+            // emit decel slope
+            emit_ramp(f_dec_start, 1.0, target_feedrate, end_feedrate,
+                      target_max_extrusion_rate - double(line.volumetric_extrusion_rate_end), 0);
+            return;
+        }
+    }
 single_slope_fallback:
-        bool accelerating = line.volumetric_extrusion_rate_start < line.volumetric_extrusion_rate_end;
-        float feed_avg = 0.5f * (line.pos_start[4] + line.pos_end[4]);
-        // Limiting volumetric extrusion rate slope for this segment.
-        float max_volumetric_extrusion_rate_slope = accelerating ? line.max_volumetric_extrusion_rate_slope_positive :
-                                                                   line.max_volumetric_extrusion_rate_slope_negative;
-        // Total time for the segment, corrected for the possibly lowered volumetric feed rate,
-        // if accelerating / decelerating over the complete segment.
-        float t_total = line.dist_xyz() / feed_avg;
-        // Time of the acceleration / deceleration part of the segment, if accelerating / decelerating
-        // with the maximum volumetric extrusion rate slope.
-        float t_acc    = std::fabs(line.volumetric_extrusion_rate_start - line.volumetric_extrusion_rate_end) / max_volumetric_extrusion_rate_slope;
-        float l_acc    = l;
-        float l_steady = 0.f;
-        if (t_acc < t_total) {
-            // One may achieve higher print speeds if part of the segment is not speed limited.
-            l_acc    = t_acc * feed_avg;
-            l_steady = l - l_acc;
-            if (l_steady < 0.5f * m_max_segment_length) {
-                l_acc    = l;
-                l_steady = 0.f;
-            } else
-                nSegments = size_t(ceil(l_acc / m_max_segment_length));
+    const bool accelerating = line.volumetric_extrusion_rate_start < line.volumetric_extrusion_rate_end;
+    const float feed_avg = 0.5f * (start_feedrate + end_feedrate);
+    // Limiting volumetric extrusion rate slope for this segment.
+    const float max_volumetric_extrusion_rate_slope = accelerating ? line.max_volumetric_extrusion_rate_slope_positive :
+                                                                    line.max_volumetric_extrusion_rate_slope_negative;
+    // Total time for the segment, corrected for the possibly lowered volumetric feed rate,
+    // if accelerating / decelerating over the complete segment.
+    const float t_total = float(l) / feed_avg;
+    // Time of the acceleration / deceleration part of the segment, if accelerating / decelerating
+    // with the maximum volumetric extrusion rate slope.
+    const float t_acc    = std::fabs(line.volumetric_extrusion_rate_start - line.volumetric_extrusion_rate_end) / max_volumetric_extrusion_rate_slope;
+    float l_acc    = float(l);
+    float l_steady = 0.f;
+    // A short segment selected for short-segment splitting is emitted as one equal-length
+    // ramp over its whole length (no steady sub-phase), so the requested n pieces are kept.
+    if (!short_split && t_acc < t_total) {
+        // One may achieve higher print speeds if part of the segment is not speed limited.
+        l_acc    = t_acc * feed_avg;
+        l_steady = float(l) - l_acc;
+        if (l_steady < 0.5f * m_max_segment_length) {
+            l_acc    = float(l);
+            l_steady = 0.f;
         }
-        float pos_start[5];
-        float pos_end[5];
-        float pos_end2[4];
-        memcpy(pos_start, line.pos_start, sizeof(float) * 5);
-        memcpy(pos_end, line.pos_end, sizeof(float) * 5);
-        if (l_steady > 0.f) {
-            // There will be a steady feed segment emitted.
-            if (accelerating) {
-                // Prepare the final steady feed rate segment.
-                memcpy(pos_end2, pos_end, sizeof(float)*4);
-                float t = l_acc / l;
-                for (int i = 0; i < 4; ++ i) {
-                    pos_end[i] = pos_start[i] + (pos_end[i] - pos_start[i]) * t;
-                    line.pos_provided[i] = true;
-                }
-            } else {
-                // Emit the steady feed rate segment.
-                float t = l_steady / l;
-                for (int i = 0; i < 4; ++ i) {
-                    line.pos_end[i] = pos_start[i] + (pos_end[i] - pos_start[i]) * t;
-                    line.pos_provided[i] = true;
-                }
-                push_line_to_output(line_idx, pos_start[4], comment);
-                comment = nullptr;
-
-                float new_pos_start_feedrate = pos_start[4];
-
-                memcpy(line.pos_start, line.pos_end, sizeof(float)*5);
-                memcpy(pos_start, line.pos_end, sizeof(float)*5);
-
-                line.pos_start[4] = new_pos_start_feedrate;
-                pos_start[4] = new_pos_start_feedrate;
-            }
-        }
-        // Split the segment into pieces.
-        for (size_t i = 1; i < nSegments; ++ i) {
-            float t = float(i) / float(nSegments);
-            for (size_t j = 0; j < 4; ++ j) {
-                line.pos_end[j] = pos_start[j] + (pos_end[j] - pos_start[j]) * t;
-                line.pos_provided[j] = true;
-            } 
-            // Interpolate the feed rate at the center of the segment.
-            push_line_to_output(line_idx, pos_start[4] + (pos_end[4] - pos_start[4]) * (float(i) - 0.5f) / float(nSegments), comment);
-            comment = nullptr;
-            memcpy(line.pos_start, line.pos_end, sizeof(float)*5);
-        }
-		if (l_steady > 0.f && accelerating) {
-            for (int i = 0; i < 4; ++ i) {
-                line.pos_end[i] = pos_end2[i];
-                line.pos_provided[i] = true;
-            }
-            push_line_to_output(line_idx, pos_end[4], comment);
+    }
+    const double rate_delta = std::fabs(double(line.volumetric_extrusion_rate_end) - double(line.volumetric_extrusion_rate_start));
+    if (l_steady > 0.f) {
+        // There will be a steady feed segment emitted.
+        const double f_steady = double(l_steady) / l;
+        if (accelerating) {
+            // Prepare the final steady feed rate segment.
+            emit_ramp(0.0, 1.0 - f_steady, start_feedrate, end_feedrate, rate_delta, 0);
+            emit_steady(1.0 - f_steady, 1.0, end_feedrate);
         } else {
-            for (int i = 0; i < 4; ++ i) {
-                line.pos_end[i] = pos_end[i];
-                line.pos_provided[i] = true;
-            }
-            push_line_to_output(line_idx, pos_end[4], comment);
+            // Emit the steady feed rate segment first, then the deceleration ramp.
+            emit_steady(0.0, f_steady, start_feedrate);
+            emit_ramp(f_steady, 1.0, start_feedrate, end_feedrate, rate_delta, 0);
         }
+    } else {
+        emit_ramp(0.0, 1.0, start_feedrate, end_feedrate, rate_delta, short_split ? nSegments : 0);
     }
 }
 
@@ -788,7 +1049,7 @@ void PressureEqualizer::adjust_volumetric_rate(const size_t first_line_idx, cons
             }
 
             if (line.adjustable_flow) {
-                float rate_start = sqrt(rate_end * rate_end + 2 * line.volumetric_extrusion_rate * line.dist_xyz() * rate_slope / line.feedrate());
+                float rate_start = sqrt(rate_end * rate_end + 2 * line.volumetric_extrusion_rate * line.path_length() * rate_slope / line.feedrate());
                 if (rate_start < line.volumetric_extrusion_rate_start) {
                     // Limit the volumetric extrusion rate at the start of this segment due to a segment
                     // of ExtrusionType iRole, which will be extruded in the future.
@@ -848,7 +1109,7 @@ void PressureEqualizer::adjust_volumetric_rate(const size_t first_line_idx, cons
             }
 
             if (line.adjustable_flow) {
-                float rate_end = sqrt(rate_start * rate_start + 2 * line.volumetric_extrusion_rate * line.dist_xyz() * rate_slope / line.feedrate());
+                float rate_end = sqrt(rate_start * rate_start + 2 * line.volumetric_extrusion_rate * line.path_length() * rate_slope / line.feedrate());
                 if (rate_end < line.volumetric_extrusion_rate_end) {
                     // Limit the volumetric extrusion rate at the start of this segment due to a segment
                     // of ExtrusionType iRole, which was extruded before.
@@ -910,7 +1171,7 @@ inline void PressureEqualizer::push_to_output(const char *text, const size_t len
 
 inline bool is_just_line_with_extrude_set_speed_tag(const std::string &line)
 {
-    if (line.empty() && !boost::starts_with(line, "G1 ") && !boost::ends_with(line, EXTRUDE_SET_SPEED_TAG))
+    if (!boost::starts_with(line, "G1 ") || !boost::contains(line, EXTRUDE_SET_SPEED_TAG))
         return false;
 
     const char       *p_line   = line.data() + 3;
@@ -954,11 +1215,28 @@ void PressureEqualizer::push_line_to_output(const size_t line_idx, float new_fee
         feedrate_formatter.emit_string(std::string(EXTERNAL_PERIMETER_TAG.data(), EXTERNAL_PERIMETER_TAG.length()));
     push_to_output(feedrate_formatter);
 
+    if (line.is_arc) {
+        // Arcs keep the configured precision for their endpoints and center offsets, and never
+        // carry an F word inside the speed block (the preceding G1 F line sets the rate).
+        GCodeG2G3Formatter extrusion_formatter(line.arc_ccw, high_precision);
+        extrusion_formatter.emit_axis('X', double(line.pos_end[0]), GCodeFormatter::xyz_digits(high_precision));
+        extrusion_formatter.emit_axis('Y', double(line.pos_end[1]), GCodeFormatter::xyz_digits(high_precision));
+        if (line.pos_provided[2])
+            extrusion_formatter.emit_axis('Z', double(line.pos_end[2]), GCodeFormatter::xyz_digits(high_precision));
+        extrusion_formatter.emit_axis('I', double(line.arc_center[0]) - double(line.pos_start[0]), GCodeFormatter::xyz_digits(high_precision));
+        extrusion_formatter.emit_axis('J', double(line.arc_center[1]) - double(line.pos_start[1]), GCodeFormatter::xyz_digits(high_precision));
+        extrusion_formatter.emit_e(m_use_relative_e_distances ? (line.e_end - line.e_start) : line.e_end);
+        if (comment != nullptr)
+            extrusion_formatter.emit_string(std::string(comment));
+        push_to_output(extrusion_formatter.string(), false);
+        return;
+    }
+
     GCodeG1Formatter extrusion_formatter(high_precision);
     for (size_t axis_idx = 0; axis_idx < 3; ++axis_idx)
         if (line.pos_provided[axis_idx])
             extrusion_formatter.emit_axis(char('X' + axis_idx), line.pos_end[axis_idx], GCodeFormatter::xyz_digits(high_precision));
-    extrusion_formatter.emit_e(m_use_relative_e_distances ? (line.pos_end[3] - line.pos_start[3]) : line.pos_end[3]);
+    extrusion_formatter.emit_e(m_use_relative_e_distances ? (line.e_end - line.e_start) : line.e_end);
 
     if (comment != nullptr)
         extrusion_formatter.emit_string(std::string(comment));
