@@ -2756,6 +2756,14 @@ void PerimeterGenerator::process_no_bridge(Surfaces& all_surfaces, coord_t perim
                             unsupported_filtered,
                             stInternal);
 
+                        // ORCA: these counterbore bridge strips are cut out of `last` before the
+                        // perimeter-derived external bridge boundary is offset from it, so they
+                        // would fall outside that boundary and be clipped away before bridge
+                        // detection. They are bridge area by construction, so publish them to
+                        // the external bridge boundary as well; the ordinary infill overlap
+                        // isolation of the boundary stays untouched.
+                        append(*this->external_bridge_fill, unsupported_filtered);
+
                         // store the results
                         last = diff_ex(last, unsupported_filtered, ApplySafetyOffset::Yes);
                         //remove "thin air" polygons (note: it assumes that all polygons below will be extruded)
