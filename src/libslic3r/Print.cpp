@@ -573,6 +573,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "gcode_label_objects", 
         "exclude_object",
         "exclude_object_tolerance",
+        "gcode_overhangs",
         "support_material_interface_fan_speed",
         "internal_bridge_fan_speed", // ORCA: Add support for separate internal bridge fan speed control
         "external_bridge_fan_speed", // ORCA: separate external bridge fan speed, G-code export only
@@ -6497,6 +6498,9 @@ void Print::reload_gcode_moves(GCodeProcessorResult* result) const
     // accumulator that stood in for it has nothing left to stand in for.
     result->preview_payload_skipped = false;
     result->preview_statistics.clear();
+    // The moves' profile ids index the edited file's line profiles, and the script may have removed the metadata.
+    result->overhang_line_profiles = std::move(reloaded.overhang_line_profiles);
+    result->has_overhang_metadata  = reloaded.has_overhang_metadata;
 }
 
 int Print::object_skirt_loops(const Polygon *hull) const
