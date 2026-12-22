@@ -6955,7 +6955,7 @@ void PrintConfigDef::init_fff_params()
                      "For slower printers without pressure advance, the value should be set much lower. "
                      "A value of 10-15 mm³/s² is a good starting point for direct drive extruders and 5-10 mm³/s² for Bowden style.\n\n"
                      "This feature is known as Pressure Equalizer in Prusa slicer.\n\n"
-                     "Note: this parameter disables arc fitting.");
+                     "Note: this parameter can be used together with arc fitting. Arcs that need smoothing are split into sub-arcs.");
     def->sidetext = L(u8"mm³/s²");	// cubic millimeters per second per second, CIS languages need translation
     def->min = 0;
     def->mode = comAdvanced;
@@ -6979,6 +6979,19 @@ void PrintConfigDef::init_fff_params()
                      "overhangs without impacting the print speed of features that will not be visible to the user.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("extrusion_rate_smoothing_min_segment_length", coFloat);
+    def->label = L("Minimum smoothing segment length");
+    def->tooltip = L("When extrusion rate smoothing is enabled, a short segment whose extrusion rate needs to be adjusted "
+                     "is subdivided into smaller pieces no shorter than this length. "
+                     "Lower values allow a smoother extrusion rate transition, but produce more G-code instructions and shorter move blocks.\n\n"
+                     "Allowed values: 0.05-1\n\n"
+                     "This setting is only used when the maximum volumetric extrusion rate slope is above zero.");
+    def->min = 0.05;
+    def->max = 1.0;
+    def->sidetext = L("mm"); // millimeters, CIS languages need translation
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.2));
 
 
     def = this->add("fan_min_speed", coFloats);

@@ -8827,6 +8827,11 @@ void GCode::append_full_config(const Print &print, std::string &str)
         // legacy "0 = use equivalent walls" semantics. Accepted for the same reason the keys above accept it:
         // keeping the config dump byte-identical matters more than a lossy round-trip of a brand-new key.
         "enable_bridge_pressure_advance"sv,
+        // extrusion_rate_smoothing_min_segment_length is a newly-registered process option that is only
+        // read when extrusion rate smoothing is enabled (max_volumetric_extrusion_rate_slope > 0).
+        // Excluding it from the config block keeps the config dump byte-identical for every shipping
+        // preset; the key is read at slice time from the print config and never parsed back from the dump.
+        "extrusion_rate_smoothing_min_segment_length"sv,
         // farthest_point_timelapse is a newly-registered printer key (corexy-only timelapse refinement).
         // Excluding it from the config block keeps the config-dump byte-identical for the whole shipping
         // fleet — otherwise every printer's dump would gain a `= 0` line vs the previous baseline, and
