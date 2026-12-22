@@ -5792,10 +5792,11 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::o
     const bool new_profile = m_overhang_profile_samples != 0;
     GCodeProcessorResult::OverhangRuns profile = take_overhang_profile(line, ETags::Overhang_Line);
     Vec3f start = Vec3f::Zero();
-    if (!profile.empty())
-        // The pass may keep no move list (see materialize_moves()); last_stored_position()
-        // reads the same vertex from either the list or the held last move.
-        start = last_stored_position();
+    if (!profile.empty() && !m_result.moves.empty())
+        start = m_result.moves.back().position;
+    else if (!profile.empty() && !materialize_moves())
+        // A pass that keeps no move list holds the latest vertex in m_last_move instead.
+        start = m_last_move.position;
     std::array<std::optional<double>, 4> g1_axes = { std::nullopt, std::nullopt, std::nullopt, std::nullopt };
     if (line.has_x()) g1_axes[X] = (double)line.x();
     if (line.has_y()) g1_axes[Y] = (double)line.y();
@@ -5818,10 +5819,12 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::o
     if (!new_profile && !line.has_x() && !line.has_y() && !line.has_z() && !line.has_e())
         return;
     // A piece in a role the metadata does not measure ends the split line instead of extending it.
+    GCodeProcessorResult::MoveVertex *move = !m_result.moves.empty() && line.cmd() == "G1" && m_result.moves.back().gcode_id == m_line_id &&
+        m_result.moves.back().type == EMoveType::Extrude && measures_overhang(m_extrusion_role) ? &m_result.moves.back() : nullptr;
     // A pass that keeps no move list holds the latest vertex in m_last_move instead.
-    GCodeProcessorResult::MoveVertex *last = materialize_moves() && !m_result.moves.empty() ? &m_result.moves.back() : &m_last_move;
-    GCodeProcessorResult::MoveVertex *move = line.cmd() == "G1" && last->gcode_id == m_line_id &&
-        last->type == EMoveType::Extrude && measures_overhang(m_extrusion_role) ? last : nullptr;
+    if (move == nullptr && !materialize_moves() && line.cmd() == "G1" && m_last_move.gcode_id == m_line_id &&
+        m_last_move.type == EMoveType::Extrude && measures_overhang(m_extrusion_role))
+        move = &m_last_move;
     const unsigned int open_profile = std::exchange(m_open_overhang_line_profile, 0);
     if (move == nullptr)
         return;
@@ -6421,8 +6424,11 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
 
     // store move
     store_move_vertex(type);
-    // A pass that keeps no move list holds the latest vertex in m_last_move.
-    (materialize_moves() && !m_result.moves.empty() ? m_result.moves.back() : m_last_move).overhang_width_ratio = overhang_width_ratio;
+    if (materialize_moves() && !m_result.moves.empty())
+        m_result.moves.back().overhang_width_ratio = overhang_width_ratio;
+    else
+        // A pass that keeps no move list holds the latest vertex in m_last_move.
+        m_last_move.overhang_width_ratio = overhang_width_ratio;
 }
 
 void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
@@ -7027,8 +7033,12 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
               m_smooth_arc->first_chord = false;
           m_overhang_percentage = fallback;
           // The profile is overhang metadata once it colours an extrusion of this arc that the result keeps.
-          const GCodeProcessorResult::MoveVertex &kept = materialize_moves() && !m_result.moves.empty() ? m_result.moves.back() : m_last_move;
-          if (!overhang_profile.empty() && kept.gcode_id == m_line_id && kept.type == EMoveType::Extrude)
+          if (!overhang_profile.empty() && !m_result.moves.empty() && m_result.moves.back().gcode_id == m_line_id &&
+              m_result.moves.back().type == EMoveType::Extrude)
+              m_result.has_overhang_metadata = true;
+          else if (!overhang_profile.empty() && !materialize_moves() && m_last_move.gcode_id == m_line_id &&
+              m_last_move.type == EMoveType::Extrude)
+              // A pass that keeps no move list holds the latest vertex in m_last_move.
               m_result.has_overhang_metadata = true;
     };
 
