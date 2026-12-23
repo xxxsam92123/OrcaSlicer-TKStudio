@@ -34,6 +34,11 @@ static float get_step_size(const ColorRange& color_range)
     {
         return (range[0] != 0.0f) ? std::log(range[1] / range[0]) / (static_cast<float>(palette.size()) - 1.0f) : 0.0f;
     }
+    // Orca: A one-unit shift retains zero while giving small overhang values more color resolution.
+    case EColorRangeType::LogarithmicWithZero:
+    {
+        return (std::log1p(range[1]) - std::log1p(range[0])) / (static_cast<float>(palette.size()) - 1.0f);
+    }
     }
 }
 
@@ -46,6 +51,12 @@ ColorRange::ColorRange(EColorRangeType type)
 EColorRangeType ColorRange::get_type() const
 {
     return m_type;
+}
+
+// Orca: Both color interpolation and legend stops consult this type, keeping their transforms in sync.
+void ColorRange::set_type(EColorRangeType type)
+{
+    m_type = type;
 }
 
 const Palette& ColorRange::get_palette() const
@@ -70,6 +81,9 @@ Color ColorRange::get_color_at(float value) const
             if (m_range[0] != 0.0f)
                 global_t = std::log(value / m_range[0]) / step;
         }
+        // Orca: Map zero-inclusive overhang ranges with the same log1p transform used for legend stops.
+        else if (m_type == EColorRangeType::LogarithmicWithZero)
+            global_t = (std::log1p(value) - std::log1p(m_range[0])) / step;
         else
             global_t = (value - m_range[0]) / step;
     }
@@ -91,15 +105,18 @@ const std::array<float, 2>& ColorRange::get_range() const
 
 std::vector<float> ColorRange::get_values() const
 {
-    if (!m_values.empty() && m_values.size() <= MAX_VALUES) {
-        // The values the data really used, as long as they still fit in a readable legend.
-        return m_values;
-    }
-
-    // Fallback for data with no values at all, or with more distinct values than a legend can
-    // list: evenly spaced samples of the detected range.
     std::vector<float> ret;
-    {
+
+    if (m_values.size() == 1) {
+        // single item use case
+        ret.emplace_back(m_range[0]);
+    }
+    else if (m_values.size() == 2) {
+        // two items use case
+        ret.emplace_back(m_range[0]);
+        ret.emplace_back(m_range[1]);
+    }
+    else {
         const float step_size = get_step_size(*this);
         for (size_t i = 0; i < m_palette.size(); ++i) {
             float value = 0.0f;
@@ -108,12 +125,30 @@ std::vector<float> ColorRange::get_values() const
             default:
             case EColorRangeType::Linear:      { value = m_range[0] + static_cast<float>(i) * step_size; break; }
             case EColorRangeType::Logarithmic: { value = ::exp(::log(m_range[0]) + static_cast<float>(i) * step_size);  break; }
+            // Orca: Undo log1p for labels in physical units; keep endpoints exact despite floating-point rounding.
+            case EColorRangeType::LogarithmicWithZero:
+            {
+                value = i == 0 ? m_range[0] : i == m_palette.size() - 1 ? m_range[1] :
+                    std::expm1(std::log1p(m_range[0]) + static_cast<float>(i) * step_size);
+                break;
+            }
             }
             ret.emplace_back(value);
         }
     }
 
     return ret;
+}
+
+std::vector<float> ColorRange::get_used_values() const
+{
+    // Orca: the legend's view of the range: the distinct values the data really used, in
+    // increasing order, as long as they still fit in a readable legend. An empty result tells
+    // the caller to fall back to get_values(), which keeps the upstream stop contract.
+    if (!m_values.empty() && m_values.size() <= MAX_VALUES)
+        return m_values;
+
+    return {};
 }
 
 size_t ColorRange::size_in_bytes_cpu() const
@@ -126,7 +161,8 @@ size_t ColorRange::size_in_bytes_cpu() const
 void ColorRange::update(float value)
 {
     // Keep the distinct values, but stop collecting once a legend listing them would be
-    // unreadable: get_values() then falls back to evenly spaced samples of the range.
+    // unreadable: get_used_values() then reports none and the legend falls back to the
+    // evenly spaced stops of get_values().
     if (m_values.size() <= MAX_VALUES) {
         const auto it = std::lower_bound(m_values.begin(), m_values.end(), value);
         if (it == m_values.end() || *it != value)

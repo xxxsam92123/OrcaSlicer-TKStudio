@@ -39,6 +39,8 @@ public:
     // Return the type of this ColorRange.
     //
     EColorRangeType get_type() const;
+    // Orca: Switch scale without discarding the detected range or a caller's custom palette.
+    void set_type(EColorRangeType type);
     //
     // Return the palette used by this ColorRange.
     // Default is DEFAULT_RANGES_COLORS
@@ -62,14 +64,21 @@ public:
     //
     const std::array<float, 2>& get_range() const;
     //
-    // Return the values detected while setting up this ColorRange, in increasing order, so that a
-    // legend built from them names the values the data really used (temperatures, speeds, ...)
-    // instead of evenly spaced samples of [min, max] that the print never used.
-    // The size of the returned vector is the number of distinct values detected, up to MAX_VALUES.
-    // Past that, and when no value was detected at all, it is get_palette().size() evenly spaced
-    // samples of the range instead.
+    // Return the values corresponding to the detected color bins of this ColorRange.
+    // The size of the returned vector can be:
+    // 1                    - If only one value was detected while setting up this ColorRange.
+    // 2                    - If only two values were detected while setting up this ColorRange.
+    // get_palette().size() - If more than two distinct values were detected while setting up this ColorRange.
     //
     std::vector<float> get_values() const;
+    // Orca: The values the data really used, in increasing order, so that a legend built from them
+    // names the temperatures, speeds, ... the print really used instead of evenly spaced samples
+    // of [min, max]. Returns an empty vector when no value was detected, or when more than
+    // MAX_VALUES distinct values were seen, meaning the caller should fall back to get_values().
+    // get_values() itself keeps the upstream contract above (1, 2 or palette-sized stops), which
+    // the colour interpolation and the upstream tests rely on.
+    //
+    std::vector<float> get_used_values() const;
     //
     // Return the size of the palette, in bytes
     //
@@ -92,7 +101,7 @@ private:
     // The distinct values passed to update(), in increasing order. Callers pass already binned
     // values, so these are the values the data really used. Collection stops once more than
     // MAX_VALUES distinct values have been seen: past that a legend listing them would be
-    // unreadable, and get_values() falls back to evenly spaced samples of the range.
+    // unreadable, and get_used_values() reports none so callers fall back to get_values().
     //
     std::vector<float> m_values;
     //
