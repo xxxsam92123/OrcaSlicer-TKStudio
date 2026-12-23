@@ -105,15 +105,18 @@ const std::array<float, 2>& ColorRange::get_range() const
 
 std::vector<float> ColorRange::get_values() const
 {
-    if (!m_values.empty() && m_values.size() <= MAX_VALUES) {
-        // The values the data really used, as long as they still fit in a readable legend.
-        return m_values;
-    }
-
-    // Fallback for data with no values at all, or with more distinct values than a legend can
-    // list: evenly spaced samples of the detected range.
     std::vector<float> ret;
-    {
+
+    if (m_values.size() == 1) {
+        // single item use case
+        ret.emplace_back(m_range[0]);
+    }
+    else if (m_values.size() == 2) {
+        // two items use case
+        ret.emplace_back(m_range[0]);
+        ret.emplace_back(m_range[1]);
+    }
+    else {
         const float step_size = get_step_size(*this);
         for (size_t i = 0; i < m_palette.size(); ++i) {
             float value = 0.0f;
@@ -137,6 +140,17 @@ std::vector<float> ColorRange::get_values() const
     return ret;
 }
 
+std::vector<float> ColorRange::get_used_values() const
+{
+    // Orca: the legend's view of the range: the distinct values the data really used, in
+    // increasing order, as long as they still fit in a readable legend. An empty result tells
+    // the caller to fall back to get_values(), which keeps the upstream stop contract.
+    if (!m_values.empty() && m_values.size() <= MAX_VALUES)
+        return m_values;
+
+    return {};
+}
+
 size_t ColorRange::size_in_bytes_cpu() const
 {
     size_t ret = STDVEC_MEMSIZE(m_palette, Color);
@@ -147,7 +161,8 @@ size_t ColorRange::size_in_bytes_cpu() const
 void ColorRange::update(float value)
 {
     // Keep the distinct values, but stop collecting once a legend listing them would be
-    // unreadable: get_values() then falls back to evenly spaced samples of the range.
+    // unreadable: get_used_values() then reports none and the legend falls back to the
+    // evenly spaced stops of get_values().
     if (m_values.size() <= MAX_VALUES) {
         const auto it = std::lower_bound(m_values.begin(), m_values.end(), value);
         if (it == m_values.end() || *it != value)

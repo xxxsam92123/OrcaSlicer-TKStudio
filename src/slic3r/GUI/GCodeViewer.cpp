@@ -3023,7 +3023,8 @@ void GCodeViewer::update_sequential_view_current(unsigned int first, unsigned in
             }
 
             std::vector<std::pair<float, ColorRGBA>> levels;
-            const std::vector<float> values = color_range.get_values();
+            const std::vector<float> used = color_range.get_used_values();
+            const std::vector<float> values = used.empty() ? color_range.get_values() : used;
             for (float value : values) {
                 levels.push_back(std::make_pair(value, libvgcode::convert(color_range.get_color_at(value))));
                 levels.back().second.a(0.5f);
@@ -5060,12 +5061,15 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             char buf[1024];
             ::sprintf(buf, "%.*f", decimals, value);
             // Paint the swatch with the color the view uses for that value, so the legend matches
-            // the toolpaths. ColorRange::get_values() returns the values the data really used, not
-            // one entry per palette color, so the palette index is not a value index.
+            // the toolpaths. ColorRange::get_used_values() returns the values the data really used,
+            // not one entry per palette color, so the palette index is not a value index.
             append_item(EItemType::Rect, libvgcode::convert(range.get_color_at(value)), { { buf , 0} });
         };
 
-        const std::vector<float> values = range.get_values();
+        // Orca: prefer the values the data really used, falling back to the upstream stops when
+        // the range has none or too many distinct values to list.
+        const std::vector<float> used = range.get_used_values();
+        const std::vector<float> values = used.empty() ? range.get_values() : used;
         for (int i = static_cast<int>(values.size()) - 1; i >= 0; --i)
             append_range_item(values[i], decimals);
     };
