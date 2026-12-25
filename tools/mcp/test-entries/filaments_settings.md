@@ -201,7 +201,7 @@ dirty is `B | B* | 9 | #111111 | 0`. The matrix of one slot has nothing to recal
 | 1 | clean | pick `X` | `X \| X \| 4 \| #FFF8E7 \| 0` | no dialog opened |
 | 2 | clean | tool `X` | as 1 | reply `selected` `X`, and no `shown`, `discarded` or `modified` |
 | 3 | clean | api `X` | as 1 | nothing raised; commit `{target_name: X, selection_changed: true, slot_assignment_changed: true, shared_slots: [1], keys: [], dirty: false}` |
-| 4 | dirty | pick `X`, answered Transfer | `X \| X* \| 9 \| #FFF8E7 \| 0` | the click replies `blocked_by_dialog`; `dialogs()` is the prompt alone, its buttons including Transfer, Discard and Save |
+| 4 | dirty | pick `X`, answered Transfer | `X \| X* \| 9 \| #FFF8E7 \| 0` | the click replies `blocked_by_dialog`; `dialogs()` is the prompt alone, its buttons including Transfer and Discard and not Save |
 | 5 | dirty | pick `X`, answered Discard | `X \| X \| 4 \| #FFF8E7 \| 0` | the prompt as in 4 |
 | 6 | dirty | pick `X`, answered cancel | `B \| B* \| 9 \| #FFF8E7 \| 0` | the prompt as in 4; the slot and the tab are as at the start, but the colour is `X`'s (see To settle) |
 | 7 | dirty | tool `X`, `preset_changes: "transfer"` | as 4 | no dialog opened; reply `selected` `X`, `modified` `{filament: {name: X, keys: [slow_down_layer_time]}}`, no `discarded` |
@@ -224,7 +224,7 @@ or the api, run the code of the PLA scenario's rows 1 to 3, 10 and 13 with anoth
 
 | # | Step | State after | Also checked |
 |---|---|---|---|
-| 1 | pick `A`, answered Discard | `A \| A \| 12 \| #111111 \| 0` | `dialogs()` is the prompt alone, its buttons including Discard and Save and not Transfer |
+| 1 | pick `A`, answered Discard | `A \| A \| 12 \| #111111 \| 0` | `dialogs()` is the prompt alone, its buttons including Discard, and not Transfer or Save |
 | 2 | pick `A`, answered cancel | `B \| B* \| 9 \| #111111 \| 0` | the prompt as in 1 |
 | 3 | tool `A`, `preset_changes: "transfer"` | as 2 | refused, `transfer_not_offered`, before any dialog opened |
 | 4 | tool `A`, `preset_changes: "discard"` | as 1 | no dialog opened; reply `selected` `A`, `discarded` `{filament: {name: B, keys: [slow_down_layer_time]}}` |
@@ -289,7 +289,7 @@ tab edits. Rows 8 and 9 start from `arrange([B, M, B], dirty)`: `B M B | B* | 9,
 | 2 | tool `X` | as 1 | reply `selected` `X`, `modified` `{filament: {name: B, keys: [slow_down_layer_time]}}`, no `discarded` |
 | 3 | tool `X`, `preset_changes: "transfer"` | as 1 | not refused; the reply as in 2 |
 | 4 | tool `X`, `preset_changes: "discard"` | as 1 | the reply as in 2: nothing is discarded |
-| 5 | api `X`, answered Transfer | `B X B \| X* \| 4,9,4 \| cX \| R2` | the call replies `blocked_by_dialog`, the prompt's buttons including Transfer and Discard; commit `{target_name: X, selection_changed: true, slot_assignment_changed: true, shared_slots: [2], keys: [], dirty: true}` |
+| 5 | api `X`, answered Transfer | `B X B \| X* \| 4,9,4 \| cX \| R2` | the call replies `blocked_by_dialog`, the prompt's buttons including Transfer and Discard and not Save; commit `{target_name: X, selection_changed: true, slot_assignment_changed: true, shared_slots: [2], keys: [], dirty: true}` |
 | 6 | api `X`, answered Discard | `B X B \| X \| 4,4,4 \| cX \| R2` | the prompt as in 5; commit as in 5 but `dirty: false` |
 | 7 | api `X`, answered cancel | `B B B \| B* \| 9,9,9 \| c3 \| S3` | the prompt as in 5; raised `RuntimeError` "Switching the edited filament preset to "FilAr PLA Blanco Calido" for filament slot 2 was canceled; neither the slot assignment nor any setting was changed" |
 | 8 | api `begin_update(2).commit()`, answered cancel | `B M B \| B* \| 9,4,9 \| c3 \| S3` | the prompt as in 5; raised `RuntimeError` "Switching the edited filament preset to "Generic PLA Matte @System" for filament slot 2 was canceled; neither the slot assignment nor any setting was changed" |
@@ -511,8 +511,8 @@ From the mixed start, `filament_add_mixed {components: [1, 2], ratios: [50, 50]}
 - `Sup` is exact: 230 into a support filament and `max(<colour volume>, 700)` out of it
   (`Sidebar::auto_calc_flushing_volumes_internal()`); from `#222222` to `#111111` or `#333333` the colour volume, with the
   Klipper printer's minimum of 0, stays far under 700.
-- The prompt's buttons are checked as "including" Transfer, Discard and Save (the dialog also lays out other labelled
-  controls), and "not including" Transfer for `A`.
+- The prompt's buttons are checked as "including" Transfer and Discard and "not including" Save (the dialog also lays
+  out other labelled controls), and "not including" Transfer for `A`.
 - The purges in the print (project, rows 13 to 15). The Klipper printer has `single_extruder_multi_material` and
   `purge_in_prime_tower` on, so the purge of a filament change is `flush_volumes_matrix[from][to]` times
   `flush_multiplier`, which the incoming filament extrudes into the prime tower (`Print::_make_wipe_tower()`,
@@ -545,7 +545,6 @@ From the mixed start, `filament_add_mixed {components: [1, 2], ratios: [50, 50]}
 - The rows the matrices leave out (one slot with `A`; Auto-flush by the pick and the api beyond `All` with `X`): each
   reaches the code of a row kept, as their scenarios say. A route that later takes a branch of its own behind
   `filament_preset_picked()` is caught only by the rows that run that route.
-- The prompt's Save button: saving the edits as a new preset is `test_presets`'s.
 - Whether an assignment takes an undo step: a preset change is not in the project's undo history (as `settings_set`
   says of a preset's), and the snapshots can be read only from the app's log.
 - The values of `R2`, `<a>`, `<b>` and `<c>`, beyond the properties above.
