@@ -109,6 +109,17 @@ void generate_support_toolpaths(
 	const SupportGeneratorLayersPtr   	&interface_layers,
     const SupportGeneratorLayersPtr   	&base_interface_layers);
 
+// Fragment and re-chain the toolpaths produced for one support layer so that the parts that overlap
+// another support layer in Z are extruded thinner (the over-extrusion mitigation of
+// generate_support_toolpaths()). Path runs are re-fragmented, collections are recursed into in place and
+// the list order and the entity ownership are preserved. Exposed for the fff_print regression that pins
+// the modulation of a toolpath list holding nested ExtrusionEntityCollection islands; the generator is the
+// only production caller.
+void modulate_extrusion_by_overlapping_layers(
+    ExtrusionEntitiesPtr               &extrusions_in_out,
+    const SupportGeneratorLayer        &this_layer,
+    const SupportGeneratorLayersPtr    &overlapping_layers);
+
 // Iron the support interface surface that touches the model: fill polys_to_iron with the support ironing
 // pattern and append the paths to dst as ironing extrusions.
 // Used by both the organic and the normal tree support, so that they iron the same way.
