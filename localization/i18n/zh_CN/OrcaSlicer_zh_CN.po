@@ -14518,6 +14518,22 @@ msgstr ""
 "\n"
 "您可以保存或放弃已修改的预设值，或选择将已修改的值迁移到新预设。"
 
+# AI Translated
+msgid ""
+"\n"
+"You can discard the preset values you have modified."
+msgstr ""
+"\n"
+"您可以放弃已修改的预设值。"
+
+# AI Translated
+msgid ""
+"\n"
+"You can discard the preset values you have modified, or choose to transfer the values you have modified to the new preset."
+msgstr ""
+"\n"
+"您可以放弃已修改的预设值，或选择将已修改的值迁移到新预设。"
+
 msgid "You have previously modified your settings."
 msgstr "您已经修改了预设参数。"
 
