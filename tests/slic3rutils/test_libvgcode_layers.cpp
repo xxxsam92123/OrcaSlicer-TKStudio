@@ -335,58 +335,80 @@ Layers layers_of(const std::vector<std::pair<uint32_t, EMoveType>>& moves)
 
 } // namespace
 
-// A pause added at a layer, where the user may swap the filament by hand, with no tool change after it.
-TEST_CASE("A pause or custom G-code between extrusions of one tool leaves the color of its layer unknown", "[Libvgcode]")
+// A custom G-code added at a layer, where the user may swap the filament by hand, with no tool change after it.
+TEST_CASE("A custom G-code between extrusions of one tool leaves the color of its layer unknown", "[Libvgcode]")
 {
-    const EMoveType option = GENERATE(EMoveType::PausePrint, EMoveType::CustomGCode);
     const EMoveType next = GENERATE(EMoveType::Travel, EMoveType::Retract, EMoveType::Unretract, EMoveType::Extrude);
-    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, option }, { 0, next }, { 0, EMoveType::Extrude } });
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::CustomGCode }, { 0, next }, { 0, EMoveType::Extrude } });
     CHECK(layers.layer_contains_colorprint_options(0));
 }
 
-// The processor stores the pause of a filament change G-code just before the next extrusion, after the tool change.
-TEST_CASE("A pause or custom G-code stored after its tool change keeps the layer's colors", "[Libvgcode]")
+// A pause only stops the print; the slicer still assigns the filament and resuming continues on the same spool.
+TEST_CASE("A pause between extrusions keeps its layer's filament colors", "[Libvgcode]")
 {
-    const EMoveType option = GENERATE(EMoveType::PausePrint, EMoveType::CustomGCode);
-    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::ToolChange }, { 0, EMoveType::Travel },
-                                      { 0, EMoveType::Unretract }, { 0, option }, { 0, EMoveType::Extrude } });
+    const EMoveType next = GENERATE(EMoveType::Travel, EMoveType::Retract, EMoveType::Unretract, EMoveType::Extrude);
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::PausePrint }, { 0, next }, { 0, EMoveType::Extrude } });
     CHECK_FALSE(layers.layer_contains_colorprint_options(0));
 }
 
-TEST_CASE("A pause or custom G-code before a tool change keeps the layer's colors", "[Libvgcode]")
+// The processor stores the custom G-code of a filament change just before the next extrusion, after the tool change.
+TEST_CASE("A custom G-code stored after its tool change keeps the layer's colors", "[Libvgcode]")
 {
-    const EMoveType option = GENERATE(EMoveType::PausePrint, EMoveType::CustomGCode);
-    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, option }, { 0, EMoveType::Travel }, { 0, EMoveType::ToolChange },
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::ToolChange }, { 0, EMoveType::Travel },
+                                      { 0, EMoveType::Unretract }, { 0, EMoveType::CustomGCode }, { 0, EMoveType::Extrude } });
+    CHECK_FALSE(layers.layer_contains_colorprint_options(0));
+}
+
+TEST_CASE("A custom G-code before a tool change keeps the layer's colors", "[Libvgcode]")
+{
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::CustomGCode }, { 0, EMoveType::Travel }, { 0, EMoveType::ToolChange },
                                       { 0, EMoveType::Extrude } });
     CHECK_FALSE(layers.layer_contains_colorprint_options(0));
 }
 
 // The start G-code loads the first filament with the filament change G-code.
-TEST_CASE("A pause with the first tool change before the first extrusion keeps the layer's colors", "[Libvgcode]")
+TEST_CASE("A custom G-code with the first tool change before the first extrusion keeps the layer's colors", "[Libvgcode]")
 {
-    const Layers layers = layers_of({ { 0, EMoveType::ToolChange }, { 0, EMoveType::Travel }, { 0, EMoveType::PausePrint },
+    const Layers layers = layers_of({ { 0, EMoveType::ToolChange }, { 0, EMoveType::Travel }, { 0, EMoveType::CustomGCode },
                                       { 0, EMoveType::Extrude } });
     CHECK_FALSE(layers.layer_contains_colorprint_options(0));
 }
 
-TEST_CASE("A pause at the end of a layer is part of the tool change that opens the next one", "[Libvgcode]")
+TEST_CASE("A custom G-code at the end of a layer is part of the tool change that opens the next one", "[Libvgcode]")
 {
-    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::PausePrint }, { 1, EMoveType::ToolChange },
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::CustomGCode }, { 1, EMoveType::ToolChange },
                                       { 1, EMoveType::Extrude } });
     CHECK_FALSE(layers.layer_contains_colorprint_options(0));
     CHECK_FALSE(layers.layer_contains_colorprint_options(1));
 }
 
-TEST_CASE("A tool change before the extrusion that precedes a pause is not part of it", "[Libvgcode]")
+TEST_CASE("A tool change before the extrusion that precedes a custom G-code is not part of it", "[Libvgcode]")
 {
-    const Layers layers = layers_of({ { 0, EMoveType::ToolChange }, { 0, EMoveType::Extrude }, { 0, EMoveType::PausePrint },
+    const Layers layers = layers_of({ { 0, EMoveType::ToolChange }, { 0, EMoveType::Extrude }, { 0, EMoveType::CustomGCode },
                                       { 0, EMoveType::Extrude } });
     CHECK(layers.layer_contains_colorprint_options(0));
 }
 
-TEST_CASE("Of two pauses on a layer only the one at a tool change is part of it", "[Libvgcode]")
+TEST_CASE("Of two custom G-codes on a layer only the one at a tool change is part of it", "[Libvgcode]")
 {
-    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::PausePrint }, { 0, EMoveType::Extrude },
-                                      { 0, EMoveType::PausePrint }, { 0, EMoveType::ToolChange }, { 0, EMoveType::Extrude } });
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::CustomGCode }, { 0, EMoveType::Extrude },
+                                      { 0, EMoveType::CustomGCode }, { 0, EMoveType::ToolChange }, { 0, EMoveType::Extrude } });
     CHECK(layers.layer_contains_colorprint_options(0));
+}
+
+TEST_CASE("A pause beside a tool change keeps its layer's filament colors", "[Libvgcode]")
+{
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 0, EMoveType::PausePrint }, { 0, EMoveType::Travel },
+                                      { 0, EMoveType::ToolChange }, { 0, EMoveType::Extrude } });
+    CHECK_FALSE(layers.layer_contains_colorprint_options(0));
+}
+
+// A pause added on a layer after the layer below's last extrusion: the layer opens with travels and the pause,
+// with no tool change after it, and keeps the filament the slicer assigned.
+TEST_CASE("A pause at the start of a layer without a tool change keeps its layer's filament colors", "[Libvgcode]")
+{
+    const Layers layers = layers_of({ { 0, EMoveType::Extrude }, { 1, EMoveType::Travel }, { 1, EMoveType::PausePrint },
+                                      { 1, EMoveType::Travel }, { 1, EMoveType::Unretract }, { 1, EMoveType::Extrude } });
+    CHECK_FALSE(layers.layer_contains_colorprint_options(0));
+    CHECK_FALSE(layers.layer_contains_colorprint_options(1));
 }
