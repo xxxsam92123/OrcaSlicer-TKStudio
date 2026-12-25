@@ -10689,11 +10689,14 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                  m_config.overhang_fan_speed_2_4.get_at(fan_filament_id) >= 0 ||
                  m_config.overhang_fan_speed_3_4.get_at(fan_filament_id) >= 0 ||
                  m_config.overhang_fan_speed_4_4.get_at(fan_filament_id) >= 0);
-            if (tiered_overhang_fan && path.role() != erBridgeInfill)
+            if (tiered_overhang_fan && path.role() != erBridgeInfill && !new_points.empty()) {
+                // No move starts at the last point, so its tier does not count.
+                const auto last_point = std::prev(new_points.end());
                 requires_segmented_extrusion = requires_segmented_extrusion ||
-                    std::adjacent_find(new_points.begin(), new_points.end(), [](const ProcessedPoint &a, const ProcessedPoint &b) {
+                    std::adjacent_find(new_points.begin(), last_point, [](const ProcessedPoint &a, const ProcessedPoint &b) {
                         return overhang_fan_tier(a.overlap) != overhang_fan_tier(b.overlap);
-                    }) != new_points.end();
+                    }) != last_point;
+            }
     }
 
     // Orca: Keep visualization independent of the speed/fan options: every emitted move is sampled
@@ -11462,9 +11465,8 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                 // gated on the filament's own switch, not on the variant column the role markers use.
                 if (external_bridge_fan_on)
                     append_role_based_fan_marker(erBridgeInfill, "_EXTERNAL_BRIDGE"sv, true);
-
                 append_overhang_fan_marker(path_overhang_fan_active,
-                                           overhang_fan_tier(processed_point.overlap), 0);
+                                           overhang_fan_tier(pre_processed_point.overlap), 0);
                 append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv,
                                              enable_overhang_bridge_fan && path.role() == erInternalBridgeInfill);
 
