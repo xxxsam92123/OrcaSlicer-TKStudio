@@ -101,7 +101,7 @@ performs the selection only when the requested target differs from the active ta
 otherwise it returns a transaction without switching. The helpers use Orca's normal
 preset selection flow, `Tab::select_preset()`, including updating a filament slot
 assignment when requested. If the normal selection flow requires user input, it opens
-the relevant existing dialog(s), including unsaved-edit choices such as save, discard,
+the relevant existing dialog(s), including unsaved-edit choices such as discard,
 or transfer. The call remains blocked on the Script worker until those interactions
 finish; it returns the bound transaction, or raises on a cancellation, without
 applying staged settings. A canceled selection does not change the requested target or

@@ -14511,12 +14511,21 @@ msgstr ""
 "您可以保存或丢弃已经修改的预设值。"
 
 # AI Translated
+#. TRN Preset-switch dialog offers only Transfer and Discard; there is no Save button.
 msgid ""
 "\n"
-"You can save or discard the preset values you have modified, or choose to transfer the values you have modified to the new preset."
+"You can discard the preset values you have modified."
 msgstr ""
 "\n"
-"您可以保存或放弃已修改的预设值，或选择将已修改的值迁移到新预设。"
+"您可以放弃已修改的预设值。"
+
+# AI Translated
+msgid ""
+"\n"
+"You can discard the preset values you have modified, or choose to transfer the values you have modified to the new preset."
+msgstr ""
+"\n"
+"您可以放弃已修改的预设值，或选择将已修改的值迁移到新预设。"
 
 msgid "You have previously modified your settings."
 msgstr "您已经修改了预设参数。"

@@ -907,6 +907,7 @@ UnsavedChangesDialog::UnsavedChangesDialog(Preset::Type type, PresetCollection *
                 wxDefaultSize,
                 wxCAPTION | wxCLOSE_BOX)
 {
+    // Offers only Transfer and Discard: m_buttons keeps its default, without Save.
     if (new_selected_preset.empty() || no_transfer)
         m_buttons &= ~ActionButtons::TRANSFER;
     build(type, dependent_presets, new_selected_preset);
@@ -1506,9 +1507,10 @@ void UnsavedChangesDialog::update(Preset::Type type, PresetCollection* dependent
     if (dependent_presets) {
         action_msg = format_wxstr(_L("You have changed some settings of preset \"%1%\"."), dependent_presets->get_edited_preset().name);
         if (!m_transfer_btn) {
-            action_msg += _L("\nYou can save or discard the preset values you have modified.");
+            // TRN Preset-switch dialog offers only Transfer and Discard; there is no Save button.
+            action_msg += _L("\nYou can discard the preset values you have modified.");
         } else {
-            action_msg += _L("\nYou can save or discard the preset values you have modified, or choose to transfer the values you have modified to the new preset.");
+            action_msg += _L("\nYou can discard the preset values you have modified, or choose to transfer the values you have modified to the new preset.");
         }
     } else {
         action_msg = _L("You have previously modified your settings.");
