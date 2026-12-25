@@ -12654,11 +12654,6 @@ msgstr ""
 msgid "You have changed some settings of preset \"%1%\"."
 msgstr ""
 
-msgid ""
-"\n"
-"You can save or discard the preset values you have modified."
-msgstr ""
-
 #. TRN Preset-switch dialog offers only Transfer and Discard; there is no Save button.
 msgid ""
 "\n"
@@ -12676,6 +12671,11 @@ msgstr ""
 msgid ""
 "\n"
 "You can discard the preset values you have modified, or choose to transfer the modified values to the new project"
+msgstr ""
+
+msgid ""
+"\n"
+"You can save or discard the preset values you have modified."
 msgstr ""
 
 msgid "Extruder count"
