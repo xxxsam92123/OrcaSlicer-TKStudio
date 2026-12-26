@@ -91,7 +91,7 @@ private:
         float z{ 0.0f };
         Range range;
         std::array<float, TIME_MODES_COUNT> times{ 0.0f, 0.0f };
-        // the pauses and custom G-codes on the layer that are not part of a filament change, see update_colorprint_options()
+        // the custom G-codes on the layer that are not part of a filament change, see update_colorprint_options()
         uint32_t colorprint_options{ 0 };
         bool has_infill{ false };
         bool has_sparse_infill{ false };
@@ -107,7 +107,7 @@ private:
 
     std::vector<Item> m_items;
     Range m_view_range;
-    // the layers of the pauses and custom G-codes since the last extrusion, and whether a tool change came since it, see
+    // the layers of the custom G-codes since the last extrusion, and whether a tool change came since it, see
     // update_colorprint_options()
     std::vector<std::size_t> m_open_options;
     bool m_tool_changed{ false };
