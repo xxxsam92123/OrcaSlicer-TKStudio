@@ -1680,3 +1680,82 @@ TEST_CASE("Infill combination with a raft survives a first object layer above th
                 CHECK(surface->thickness_layers == 1);
         }
 }
+
+// Flat-topped object on the bed: a fixed 0.2 mm first layer, 0.2 mm layers, no raft, brim or skirt, no Z-hop.
+static DynamicPrintConfig flat_top_layer_config()
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "layer_height",               0.2 },
+        { "initial_layer_print_height", 0.2 },
+        { "raft_layers",                0 },
+        { "skirt_loops",                0 },
+        { "brim_type",                  "no_brim" },
+        { "precise_z_height",           false },
+        // Keep every recorded Z at the printed layer height.
+        { "z_hop",                      0 },
+    });
+    return config;
+}
+
+TEST_CASE("A flat-topped cube whose top lands on a layer's slice plane samples its top layer inside the material", "[PrintObject]")
+{
+    // A top on a half-layer boundary, (k + 0.5) * 0.2 mm, puts the next layer's midpoint on the flat top
+    // face. The layer is still printed, but must be sliced below that face.
+    const auto [height, expected_layers, expected_top, expected_slice] =
+        GENERATE(table<double, size_t, double, double>({ { 22.5, 113, 22.6, 22.45 }, { 22.6, 113, 22.6, 22.5 }, { 22.7, 114, 22.8, 22.65 } }));
+    INFO("cube height " << height);
+    const DynamicPrintConfig config = flat_top_layer_config();
+
+    Print print;
+    Model model;
+    init_print({ cube(height) }, print, model, config);
+    print.process();
+
+    const PrintObject &object = *print.objects().front();
+    REQUIRE(object.layer_count() == expected_layers);
+    const Layer &last = *object.layers().back();
+    CHECK_THAT(last.print_z, Catch::Matchers::WithinAbs(expected_top, 1e-4));
+    CHECK_THAT(last.height, Catch::Matchers::WithinAbs(0.2, 1e-4));
+    CHECK_THAT(last.slice_z, Catch::Matchers::WithinAbs(expected_slice, 1e-4));
+    CHECK(last.slice_z + EPSILON < height);
+    const std::string g = gcode(print, nullptr, false);
+    CHECK_THAT(max_z(g), Catch::Matchers::WithinAbs(expected_top, 1e-3));
+}
+
+TEST_CASE("The layer whose slice plane lands on the object top is sampled from the material under the top face", "[PrintObject]")
+{
+    // A 20 x 20 column up to 22.46 mm capped by a 10 x 10 boss up to 22.5 mm. Sliced on 22.5 mm the layer
+    // would see only the boss top face; its midpoint must fall inside the column instead.
+    const DynamicPrintConfig config = flat_top_layer_config();
+    Print print;
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(20., 20., 22.46), ModelVolumeType::MODEL_PART, false);
+    TriangleMesh boss = make_cube(10., 10., 0.04);
+    boss.translate(5.f, 5.f, 22.46f);
+    object->add_volume(std::move(boss), ModelVolumeType::MODEL_PART, false);
+    object->add_instance();
+    object->ensure_on_bed();
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.validate();
+    print.set_status_silent();
+    print.process();
+
+    REQUIRE(print.objects().size() == 1);
+    const PrintObject &po = *print.objects().front();
+    REQUIRE(po.layer_count() == 113);
+    const Layer &last = *po.layers().back();
+    const BoundingBox extents = get_extents(last.lslices);
+    REQUIRE(extents.defined);
+    CAPTURE(last.print_z);
+    CAPTURE(last.slice_z);
+    CAPTURE(unscale<double>(extents.size().x()));
+    CAPTURE(unscale<double>(extents.size().y()));
+    CHECK_THAT(last.print_z, Catch::Matchers::WithinAbs(22.6, 1e-4));
+    CHECK_THAT(last.slice_z, Catch::Matchers::WithinAbs(22.45, 1e-4));
+    CHECK(last.slice_z + EPSILON < 22.5);
+    CHECK_THAT(unscale<double>(extents.size().x()), Catch::Matchers::WithinAbs(20., 0.1));
+    CHECK_THAT(unscale<double>(extents.size().y()), Catch::Matchers::WithinAbs(20., 0.1));
+}

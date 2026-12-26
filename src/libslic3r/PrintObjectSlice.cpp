@@ -69,14 +69,22 @@ static coordf_t compute_slice_z(PrintObject* print_object, size_t i_layer, coord
         }
     }
 
-    if (!zaa_active || i_layer == 0) {
-        return 0.5 * (lo + hi);
+    coordf_t slice_z = 0.5 * (lo + hi);
+    if (zaa_active && i_layer != 0) {
+        slice_z = lo + z_offset;
+        if ((slice_z < lo && !is_approx(slice_z, lo)) || (slice_z > hi && !is_approx(slice_z, hi))) {
+            throw RuntimeError("Bad Min Z value");
+        }
     }
 
-    coordf_t slice_z = lo + z_offset;
-    if ((slice_z < lo && !is_approx(slice_z, lo)) || (slice_z > hi && !is_approx(slice_z, hi))) {
-        throw RuntimeError("Bad min Z value");
-    }
+    // print_z accumulates in floating point, so a layer's midpoint can land on the object top when it
+    // mathematically equals it. A slice plane on a horizontal top face cuts only its edge-on outline,
+    // which is a spurious cap. Sample the middle of the layer's material instead; the last layer can
+    // extend past the object top. Only a plane at the top itself is moved: a layer even slightly
+    // deeper in the object keeps the old behavior.
+    const coordf_t object_top = print_object->slicing_parameters().object_print_z_height();
+    if (std::abs(slice_z - object_top) <= EPSILON && lo < object_top)
+        slice_z = 0.5 * (lo + std::min(hi, object_top));
     return slice_z;
 }
 
