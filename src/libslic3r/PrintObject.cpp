@@ -1669,7 +1669,9 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "tree_support_branch_angle"
             || opt_key == "tree_support_branch_angle_organic"
             || opt_key == "tree_support_angle_slow"
-            || opt_key == "tree_support_wall_count") {
+            || opt_key == "tree_support_wall_count"
+            || opt_key == "tree_support_channel_expansion"
+            || opt_key == "tree_support_channel_expansion_max") {
             steps.emplace_back(posSupportMaterial);
         } else if (opt_key == "range_spiral_mode") {
             steps.emplace_back(posSlice);

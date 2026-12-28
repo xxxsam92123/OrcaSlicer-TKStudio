@@ -1435,6 +1435,10 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInt,                tree_support_wall_count))
     ((ConfigOptionBool,               tree_support_auto_brim))
     ((ConfigOptionFloat,              tree_support_brim_width))
+    // Orca: narrow-channel expansion for organic trees, off by default. Kept out of the g-code
+    // config block while off (GCode::append_full_config) so existing output stays byte-identical.
+    ((ConfigOptionBool,               tree_support_channel_expansion))
+    ((ConfigOptionFloat,              tree_support_channel_expansion_max))
     ((ConfigOptionBool,               detect_narrow_internal_solid_infill))
     // ((ConfigOptionBool,               adaptive_layer_height))
     ((ConfigOptionFloat,              support_bottom_interface_spacing))
