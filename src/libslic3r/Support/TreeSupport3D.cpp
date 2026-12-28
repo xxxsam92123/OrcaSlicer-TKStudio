@@ -4402,6 +4402,57 @@ void organic_draw_branches(
             }
         }
 
+    // Organic specific: widen the merged branch sections inside each layer's free space so a trunk
+    // squeezed into a narrow channel fills that channel instead of staying a thin circle. Runs
+    // bottom-up serially because every layer is limited to one printable slope step above the
+    // previous layer's support. Branch center lines, forks and merges are already fixed here; only
+    // the section outline changes. Layers carrying bottom contacts are left untouched in v1.
+    const PrintObjectConfig &object_config = print_object.config();
+    const coord_t max_extra = scaled<coord_t>(object_config.tree_support_channel_expansion_max.value);
+    if (object_config.tree_support_channel_expansion.value && max_extra > 0) {
+        // Fixed 45 degree slope limit, independent of tree_support_branch_angle_organic (which may be 0).
+        const coord_t max_step   = std::max<coord_t>(1, config.layer_height);
+        const coord_t roi_margin = max_extra + config.support_line_width + scaled<coord_t>(1.);
+        Polygons previous_support;
+        for (LayerIndex layer_idx = 0; layer_idx < LayerIndex(std::min(move_bounds.size(), slices.size())); ++ layer_idx) {
+            throw_on_cancel();
+            Slice &slice = slices[layer_idx];
+            if (slice.polygons.empty()) {
+                previous_support.clear();
+                continue;
+            }
+            const bool skip_layer = !slice.bottom_contacts.empty();
+            if (! skip_layer) {
+                const Polygons current = slice.polygons;
+                BoundingBox    roi     = get_extents(current);
+                // Restrict the free-space booleans to the neighbourhood of this layer's sections.
+                roi.offset(roi_margin);
+                const Polygons roi_polygon = { roi.polygon() };
+                const Polygons forbidden   = ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+                    volumes.getCollision(0, layer_idx, false), roi);
+                Polygons free_space = intersection(roi_polygon,
+                    ClipperUtils::clip_clipper_polygons_with_subject_bbox(Polygons{ volumes.m_bed_area }, roi));
+                free_space = diff(free_space, forbidden);
+                if (layer_idx < LayerIndex(volumes.m_belt_floor.size()) && !volumes.m_belt_floor[layer_idx].empty())
+                    free_space = diff(free_space, ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+                        volumes.m_belt_floor[layer_idx], roi));
+                // Wall band: the part of the free space within max_extra of a forbidden boundary.
+                const Polygons wall_band = intersection(offset(forbidden, float(max_extra), jtRound, 1.0), free_space);
+                const Polygons desired   = expand_slices_in_free_space(current, free_space, wall_band, max_extra);
+                slice.polygons           = limit_added_growth(current, desired, previous_support, max_step);
+                slice.num_branches       = 1;
+            }
+            // Effective geometry of this layer for the next layer's step limit: interface and bottom
+            // contacts are subtracted in the final pass, so exclude them here as well.
+            Polygons effective = slice.polygons;
+            if (! slice.bottom_contacts.empty())
+                effective = diff(effective, slice.bottom_contacts);
+            if (layer_idx < LayerIndex(top_contacts.size()) && top_contacts[layer_idx] != nullptr && ! top_contacts[layer_idx]->polygons.empty())
+                effective = diff(effective, top_contacts[layer_idx]->polygons);
+            previous_support = std::move(effective);
+        }
+    }
+
     tbb::parallel_for(tbb::blocked_range<size_t>(0, std::min(move_bounds.size(), slices.size()), 1),
         [&print_object, &config, &slices, &bottom_contacts, &top_contacts, &intermediate_layers, &layer_storage, &throw_on_cancel](const tbb::blocked_range<size_t> &range) {
         for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx) {
