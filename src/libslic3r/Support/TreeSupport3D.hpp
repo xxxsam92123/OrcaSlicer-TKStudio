@@ -317,6 +317,14 @@ using SupportElements = std::deque<SupportElement>;
     return support_element_collision_radius(settings, elem.state);
 }
 
+/// @brief Split polygons into connected components and keep only the components that contain axis_pos.
+/// @param polygons Polygons in scaled coordinates, e.g. a clipped branch slice (contours and holes).
+/// @param axis_pos Branch axis position in the same scaled coordinates.
+/// @return The kept components, or polygons unchanged when no component contains axis_pos (fallback:
+///         the axis may fall outside the slice, e.g. on thin branches whose mid-layer section is offset
+///         from the node on top of the layer) or when all components contain it.
+Polygons keep_components_containing_point(const Polygons &polygons, const Point &axis_pos);
+
 // Organic specific: Smooth branches and produce one cummulative mesh to be sliced.
 void organic_draw_branches(
     PrintObject                     &print_object,
