@@ -4413,15 +4413,29 @@ void organic_draw_branches(
         // Fixed 45 degree slope limit, independent of tree_support_branch_angle_organic (which may be 0).
         const coord_t max_step   = std::max<coord_t>(1, config.layer_height);
         const coord_t roi_margin = max_extra + config.support_line_width + scaled<coord_t>(1.);
+        const size_t  num_layers = std::min(move_bounds.size(), slices.size());
+        // Layers that carry (or will be replaced by) top contact interface geometry are left
+        // untouched: the final pass diffs the contacts out of the base, so widening a base layer
+        // here would either vanish or feed a phantom "previous support" that lets the next layer
+        // jump by more than one slope step.
+        std::vector<bool> interface_layer(num_layers, false);
+        const size_t      roof_layers = std::max<size_t>(1, size_t(config.settings.support_roof_layers));
+        for (size_t l = 0; l < std::min(top_contacts.size(), num_layers); ++ l) {
+            if (top_contacts[l] == nullptr || top_contacts[l]->polygons.empty())
+                continue;
+            const size_t first = l + 1 > roof_layers ? l + 1 - roof_layers : 0;
+            for (size_t k = first; k <= l; ++ k)
+                interface_layer[k] = true;
+        }
         Polygons previous_support;
-        for (LayerIndex layer_idx = 0; layer_idx < LayerIndex(std::min(move_bounds.size(), slices.size())); ++ layer_idx) {
+        for (LayerIndex layer_idx = 0; layer_idx < LayerIndex(num_layers); ++ layer_idx) {
             throw_on_cancel();
             Slice &slice = slices[layer_idx];
             if (slice.polygons.empty()) {
                 previous_support.clear();
                 continue;
             }
-            const bool skip_layer = !slice.bottom_contacts.empty();
+            const bool skip_layer = !slice.bottom_contacts.empty() || interface_layer[layer_idx];
             if (! skip_layer) {
                 const Polygons current = slice.polygons;
                 BoundingBox    roi     = get_extents(current);
