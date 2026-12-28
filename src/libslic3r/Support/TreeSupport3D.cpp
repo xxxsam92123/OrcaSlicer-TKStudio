@@ -3817,6 +3817,80 @@ Polygons keep_components_containing_point(const Polygons &polygons, const Point 
     return to_polygons(kept);
 }
 
+Polygons expand_slices_in_free_space(const Polygons &slices,
+                                     const Polygons &free_space,
+                                     const Polygons &wall_band,
+                                     coord_t        max_extra)
+{
+    if (slices.empty() || free_space.empty() || max_extra <= 0)
+        return slices;
+    const ExPolygons base = union_ex(slices);
+    const ExPolygons free_components = union_ex(free_space);
+    if (base.empty() || free_components.empty())
+        return slices;
+    const ExPolygons band = union_ex(wall_band);
+
+    ExPolygons growth;
+    for (const ExPolygon &component : free_components) {
+        // Isolate each free-space component: a grown section can never leak into a neighbouring
+        // cavity across a wall, even when max_extra is larger than the wall thickness.
+        const ExPolygons seed = intersection_ex(base, ExPolygons{ component });
+        if (seed.empty())
+            continue;
+        const ExPolygons grown  = offset_ex(seed, float(max_extra), jtRound, 1.0);
+        if (grown.empty())
+            continue;
+        const ExPolygons banded = band.empty() ? ExPolygons{} : intersection_ex(grown, band);
+        if (banded.empty())
+            continue;
+        const ExPolygons expanded = intersection_ex(banded, ExPolygons{ component });
+        expolygons_append(growth, expanded);
+    }
+    if (growth.empty())
+        return slices;
+
+    // Drop growth that ended up disconnected from the original sections (e.g. a wall-band patch
+    // reached only through free space outside the band).
+    ExPolygons total = base;
+    expolygons_append(total, growth);
+    total = union_ex(total);
+    ExPolygons kept;
+    kept.reserve(total.size());
+    bool added = false;
+    for (ExPolygon &component : total) {
+        if (!intersection_ex(ExPolygons{ component }, base).empty()) {
+            if (area(diff_ex(ExPolygons{ component }, base)) > tiny_area_threshold())
+                added = true;
+            kept.emplace_back(std::move(component));
+        }
+    }
+    if (!added || kept.empty())
+        return slices;
+    return to_polygons(kept);
+}
+
+Polygons limit_added_growth(const Polygons &current_slices,
+                            const Polygons &expanded,
+                            const Polygons &previous_support,
+                            coord_t        max_step)
+{
+    if (current_slices.empty() || expanded.empty() || previous_support.empty() || max_step <= 0)
+        return current_slices;
+    const ExPolygons current = union_ex(current_slices);
+    const ExPolygons added   = diff_ex(expanded, current);
+    if (added.empty())
+        return current_slices;
+    const ExPolygons allowed = offset_ex(union_ex(previous_support), float(max_step), jtRound, 1.0);
+    if (allowed.empty())
+        return current_slices;
+    const ExPolygons limited_added = intersection_ex(added, allowed);
+    if (limited_added.empty())
+        return current_slices;
+    ExPolygons result = current;
+    expolygons_append(result, limited_added);
+    return to_polygons(union_ex(result));
+}
+
 // Organic specific: Smooth branches and produce one cumulative mesh to be sliced.
 void organic_draw_branches(
     PrintObject                     &print_object,

@@ -325,6 +325,33 @@ using SupportElements = std::deque<SupportElement>;
 ///         from the node on top of the layer) or when all components contain it.
 Polygons keep_components_containing_point(const Polygons &polygons, const Point &axis_pos);
 
+/// @brief Expand branch sections inside the free space of their layer, capped by max_extra.
+/// @param slices Branch sections of one layer in scaled coordinates (already clipped to the clearance).
+/// @param free_space Areas the support may occupy on this layer (model + clearance already removed),
+///                   scaled coordinates. Disconnected components are treated in isolation.
+/// @param wall_band The part of free_space within max_extra of a forbidden boundary; growth is only
+///                  kept where it touches a wall so an open cavity is not filled with a halo.
+/// @param max_extra Maximum distance a new point may be from the original sections, scaled coordinates.
+/// @return Slices plus the allowed growth. Never smaller than the input slices; if nothing grows, the
+///         input sections are returned unchanged.
+Polygons expand_slices_in_free_space(const Polygons &slices,
+                                     const Polygons &free_space,
+                                     const Polygons &wall_band,
+                                     coord_t        max_extra);
+
+/// @brief Limit the growth of a layer to one printable slope step above the previous support layer.
+/// @param current_slices   This layer's baseline sections without any growth.
+/// @param expanded         Desired sections (current_slices plus growth) from expand_slices_in_free_space().
+/// @param previous_support Previous layer's effective support geometry (contacts removed).
+/// @param max_step         Maximum horizontal growth per layer, scaled coordinates (e.g. layer_height
+///                         at 45 degrees).
+/// @return current_slices plus the part of the added growth within max_step of previous_support. The
+///         baseline sections are kept as-is; if nothing may be added, current_slices is returned unchanged.
+Polygons limit_added_growth(const Polygons &current_slices,
+                            const Polygons &expanded,
+                            const Polygons &previous_support,
+                            coord_t        max_step);
+
 // Organic specific: Smooth branches and produce one cummulative mesh to be sliced.
 void organic_draw_branches(
     PrintObject                     &print_object,
