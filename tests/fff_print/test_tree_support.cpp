@@ -815,3 +815,98 @@ TEST_CASE("Channel expansion keeps organic tree walls and bounded material growt
     CHECK(on_length >= off_length * 1.2);
     CHECK(on_length <= off_length * 2.5);
 }
+
+TEST_CASE("Changing either channel expansion option invalidates the support step", "[TreeSupport][Regression]")
+{
+    const std::string key = GENERATE("tree_support_channel_expansion", "tree_support_channel_expansion_max");
+    CAPTURE(key);
+    // init_print turns gcode_comments on in its own copy, so the re-applied config matches it there.
+    DynamicPrintConfig config = narrow_pocket_config(0);
+    config.set_deserialize_strict("gcode_comments", "1");
+    Slic3r::Print print;
+    Slic3r::Model model;
+    Slic3r::Test::init_print(std::vector<TriangleMesh>{ narrow_pocket_mesh() }, print, model, config);
+    print.process();
+    REQUIRE(print.objects().front()->is_step_done(posSupportMaterial));
+
+    // Applying the unchanged config keeps the finished support step.
+    print.apply(model, config);
+    CHECK(print.objects().front()->is_step_done(posSupportMaterial));
+
+    // Moving either option away from its current value reruns the support step.
+    if (key == "tree_support_channel_expansion")
+        config.set_deserialize_strict(key, "1");
+    else
+        config.set_deserialize_strict(key, "1.5");
+    print.apply(model, config);
+    CHECK_FALSE(print.objects().front()->is_step_done(posSupportMaterial));
+}
+
+TEST_CASE("A zero channel expansion cap leaves support unchanged while the config block still records both options", "[TreeSupport][Regression]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    Slic3r::Print off, capped;
+    slice_narrow_pocket(mesh, 0, off);
+    // The switch is on, but a per-side cap of 0 leaves no room to grow.
+    slice_narrow_pocket(mesh, 1, capped, 0.0);
+
+    const Points off_points    = support_points(off);
+    const Points capped_points = support_points(capped);
+    REQUIRE(off_points.size() > 1000);
+    REQUIRE(capped_points.size() == off_points.size());
+    CHECK(first_difference(off_points, capped_points) == off_points.size());
+    CHECK_THAT(support_extrusion_length(capped), WithinAbs(support_extrusion_length(off), 1e-6));
+
+    const std::string gcode = Slic3r::Test::gcode(capped);
+    CHECK(gcode.find("; tree_support_channel_expansion = 1") != std::string::npos);
+    CHECK(gcode.find("; tree_support_channel_expansion_max = 0") != std::string::npos);
+}
+
+TEST_CASE("Channel expansion leaves the top contact roof band unwidened and every layer within one slope step", "[TreeSupport][Regression]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    Slic3r::Print off, on;
+    slice_narrow_pocket(mesh, 0, off);
+    slice_narrow_pocket(mesh, 1, on);
+
+    // All support layers of the pocket, through the roof band at its ceiling.
+    const std::vector<SupportShape> off_shapes = support_shapes(off, 0., 100.);
+    const std::vector<SupportShape> on_shapes  = support_shapes(on, 0., 100.);
+    REQUIRE(off_shapes.size() > 90);
+    REQUIRE(on_shapes.size() == off_shapes.size());
+    for (size_t i = 0; i < on_shapes.size(); ++i) {
+        CAPTURE(on_shapes[i].print_z);
+        CHECK_THAT(off_shapes[i].print_z, WithinAbs(on_shapes[i].print_z, 1e-6));
+    }
+
+    // One 45 degree step of 0.2 mm layers adds at most one layer height per side, over the whole
+    // height including the layers next to the roof band.
+    const double max_width_gain = 2. * 0.2 + 0.05;
+    for (size_t i = 1; i < on_shapes.size(); ++i) {
+        CAPTURE(on_shapes[i - 1].print_z, on_shapes[i].print_z, on_shapes[i - 1].width_x, on_shapes[i].width_x);
+        CHECK(on_shapes[i].width_x - on_shapes[i - 1].width_x <= max_width_gain);
+    }
+
+    // The roof band carries the top contact interface, which is diffed out of the base in the
+    // final pass, so widening those layers would either vanish or feed a phantom previous layer
+    // for the next one up. Every layer carrying interface paths keeps its baseline section.
+    const std::vector<std::pair<double, Points>> interface_layers = interface_points_by_layer(on);
+    REQUIRE(!interface_layers.empty());
+    const double width_tolerance = 0.05;
+    const double area_tolerance  = 0.1;
+    for (const auto &interface_layer : interface_layers) {
+        CAPTURE(interface_layer.first);
+        size_t index = 0;
+        for (; index < on_shapes.size(); ++index)
+            if (on_shapes[index].print_z >= interface_layer.first - 1e-6 &&
+                on_shapes[index].print_z <= interface_layer.first + 1e-6)
+                break;
+        REQUIRE(index < on_shapes.size());
+        CHECK_THAT(on_shapes[index].width_x, WithinAbs(off_shapes[index].width_x, width_tolerance));
+        CHECK_THAT(on_shapes[index].area, WithinAbs(off_shapes[index].area, area_tolerance));
+        CHECK_THAT(on_shapes[index].min_x, WithinAbs(off_shapes[index].min_x, width_tolerance));
+        CHECK_THAT(on_shapes[index].max_x, WithinAbs(off_shapes[index].max_x, width_tolerance));
+        CHECK_THAT(on_shapes[index].min_y, WithinAbs(off_shapes[index].min_y, width_tolerance));
+        CHECK_THAT(on_shapes[index].max_y, WithinAbs(off_shapes[index].max_y, width_tolerance));
+    }
+}
