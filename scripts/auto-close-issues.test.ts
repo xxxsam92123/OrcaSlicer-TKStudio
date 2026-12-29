@@ -70,7 +70,9 @@ async function run(issue: Case): Promise<{ state_reason: string; comment: string
   const writes: Record<string, any> = {};
   globalThis.fetch = (async (url: string, init: { method: string; body?: string }) => {
     const { pathname, searchParams } = new URL(url);
-    const path = pathname.replace("/repos/OrcaSlicer/OrcaSlicer", "");
+    const owner = process.env.GITHUB_REPOSITORY_OWNER || "OrcaSlicer";
+    const repo = process.env.GITHUB_REPOSITORY_NAME || "OrcaSlicer";
+    const path = pathname.replace(`/repos/${owner}/${repo}`, "");
     const firstPage = (items: unknown[]) => Response.json(searchParams.get("page") === "1" ? items : []);
     if (path === "/graphql") {
       if (issue.graphqlFails) return Response.json({ data: { repository: { issue: null } }, errors: [{ message: "x" }] });
