@@ -3800,6 +3800,23 @@ static void recover_pending_branch_roofs(
     }
 }
 
+Polygons keep_components_containing_point(const Polygons &polygons, const Point &axis_pos)
+{
+    if (polygons.empty())
+        return polygons;
+    ExPolygons components = union_ex(polygons);
+    ExPolygons kept;
+    kept.reserve(components.size());
+    for (ExPolygon &component : components)
+        if (component.contains(axis_pos))
+            kept.emplace_back(std::move(component));
+    // Fallback: do not delete geometry when no component contains the axis (e.g. the axis falls
+    // outside the slice), or when nothing is dropped.
+    if (kept.empty() || kept.size() == components.size())
+        return polygons;
+    return to_polygons(kept);
+}
+
 // Organic specific: Smooth branches and produce one cumulative mesh to be sliced.
 void organic_draw_branches(
     PrintObject                     &print_object,
@@ -4019,8 +4036,18 @@ void organic_draw_branches(
                     const double tiny_area = tiny_area_threshold();
                     //FIXME parallelize?
                     for (LayerIndex i = 0; i < LayerIndex(slices.size()); ++i) {
+                        const double area_before_clip = area(slices[i]);
                         // ORCA: safety offset when trimming collision/bed to improve robustness.
                         slices[i] = diff_clipped(slices[i], volumes.getCollision(0, layer_begin + i, true), ApplySafetyOffset::Yes); // FIXME parent_uses_min || draw_area.element->state.use_min_xy_dist);
+                        // Clipping the tube against the collision polygons may cut off disconnected islands that are
+                        // walled off from the branch axis, e.g. the part of a wide branch tube that falls inside a
+                        // pillar's hole. Only the component connected to the branch axis belongs to this branch.
+                        // The axis is the branch node on top of its layer, while slices[i] is the section at mid-layer.
+                        if (! slices[i].empty() && area_before_clip - area(slices[i]) > tiny_area) {
+                            const int64_t rel = int64_t(layer_begin + i) - int64_t(branch.path.front()->state.layer_idx);
+                            const Point   axis_pos = branch.path[rel <= 0 ? 0 : std::min<size_t>(size_t(rel), branch.path.size() - 1)]->state.result_on_layer;
+                            slices[i] = keep_components_containing_point(slices[i], axis_pos);
+                        }
                         slices[i] = intersection(slices[i], volumes.m_bed_area, ApplySafetyOffset::Yes);
                         // Belt floor: clip branch slices against the belt surface plane.
                         LayerIndex belt_idx = layer_begin + i;
