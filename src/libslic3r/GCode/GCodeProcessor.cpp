@@ -7618,8 +7618,7 @@ void GCodeProcessor::process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& l
             // No usable MOVE_SPEED: keep the restored speed.
         }
         m_global_positioning_type = EPositioningType::Absolute;
-        // Decrement the G1 count, as process_G1() increments it and this travel is not a G1 line.
-        --m_g1_line_id;
+        // Keep the g1 slot process_G1 claims: run_post_process replays the same slot for this restore.
         process_G1({ double(state.position[X]) - m_origin[X], double(state.position[Y]) - m_origin[Y],
                      double(state.position[Z]) - m_origin[Z], std::nullopt },
                    double(speed) / MMMIN_TO_MMSEC);
