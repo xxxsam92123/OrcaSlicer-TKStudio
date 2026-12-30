@@ -207,7 +207,54 @@ void slice_narrow_pocket(const TriangleMesh &mesh, int expansion, Slic3r::Print 
     print.process();
 }
 
+void slice_with_config(const TriangleMesh &mesh, const DynamicPrintConfig &config, Slic3r::Print &print)
+{
+    Slic3r::Model model;
+    Slic3r::Test::init_print(std::vector<TriangleMesh>{ mesh }, print, model, config, nullptr, false);
+    print.process();
+}
+
+// Two blind pockets side by side whose ceilings sit at different heights: the left pocket ceiling is
+// at z=22, the right one at z=12, so the left branch keeps growing through the right pocket's roof
+// band at mid height. Placed with origin (20, 20) like the single pocket fixture.
+TriangleMesh staggered_pockets_mesh()
+{
+    const float ox = 20.f, oy = 20.f;
+    TriangleMesh mesh = make_cube(65, 28, 2);
+    auto add_pocket = [&mesh](float dx, float depth) {
+        const float wall_h = depth + 0.1f; // walls reach 0.05 into the roof and base
+        TriangleMesh left      = make_cube(10.5f, 28, wall_h);
+        TriangleMesh right     = make_cube(10.5f, 28, wall_h);
+        TriangleMesh roof      = make_cube(28, 28, 3);
+        TriangleMesh front_end = make_cube(7, 9, wall_h);
+        TriangleMesh back_end  = make_cube(7, 9, wall_h);
+        const float z0 = 1.95f;
+        left.translate(dx + 4.f, 0.f, z0);
+        right.translate(dx + 21.5f, 0.f, z0);
+        roof.translate(dx + 4.f, 0.f, 2.f + depth);
+        front_end.translate(dx + 14.5f, 0.f, z0);
+        back_end.translate(dx + 14.5f, 19.f, z0);
+        mesh.merge(left);
+        mesh.merge(right);
+        mesh.merge(roof);
+        mesh.merge(front_end);
+        mesh.merge(back_end);
+    };
+    add_pocket(0.f, 20.f);   // pocket x 14.5..21.5, z 2..22
+    add_pocket(29.f, 10.f);  // pocket x 43.5..50.5, z 2..12
+    mesh.translate(ox, oy, 0.f);
+    return mesh;
+}
+
 double test_scaled_mm2() { return sqr(double(scale_(1.))); }
+
+Polygon scaled_rect(double x0, double y0, double x1, double y1)
+{
+    Polygon polygon;
+    polygon.points = { Point::new_scale(x0, y0), Point::new_scale(x1, y0),
+                       Point::new_scale(x1, y1), Point::new_scale(x0, y1) };
+    return polygon;
+}
 
 // One support layer's covered geometry and extrusion target points in model coordinates.
 struct SupportShape {
@@ -287,6 +334,21 @@ std::vector<std::pair<double, Points>> interface_points_by_layer(const Slic3r::P
         for (Point &point : points)
             point += shift;
         layers.emplace_back(layer->print_z, std::move(points));
+    }
+    return layers;
+}
+
+std::vector<std::pair<double, double>> interface_length_by_layer(const Slic3r::Print &print)
+{
+    std::vector<std::pair<double, double>> layers;
+    for (const SupportLayer *layer : print.objects().front()->support_layers()) {
+        double length = 0.;
+        const ExtrusionEntityCollection flat = layer->support_fills.flatten();
+        for (const ExtrusionEntity *entity : flat.entities)
+            if (entity->role() == ExtrusionRole::erSupportMaterialInterface)
+                length += entity->length();
+        if (length > 0.)
+            layers.emplace_back(layer->print_z, unscale<double>(length));
     }
     return layers;
 }
@@ -862,12 +924,30 @@ TEST_CASE("A zero channel expansion cap leaves support unchanged while the confi
     CHECK(gcode.find("; tree_support_channel_expansion_max = 0") != std::string::npos);
 }
 
-TEST_CASE("Channel expansion leaves the top contact roof band unwidened and every layer within one slope step", "[TreeSupport][Regression]")
+TEST_CASE("Channel expansion keeps every interface layer identical and every layer within one slope step", "[TreeSupport][Regression]")
 {
     const TriangleMesh mesh = narrow_pocket_mesh();
+    // Cover both the top contact roof band and the bottom contact band above the gap.
+    DynamicPrintConfig off_config = narrow_pocket_config(0);
+    DynamicPrintConfig on_config  = narrow_pocket_config(1);
+    off_config.set_deserialize_strict("support_interface_bottom_layers", "2");
+    on_config.set_deserialize_strict("support_interface_bottom_layers", "2");
     Slic3r::Print off, on;
-    slice_narrow_pocket(mesh, 0, off);
-    slice_narrow_pocket(mesh, 1, on);
+    slice_with_config(mesh, off_config, off);
+    slice_with_config(mesh, on_config, on);
+
+    // Every Support interface extrusion length is identical layer by layer, on both the top and
+    // the bottom contact side.
+    const std::vector<std::pair<double, double>> off_interfaces = interface_length_by_layer(off);
+    const std::vector<std::pair<double, double>> on_interfaces  = interface_length_by_layer(on);
+    REQUIRE(off_interfaces.size() >= 5);
+    REQUIRE(on_interfaces.size() == off_interfaces.size());
+    for (size_t i = 0; i < off_interfaces.size(); ++i) {
+        CAPTURE(off_interfaces[i].first);
+        CHECK_THAT(on_interfaces[i].first, WithinAbs(off_interfaces[i].first, 1e-6));
+        CHECK(std::abs(on_interfaces[i].second - off_interfaces[i].second) <=
+              1e-6 * std::max(1., std::abs(off_interfaces[i].second)));
+    }
 
     // All support layers of the pocket, through the roof band at its ceiling.
     const std::vector<SupportShape> off_shapes = support_shapes(off, 0., 100.);
@@ -879,34 +959,94 @@ TEST_CASE("Channel expansion leaves the top contact roof band unwidened and ever
         CHECK_THAT(off_shapes[i].print_z, WithinAbs(on_shapes[i].print_z, 1e-6));
     }
 
-    // One 45 degree step of 0.2 mm layers adds at most one layer height per side, over the whole
-    // height including the layers next to the roof band.
-    const double max_width_gain = 2. * 0.2 + 0.05;
+    // Every layer's full geometry stays within one 45 degree slip step of the previous layer's
+    // printed support, on top of the baseline section of the current layer. Covers all layers
+    // including the roof band and the pocket floor ramp.
+    const double step    = 0.2;
+    const double allowed = step + 0.05;
     for (size_t i = 1; i < on_shapes.size(); ++i) {
-        CAPTURE(on_shapes[i - 1].print_z, on_shapes[i].print_z, on_shapes[i - 1].width_x, on_shapes[i].width_x);
-        CHECK(on_shapes[i].width_x - on_shapes[i - 1].width_x <= max_width_gain);
+        CAPTURE(on_shapes[i - 1].print_z, on_shapes[i].print_z);
+        CHECK_THAT(on_shapes[i].print_z - on_shapes[i - 1].print_z, WithinAbs(step, 1e-6));
+        const ExPolygons allowed_region = union_ex(union_ex(off_shapes[i].covered),
+            offset_ex(on_shapes[i - 1].covered, float(scale_(allowed)), jtRound, 1.0));
+        const ExPolygons outside        = diff_ex(on_shapes[i].covered, allowed_region);
+        CHECK_THAT(area(outside) / test_scaled_mm2(), WithinAbs(0., 0.1));
     }
 
-    // The roof band carries the top contact interface, which is diffed out of the base in the
-    // final pass, so widening those layers would either vanish or feed a phantom previous layer
-    // for the next one up. Every layer carrying interface paths keeps its baseline section.
-    const std::vector<std::pair<double, Points>> interface_layers = interface_points_by_layer(on);
-    REQUIRE(!interface_layers.empty());
-    const double width_tolerance = 0.05;
-    const double area_tolerance  = 0.1;
-    for (const auto &interface_layer : interface_layers) {
-        CAPTURE(interface_layer.first);
-        size_t index = 0;
-        for (; index < on_shapes.size(); ++index)
-            if (on_shapes[index].print_z >= interface_layer.first - 1e-6 &&
-                on_shapes[index].print_z <= interface_layer.first + 1e-6)
-                break;
-        REQUIRE(index < on_shapes.size());
-        CHECK_THAT(on_shapes[index].width_x, WithinAbs(off_shapes[index].width_x, width_tolerance));
-        CHECK_THAT(on_shapes[index].area, WithinAbs(off_shapes[index].area, area_tolerance));
-        CHECK_THAT(on_shapes[index].min_x, WithinAbs(off_shapes[index].min_x, width_tolerance));
-        CHECK_THAT(on_shapes[index].max_x, WithinAbs(off_shapes[index].max_x, width_tolerance));
-        CHECK_THAT(on_shapes[index].min_y, WithinAbs(off_shapes[index].min_y, width_tolerance));
-        CHECK_THAT(on_shapes[index].max_y, WithinAbs(off_shapes[index].max_y, width_tolerance));
+    // The trunk still widened; only the interface regions were held back.
+    const std::vector<SupportShape> off_trunk = support_shapes(off, 6., 14.);
+    const std::vector<SupportShape> on_trunk  = support_shapes(on, 6., 14.);
+    REQUIRE(on_trunk.size() == off_trunk.size());
+    std::vector<double> ratios;
+    for (size_t i = 0; i < off_trunk.size(); ++i)
+        ratios.push_back(on_trunk[i].area / off_trunk[i].area);
+    CHECK(median(ratios) >= 1.25);
+}
+
+TEST_CASE("A mid-height roof band does not freeze another branch crossing that height", "[TreeSupport][Regression]")
+{
+    const TriangleMesh mesh = staggered_pockets_mesh();
+    DynamicPrintConfig off_config = narrow_pocket_config(0);
+    DynamicPrintConfig on_config  = narrow_pocket_config(1);
+    off_config.set_deserialize_strict("support_interface_bottom_layers", "2");
+    on_config.set_deserialize_strict("support_interface_bottom_layers", "2");
+    Slic3r::Print off, on;
+    slice_with_config(mesh, off_config, off);
+    slice_with_config(mesh, on_config, on);
+
+    const std::vector<std::pair<double, double>> off_interfaces = interface_length_by_layer(off);
+    const std::vector<std::pair<double, double>> on_interfaces  = interface_length_by_layer(on);
+    REQUIRE(!off_interfaces.empty());
+    REQUIRE(on_interfaces.size() == off_interfaces.size());
+    for (size_t i = 0; i < off_interfaces.size(); ++i) {
+        CAPTURE(off_interfaces[i].first);
+        CHECK_THAT(on_interfaces[i].first, WithinAbs(off_interfaces[i].first, 1e-6));
+        CHECK(std::abs(on_interfaces[i].second - off_interfaces[i].second) <=
+              1e-6 * std::max(1., std::abs(off_interfaces[i].second)));
     }
+
+    // Left pocket branch only: the right pocket's roof band sits at mid height (z 11.4..11.8)
+    // while the left branch continues up to its own ceiling at z=22.
+    const double split_x = 52.5; // between the two pocket bodies in model coordinates
+    auto left_branch = [split_x](const Slic3r::Print &print, double z_lo, double z_hi) {
+        const Polygon clip_box = scaled_rect(0., 0., split_x, 100.);
+        std::vector<SupportShape> shapes;
+        for (SupportShape &shape : support_shapes(print, z_lo, z_hi)) {
+            const Polygons clipped = intersection(shape.covered, Polygons{ clip_box });
+            if (clipped.empty())
+                continue;
+            const BoundingBox box = get_extents(clipped);
+            shape.width_x = unscale<double>(box.max.x() - box.min.x());
+            shape.covered = clipped;
+            shapes.push_back(std::move(shape));
+        }
+        return shapes;
+    };
+    const std::vector<SupportShape> off_left = left_branch(off, 10., 14.);
+    const std::vector<SupportShape> on_left  = left_branch(on, 10., 14.);
+    REQUIRE(off_left.size() > 12);
+    REQUIRE(on_left.size() == off_left.size());
+
+    const double allowed = 0.2 + 0.05;
+    for (size_t i = 0; i < on_left.size(); ++i) {
+        CAPTURE(on_left[i].print_z);
+        CHECK_THAT(on_left[i].print_z, WithinAbs(off_left[i].print_z, 1e-6));
+        // The crossing branch stays widened through the other pocket's roof band, including the
+        // band layers themselves, instead of dropping back to the baseline section.
+        CHECK(on_left[i].width_x >= off_left[i].width_x + 0.4);
+        if (i > 0) {
+            CAPTURE(on_left[i - 1].print_z);
+            CHECK(on_left[i].width_x >= on_left[i - 1].width_x - 0.02);
+            const ExPolygons allowed_region = union_ex(union_ex(off_left[i].covered),
+                offset_ex(on_left[i - 1].covered, float(scale_(allowed)), jtRound, 1.0));
+            const ExPolygons outside        = diff_ex(on_left[i].covered, allowed_region);
+            CHECK_THAT(area(outside) / test_scaled_mm2(), WithinAbs(0., 0.1));
+        }
+    }
+    // Confirm the window really covers the right pocket's roof interface layers.
+    bool saw_mid_roof = false;
+    for (const auto &interface_layer : off_interfaces)
+        if (interface_layer.first > 11. && interface_layer.first < 12.5)
+            saw_mid_roof = true;
+    CHECK(saw_mid_roof);
 }

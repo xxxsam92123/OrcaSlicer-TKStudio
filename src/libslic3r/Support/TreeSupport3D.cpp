@@ -3664,10 +3664,19 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
 
             // ### draw these points as circles
             // this new function give correct result when raft is also enabled
+            // Halo around every contact shape that covers the regularized interface polygon
+            // generated in generate_interface_layers(): closing/smoothing extends the contact by
+            // up to 1.5 * interface flow spacing + interface spacing. A small margin absorbs
+            // rounding and the final base smoothing.
+            const coord_t smoothing_distance = coord_t(1.5 * support_params.support_material_interface_flow.scaled_spacing());
+            const coord_t interface_halo_top =
+                smoothing_distance + scaled<coord_t>(support_params.top_interface_spacing) + scaled<coord_t>(0.1);
+            const coord_t interface_halo_bottom =
+                smoothing_distance + scaled<coord_t>(support_params.bottom_interface_spacing) + scaled<coord_t>(0.1);
             organic_draw_branches(
                 *print.get_object(processing.second.front()), volumes, config, move_bounds,
                 bottom_contacts, top_contacts, interface_placer, intermediate_layers, layer_storage,
-                throw_on_cancel);
+                interface_halo_top, interface_halo_bottom, throw_on_cancel);
 
             //tree_support->move_bounds_to_contact_nodes(move_bounds, print_object, config);
 
@@ -3817,56 +3826,223 @@ Polygons keep_components_containing_point(const Polygons &polygons, const Point 
     return to_polygons(kept);
 }
 
+namespace {
+
+// Computes the expanded branch sections of one layer.
+// @param base_out   Unioned current sections.
+// @param growth_out Added growth connected to base_out, disjoint from base_out. Empty when nothing grew.
+// @return true when growth_out is not empty.
+bool compute_expanded_slices(const Polygons &slices,
+                             const Polygons &free_space,
+                             const Polygons &wall_band,
+                             coord_t        max_extra,
+                             ExPolygons    &base_out,
+                             ExPolygons    &growth_out)
+{
+    growth_out.clear();
+    base_out = union_ex(slices);
+    if (base_out.empty() || free_space.empty() || wall_band.empty() || max_extra <= 0)
+        return false;
+    // Grow the sections in one pass. The grown outline is bounded by max_extra around the
+    // sections, so intersecting it with the wall band and free space and then dropping the
+    // components disconnected from the original sections keeps it in the cavity it started in:
+    // a patch that crossed a thin wall into a neighbouring cavity is disconnected from base and
+    // is removed below. This avoids unioning the free space and intersecting per free component,
+    // which dominated the runtime on models with many free-space components per layer.
+    const ExPolygons seed = intersection_ex(base_out, free_space);
+    if (seed.empty())
+        return false;
+    const ExPolygons grown = offset_ex(seed, float(max_extra), jtRound, scaled<float>(0.03));
+    if (grown.empty())
+        return false;
+    const ExPolygons banded = intersection_ex(grown, wall_band);
+    if (banded.empty())
+        return false;
+    const ExPolygons growth = intersection_ex(banded, free_space);
+    if (growth.empty())
+        return false;
+
+    // Drop growth that ended up disconnected from the original sections (e.g. a wall-band patch
+    // reached only through free space outside the band, or across a thin wall). Every base
+    // component ends up inside one connected component of total, so mark those components by
+    // testing one vertex of each base component instead of intersecting every component with base.
+    const ExPolygons total = union_ex(base_out, growth);
+    std::vector<BoundingBox> total_boxes;
+    std::vector<bool>        keep_component(total.size(), false);
+    total_boxes.reserve(total.size());
+    for (const ExPolygon &component : total)
+        total_boxes.emplace_back(get_extents(component));
+    for (const ExPolygon &component : base_out) {
+        if (component.contour.points.empty())
+            continue;
+        const Point pt = component.contour.points.front();
+        for (size_t i = 0; i < total.size(); ++ i) {
+            if (keep_component[i] || ! total_boxes[i].contains(pt))
+                continue;
+            if (total[i].contains(pt, true)) {
+                keep_component[i] = true;
+                break;
+            }
+        }
+    }
+    ExPolygons kept;
+    kept.reserve(total.size());
+    for (size_t i = 0; i < total.size(); ++ i)
+        if (keep_component[i])
+            kept.emplace_back(std::move(total[i]));
+    if (kept.empty())
+        return false;
+    if (! diff_ex(base_out, kept).empty())
+        // Never drop geometry: fall back to the baseline if the point test missed a base piece.
+        return false;
+    growth_out = diff_ex(kept, base_out);
+    return ! growth_out.empty();
+}
+
+} // namespace
+
+// Merges the kept growth with the layer sections, drops growth that is not connected to any
+// section and fills voids enclosed between a section and its growth.
+// A detached growth patch would print as a separate island hovering over the previous layer, and
+// an enclosed void prints the walls of its boundary inside the previous layer's support where
+// nothing can hold them. Voids that overlap @param non_fillable (the protected interface regions,
+// which must stay identical to the disabled case, and the bottom contacts) are kept.
+// @param total        Union of @param base and @param growth.
+// @param base         Layer sections; one vertex per component marks the components to keep.
+// @param growth       Added growth candidates.
+// @param free_space   Free space of the layer; a void extending outside of it is a model
+//                     obstacle (a pillar or wall inside the cavity) and is kept.
+// @param non_fillable Regions where voids must not be filled.
+// @param allowed      Offset(previous layer's printed support, max_step) clipped to this layer's
+//                     growth neighborhood; a void is filled only when it lies completely inside.
+// @param added_out    Added geometry that ends up printed and that the next layer may ramp from.
+// @return The merged sections, without detached growth and with the fillable voids filled.
+ExPolygons merge_added_growth(const ExPolygons &total,
+                              const ExPolygons &base,
+                              const ExPolygons &growth,
+                              const Polygons   &free_space,
+                              const Polygons   &non_fillable,
+                              const Polygons   &allowed,
+                              ExPolygons       &added_out)
+{
+    added_out.clear();
+    if (total.empty())
+        return {};
+    // Voids bridged by this growth share a boundary with it, so test them against a slightly
+    // expanded growth outline instead of an area intersection that would be empty for a shared edge.
+    const Polygons growth_polygons = to_polygons(growth);
+    const Polygons growth_near     = growth_polygons.empty() ? Polygons{} :
+        offset(growth_polygons, float(scaled<coord_t>(0.01)), jtRound, scaled<float>(0.01));
+    // Small tolerance for the 45 degree allowance: smoothing, simplification and rounding move
+    // support outlines by a few hundredths of a millimetre, which must not keep an otherwise
+    // supported void open. Voids well outside the allowance (e.g. a channel gap exceeding one
+    // slope step) are still kept open.
+    const Polygons allowed_tolerant = allowed.empty() ? Polygons{} :
+        offset(allowed, float(scaled<coord_t>(0.1)), jtRound, scaled<float>(0.01));
+    std::vector<BoundingBox> total_boxes;
+    total_boxes.reserve(total.size());
+    for (const ExPolygon &component : total)
+        total_boxes.emplace_back(get_extents(component));
+    // Mark every component of total that contains a vertex of the probe geometry.
+    auto mark_components = [&total, &total_boxes](const ExPolygons &probe, std::vector<bool> &marked) {
+        for (const ExPolygon &component : probe) {
+            if (component.contour.points.empty())
+                continue;
+            const Point pt = component.contour.points.front();
+            for (size_t i = 0; i < total.size(); ++ i) {
+                if (marked[i] || ! total_boxes[i].contains(pt))
+                    continue;
+                if (total[i].contains(pt, true)) {
+                    marked[i] = true;
+                    break;
+                }
+            }
+        }
+    };
+    std::vector<bool> keep(total.size(), false);
+    mark_components(base, keep);
+    if (std::find(keep.begin(), keep.end(), true) == keep.end())
+        // Never drop geometry when the point test missed every base piece.
+        std::fill(keep.begin(), keep.end(), true);
+    std::vector<bool> growth_keep(total.size(), false);
+    mark_components(growth, growth_keep);
+    ExPolygons result;
+    result.reserve(total.size());
+    Polygons   filled_voids;
+    for (size_t i = 0; i < total.size(); ++ i) {
+        if (! keep[i])
+            continue;
+        ExPolygon component = total[i];
+        if (! component.holes.empty()) {
+            Polygons holes;
+            for (Polygon &hole : component.holes) {
+                const Polygons hole_poly{ hole };
+                // A void is free to fill only when it lies entirely in free space, does not
+                // overlap any protected interface region or contact, was bridged by this growth
+                // and lies inside the 45 degree allowance of the previous layer's printed support.
+                const bool free_void = (free_space.empty() || diff(hole_poly, free_space).empty()) &&
+                    (non_fillable.empty() || intersection(hole_poly, non_fillable).empty()) &&
+                    ! growth_near.empty() && ! intersection(hole_poly, growth_near).empty() &&
+                    ! allowed_tolerant.empty() && diff(hole_poly, allowed_tolerant).empty();
+                if (free_void)
+                    filled_voids.emplace_back(std::move(hole));
+                else
+                    holes.emplace_back(std::move(hole));
+            }
+            component.holes = std::move(holes);
+        }
+        if (growth_keep[i])
+            added_out.emplace_back(component);
+        result.emplace_back(std::move(component));
+    }
+    if (! filled_voids.empty()) {
+        const ExPolygons filled = union_ex(filled_voids);
+        expolygons_append(added_out, filled);
+        expolygons_append(result, filled);
+    }
+    // Guard against a vertex probe missing a base component (e.g. a union boundary reorder):
+    // never drop base geometry, keep any missing part of the baseline untouched.
+    if (! base.empty()) {
+        ExPolygons missing = diff_ex(base, result);
+        if (! missing.empty())
+            expolygons_append(result, std::move(missing));
+    }
+    return result;
+}
+
+Polygons close_grown_sections(const Polygons &base,
+                              const Polygons &non_fillable,
+                              const Polygons &allowed,
+                              float           closing_distance)
+{
+    if (base.empty() || closing_distance <= 0.f)
+        return base;
+    // closing() only adds area (base is a subset of closing(base)). Merge only the added part
+    // back, keep it out of the protected interface regions and contacts so those stay identical
+    // to the disabled case, and keep it inside the 45 degree allowance when one is given.
+    Polygons added = diff(closing(base, closing_distance), base);
+    if (! added.empty() && ! allowed.empty())
+        added = intersection(added, allowed);
+    if (! added.empty() && ! non_fillable.empty())
+        added = diff(added, non_fillable);
+    if (added.empty())
+        return base;
+    Polygons result = base;
+    polygons_append(result, added);
+    return union_(result);
+}
+
 Polygons expand_slices_in_free_space(const Polygons &slices,
                                      const Polygons &free_space,
                                      const Polygons &wall_band,
                                      coord_t        max_extra)
 {
-    if (slices.empty() || free_space.empty() || max_extra <= 0)
+    if (slices.empty() || free_space.empty() || wall_band.empty() || max_extra <= 0)
         return slices;
-    const ExPolygons base = union_ex(slices);
-    const ExPolygons free_components = union_ex(free_space);
-    if (base.empty() || free_components.empty())
+    ExPolygons base, growth;
+    if (! compute_expanded_slices(slices, free_space, wall_band, max_extra, base, growth))
         return slices;
-    const ExPolygons band = union_ex(wall_band);
-
-    ExPolygons growth;
-    for (const ExPolygon &component : free_components) {
-        // Isolate each free-space component: a grown section can never leak into a neighbouring
-        // cavity across a wall, even when max_extra is larger than the wall thickness.
-        const ExPolygons seed = intersection_ex(base, ExPolygons{ component });
-        if (seed.empty())
-            continue;
-        const ExPolygons grown  = offset_ex(seed, float(max_extra), jtRound, 1.0);
-        if (grown.empty())
-            continue;
-        const ExPolygons banded = band.empty() ? ExPolygons{} : intersection_ex(grown, band);
-        if (banded.empty())
-            continue;
-        const ExPolygons expanded = intersection_ex(banded, ExPolygons{ component });
-        expolygons_append(growth, expanded);
-    }
-    if (growth.empty())
-        return slices;
-
-    // Drop growth that ended up disconnected from the original sections (e.g. a wall-band patch
-    // reached only through free space outside the band).
-    ExPolygons total = base;
-    expolygons_append(total, growth);
-    total = union_ex(total);
-    ExPolygons kept;
-    kept.reserve(total.size());
-    bool added = false;
-    for (ExPolygon &component : total) {
-        if (!intersection_ex(ExPolygons{ component }, base).empty()) {
-            if (area(diff_ex(ExPolygons{ component }, base)) > tiny_area_threshold())
-                added = true;
-            kept.emplace_back(std::move(component));
-        }
-    }
-    if (!added || kept.empty())
-        return slices;
-    return to_polygons(kept);
+    return to_polygons(union_ex(base, growth));
 }
 
 Polygons limit_added_growth(const Polygons &current_slices,
@@ -3880,7 +4056,7 @@ Polygons limit_added_growth(const Polygons &current_slices,
     const ExPolygons added   = diff_ex(expanded, current);
     if (added.empty())
         return current_slices;
-    const ExPolygons allowed = offset_ex(union_ex(previous_support), float(max_step), jtRound, 1.0);
+    const ExPolygons allowed = offset_ex(union_ex(previous_support), float(max_step), jtRound, scaled<float>(0.03));
     if (allowed.empty())
         return current_slices;
     const ExPolygons limited_added = intersection_ex(added, allowed);
@@ -3906,6 +4082,9 @@ void organic_draw_branches(
     // Output:
     SupportGeneratorLayersPtr       &intermediate_layers,
     SupportGeneratorLayerStorage    &layer_storage,
+
+    coord_t                          interface_halo_top,
+    coord_t                          interface_halo_bottom,
 
     std::function<void()>            throw_on_cancel)
 {
@@ -4406,44 +4585,142 @@ void organic_draw_branches(
     // squeezed into a narrow channel fills that channel instead of staying a thin circle. Runs
     // bottom-up serially because every layer is limited to one printable slope step above the
     // previous layer's support. Branch center lines, forks and merges are already fixed here; only
-    // the section outline changes. Layers carrying bottom contacts are left untouched in v1.
+    // the section outline changes. Growth is kept out of the top / bottom contact interface
+    // regions (protected) so every interface layer stays identical to the disabled case while
+    // unrelated branches on the same layers keep widening.
     const PrintObjectConfig &object_config = print_object.config();
     const coord_t max_extra = scaled<coord_t>(object_config.tree_support_channel_expansion_max.value);
-    if (object_config.tree_support_channel_expansion.value && max_extra > 0) {
+    // Filled by the expansion pass and reused by the final pass to identify the voids the
+    // channel expansion encloses. Empty when the expansion is disabled.
+    std::vector<Polygons> protected_regions;
+    std::vector<Polygons> free_layers;
+    // Per layer: whether the expansion actually added geometry, the effective growth polygons and
+    // the 45 degree allowance (from the previous layer's printed support) that voids bridged by
+    // the growth must lie inside to be filled. Empty when the expansion is disabled.
+    std::vector<bool>     layer_grown;
+    std::vector<Polygons> layer_growth;
+    std::vector<Polygons> layer_fill_allowed;
+    // Single source of truth for the option gate (see SupportParameters): organic style, option on
+    // and a non zero per side cap.
+    if (interface_placer.support_parameters.tree_channel_expansion) {
         // Fixed 45 degree slope limit, independent of tree_support_branch_angle_organic (which may be 0).
         const coord_t max_step   = std::max<coord_t>(1, config.layer_height);
         const coord_t roi_margin = max_extra + config.support_line_width + scaled<coord_t>(1.);
         const size_t  num_layers = std::min(move_bounds.size(), slices.size());
-        // Layers that carry (or will be replaced by) top contact interface geometry are left
-        // untouched: the final pass diffs the contacts out of the base, so widening a base layer
-        // here would either vanish or feed a phantom "previous support" that lets the next layer
-        // jump by more than one slope step.
-        std::vector<bool> interface_layer(num_layers, false);
-        const size_t      roof_layers = std::max<size_t>(1, size_t(config.settings.support_roof_layers));
+        const SupportParameters &channel_params = interface_placer.support_parameters;
+
+        auto layer_bottom_z = [&slicing_params, &config](size_t raw_layer) -> double {
+            if (raw_layer > 0)
+                return layer_z(slicing_params, config, raw_layer - 1);
+            const double z0 = layer_z(slicing_params, config, 0);
+            return z0 < 0. ? z0 - slicing_params.layer_height : 0.;
+        };
+
+        // Layers that generate_interface_layers() receives as non null intermediate layers in the
+        // disabled (baseline) run. Growth is restricted to those layers so enabling the expansion
+        // never creates an intermediate layer the disabled configuration does not have. char (not
+        // vector<bool>) because the parallel loop below writes distinct elements concurrently.
+        std::vector<char> baseline_intermediate(num_layers, 0);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, num_layers, 1),
+            [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t l = range.begin(); l < range.end(); ++ l) {
+                const Slice &slice = slices[l];
+                if (slice.polygons.empty())
+                    continue;
+                Polygons base = slice.polygons;
+                if (l < top_contacts.size() && top_contacts[l] != nullptr && ! top_contacts[l]->polygons.empty())
+                    base = diff(base, top_contacts[l]->polygons);
+                if (! base.empty() && ! slice.bottom_contacts.empty())
+                    base = diff(base, slice.bottom_contacts);
+                baseline_intermediate[l] = ! base.empty();
+            }
+        }, tbb::simple_partitioner());
+
+        std::vector<size_t>   intermediate_raw;
+        std::vector<coordf_t> intermediate_zs;
+        for (size_t l = 0; l < num_layers; ++ l)
+            if (baseline_intermediate[l]) {
+                intermediate_raw.push_back(l);
+                intermediate_zs.push_back(layer_z(slicing_params, config, l));
+            }
+
+        // Protected regions: growth is subtracted from them at every layer. The windows follow the
+        // compressed intermediate layer list and print_z rule of SupportCommon.cpp
+        // generate_interface_layers(), so empty intermediate layers do not shift a window.
+        protected_regions.resize(num_layers);
+        const size_t top_window = channel_params.has_top_contacts && channel_params.num_top_interface_layers > 0 ?
+            int(channel_params.num_top_interface_layers) - 1 : 0;
         for (size_t l = 0; l < std::min(top_contacts.size(), num_layers); ++ l) {
             if (top_contacts[l] == nullptr || top_contacts[l]->polygons.empty())
                 continue;
-            const size_t first = l + 1 > roof_layers ? l + 1 - roof_layers : 0;
-            for (size_t k = first; k <= l; ++ k)
-                interface_layer[k] = true;
-        }
-        Polygons previous_support;
-        for (LayerIndex layer_idx = 0; layer_idx < LayerIndex(num_layers); ++ layer_idx) {
-            throw_on_cancel();
-            Slice &slice = slices[layer_idx];
-            if (slice.polygons.empty()) {
-                previous_support.clear();
+            const Polygons halo = offset(top_contacts[l]->polygons, float(interface_halo_top), jtRound, scaled<float>(0.01));
+            if (halo.empty())
                 continue;
+            const coordf_t contact_z        = top_contacts[l]->print_z;
+            const coordf_t contact_bottom_z = top_contacts[l]->bottom_z;
+            for (size_t i = 0; i < intermediate_raw.size(); ++ i) {
+                if (intermediate_zs[i] > contact_z + EPSILON)
+                    break;
+                if (top_window > 0) {
+                    const coordf_t top_z = intermediate_zs[std::min(intermediate_zs.size() - 1, i + size_t(top_window) - 1)];
+                    if (contact_bottom_z - EPSILON > top_z)
+                        continue;
+                } else if (std::abs(intermediate_zs[i] - contact_z) > EPSILON)
+                    continue;
+                polygons_append(protected_regions[intermediate_raw[i]], halo);
             }
-            const bool skip_layer = !slice.bottom_contacts.empty() || interface_layer[layer_idx];
-            if (! skip_layer) {
-                const Polygons current = slice.polygons;
-                BoundingBox    roi     = get_extents(current);
+        }
+        // generate_interface_layers() projects a bottom contact printed at z_l into the compressed
+        // intermediate layers whose bottom_z lies in the allowance window above it (Organic does
+        // not subtract the separately printed contact layer). Protect exactly those layers so the
+        // bottom interface polygons stay identical to the disabled case.
+        const size_t bottom_layers = channel_params.has_bottom_contacts ?
+            channel_params.num_bottom_interface_layers : 0;
+        for (size_t l = 0; l < num_layers && bottom_layers > 0; ++ l) {
+            if (slices[l].bottom_contacts.empty())
+                continue;
+            const Polygons halo = offset(slices[l].bottom_contacts, float(interface_halo_bottom), jtRound, scaled<float>(0.01));
+            if (halo.empty())
+                continue;
+            const coordf_t contact_z = layer_z(slicing_params, config, l);
+            for (size_t i = 0; i < intermediate_raw.size(); ++ i) {
+                const size_t raw = intermediate_raw[i];
+                if (contact_z - EPSILON > layer_bottom_z(raw))
+                    continue;
+                const size_t window_idx = i >= bottom_layers ? i - bottom_layers + 1 : 0;
+                if (contact_z < layer_bottom_z(intermediate_raw[window_idx]) - EPSILON)
+                    continue;
+                polygons_append(protected_regions[raw], halo);
+            }
+        }
+        std::vector<const Polygons*> collisions(num_layers, nullptr);
+        for (size_t l = 0; l < num_layers; ++ l)
+            if (! slices[l].polygons.empty())
+                collisions[l] = &volumes.getCollision(0, LayerIndex(l), false);
+        std::vector<ExPolygons>  base_layers(num_layers);
+        std::vector<ExPolygons>  growth_layers(num_layers);
+        free_layers.resize(num_layers);
+        layer_grown.assign(num_layers, false);
+        layer_growth.resize(num_layers);
+        layer_fill_allowed.resize(num_layers);
+        std::vector<Polygons>    base_allowed(num_layers);
+        std::vector<BoundingBox> growth_boxes(num_layers);
+        // Phase 1: expand every layer's sections in parallel. This is the expensive part on large
+        // plates and each layer only depends on its own free space, not on the previous layer.
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, num_layers, 1),
+            [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
+                throw_on_cancel();
+                const Slice &slice = slices[layer_idx];
+                if (slice.polygons.empty())
+                    continue;
+                const Polygons &current = slice.polygons;
+                BoundingBox     roi     = get_extents(current);
                 // Restrict the free-space booleans to the neighbourhood of this layer's sections.
                 roi.offset(roi_margin);
                 const Polygons roi_polygon = { roi.polygon() };
                 const Polygons forbidden   = ClipperUtils::clip_clipper_polygons_with_subject_bbox(
-                    volumes.getCollision(0, layer_idx, false), roi);
+                    *collisions[layer_idx], roi);
                 Polygons free_space = intersection(roi_polygon,
                     ClipperUtils::clip_clipper_polygons_with_subject_bbox(Polygons{ volumes.m_bed_area }, roi));
                 free_space = diff(free_space, forbidden);
@@ -4451,24 +4728,142 @@ void organic_draw_branches(
                     free_space = diff(free_space, ClipperUtils::clip_clipper_polygons_with_subject_bbox(
                         volumes.m_belt_floor[layer_idx], roi));
                 // Wall band: the part of the free space within max_extra of a forbidden boundary.
-                const Polygons wall_band = intersection(offset(forbidden, float(max_extra), jtRound, 1.0), free_space);
-                const Polygons desired   = expand_slices_in_free_space(current, free_space, wall_band, max_extra);
-                slice.polygons           = limit_added_growth(current, desired, previous_support, max_step);
-                slice.num_branches       = 1;
+                const Polygons wall_band = intersection(offset(forbidden, float(max_extra), jtRound, scaled<float>(0.03)), free_space);
+                compute_expanded_slices(current, free_space, wall_band, max_extra,
+                    base_layers[layer_idx], growth_layers[layer_idx]);
+                free_layers[layer_idx] = std::move(free_space);
+                if (! baseline_intermediate[layer_idx]) {
+                    // Do not create an intermediate layer the disabled configuration does not have.
+                    growth_layers[layer_idx].clear();
+                } else if (! protected_regions[layer_idx].empty() && ! growth_layers[layer_idx].empty())
+                    growth_layers[layer_idx] = diff_ex(growth_layers[layer_idx], protected_regions[layer_idx]);
+                if (! growth_layers[layer_idx].empty())
+                    growth_boxes[layer_idx] = get_extents(growth_layers[layer_idx]);
+                if (! base_layers[layer_idx].empty()) {
+                    // Precompute this layer's share of the next layer's slope allowance from the
+                    // support that actually prints as base on this layer. The contacts take over
+                    // part of the sections: bottom contacts are projection seeds that Organic
+                    // trees do not print at all, while the top contacts and the regularized
+                    // interface layers around them are printed instead of the base. The top
+                    // contacts themselves are printed, so they keep contributing.
+                    ExPolygons printed = base_layers[layer_idx];
+                    Polygons   replaced;
+                    if (! protected_regions[layer_idx].empty())
+                        polygons_append(replaced, protected_regions[layer_idx]);
+                    if (! slices[layer_idx].bottom_contacts.empty())
+                        polygons_append(replaced, slices[layer_idx].bottom_contacts);
+                    if (! replaced.empty())
+                        printed = diff_ex(printed, replaced);
+                    Polygons printed_polygons = to_polygons(printed);
+                    if (layer_idx < top_contacts.size() && top_contacts[layer_idx] != nullptr &&
+                        ! top_contacts[layer_idx]->polygons.empty())
+                        polygons_append(printed_polygons, top_contacts[layer_idx]->polygons);
+                    if (! printed_polygons.empty())
+                        // offset(A ∪ B) = offset(A) ∪ offset(B) for a positive round offset, so
+                        // the serial pass only has to offset the (small) added growth.
+                        base_allowed[layer_idx] = offset(printed_polygons, float(max_step), jtRound, scaled<float>(0.03));
+                }
             }
-            // Effective geometry of this layer for the next layer's step limit: interface and bottom
-            // contacts are subtracted in the final pass, so exclude them here as well.
-            Polygons effective = slice.polygons;
-            if (! slice.bottom_contacts.empty())
-                effective = diff(effective, slice.bottom_contacts);
-            if (layer_idx < LayerIndex(top_contacts.size()) && top_contacts[layer_idx] != nullptr && ! top_contacts[layer_idx]->polygons.empty())
-                effective = diff(effective, top_contacts[layer_idx]->polygons);
-            previous_support = std::move(effective);
+        }, tbb::simple_partitioner());
+        // Phase 1b: clip each layer's base allowance to the bounding box of the next layer's
+        // added growth. That growth cannot reach outside its own bounding box, so the allowance
+        // (which spans the whole model's support) only has to keep its contours inside the box
+        // for the serial pass's intersection to be exact. The box is expanded by the expansion cap
+        // and line width because voids bridged between a section and its growth (and the closing
+        // additions) can extend past the growth bounding box towards the baseline section.
+        const coord_t allowance_margin = max_extra + config.support_line_width + scaled<coord_t>(1.);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, num_layers > 1 ? num_layers - 1 : 0, 1),
+            [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
+                if (growth_boxes[layer_idx + 1].defined && ! base_allowed[layer_idx].empty()) {
+                    BoundingBox clip_box = growth_boxes[layer_idx + 1];
+                    clip_box.offset(allowance_margin);
+                    base_allowed[layer_idx] = ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+                        base_allowed[layer_idx], clip_box);
+                }
+            }
+        }, tbb::simple_partitioner());
+        // Phase 2: limit each layer's added growth to one 45 degree step above the previous
+        // layer's printed support, bottom-up. The base share of the allowance was offset in
+        // parallel above; only the small per-layer added growth is offset here.
+        Polygons previous_base_allowed;
+        Polygons previous_limited_allowed;
+        for (size_t layer_idx = 0; layer_idx < num_layers; ++ layer_idx) {
+            throw_on_cancel();
+            ExPolygons &base = base_layers[layer_idx];
+            if (base.empty()) {
+                previous_base_allowed.clear();
+                previous_limited_allowed.clear();
+                continue;
+            }
+            // Nothing ramps on top of this layer when the next one has no added growth.
+            const bool next_needs_allowance = layer_idx + 1 < num_layers && ! growth_layers[layer_idx + 1].empty();
+            const bool clip_to_next_box     = layer_idx + 1 < num_layers && growth_boxes[layer_idx + 1].defined;
+            ExPolygons limited;
+            Polygons   allowed_for_layer;
+            ExPolygons &growth = growth_layers[layer_idx];
+            if (! growth.empty() && (! previous_base_allowed.empty() || ! previous_limited_allowed.empty())) {
+                // The clip is the union of the precomputed base allowance and the previous
+                // layer's allowance from its added growth; Clipper unions them as one clip.
+                // Both were already clipped to this layer's growth box (the base share in
+                // parallel above, the added growth share when it was built), so the sweep only
+                // carries the allowance contours near this layer's growth.
+                allowed_for_layer = std::move(previous_base_allowed);
+                polygons_append(allowed_for_layer, previous_limited_allowed);
+                limited = intersection_ex(growth, allowed_for_layer);
+            }
+            if (! limited.empty()) {
+                // Merge the growth with the sections: growth not connected to any section would
+                // print as a detached island hovering over the previous layer, and a void enclosed
+                // between a section and its growth would print its boundary walls inside the
+                // previous layer's support where nothing can hold them. A void is only filled when
+                // it is bridged by this growth and lies inside the 45 degree allowance above.
+                Polygons non_fillable = protected_regions[layer_idx];
+                if (! slices[layer_idx].bottom_contacts.empty())
+                    polygons_append(non_fillable, slices[layer_idx].bottom_contacts);
+                ExPolygons added;
+                const ExPolygons merged = merge_added_growth(union_ex(base, limited), base, limited,
+                    free_layers[layer_idx], non_fillable, allowed_for_layer, added);
+                if (! merged.empty()) {
+                    slices[layer_idx].polygons     = to_polygons(merged);
+                    slices[layer_idx].num_branches = 1;
+                    // Record the geometry this layer actually gained, so the final pass only closes
+                    // and fills voids on layers that really grew, and only voids bridged by it.
+                    const ExPolygons effective_growth = diff_ex(merged, base);
+                    if (! effective_growth.empty()) {
+                        layer_grown[layer_idx]        = true;
+                        layer_growth[layer_idx]       = to_polygons(effective_growth);
+                        layer_fill_allowed[layer_idx] = allowed_for_layer;
+                    }
+                    // The printed support section is the widened base plus the contacts, which
+                    // are still part of slice.polygons here (the final pass diffs them out
+                    // later), so the next layer ramps from what gets printed.
+                    ExPolygons added_print = added;
+                    if (! non_fillable.empty() && ! added_print.empty())
+                        added_print = diff_ex(added_print, non_fillable);
+                    if (next_needs_allowance && ! added_print.empty()) {
+                        previous_limited_allowed = to_polygons(offset_ex(added_print, float(max_step), jtRound, scaled<float>(0.04)));
+                        if (clip_to_next_box) {
+                            BoundingBox clip_box = growth_boxes[layer_idx + 1];
+                            clip_box.offset(allowance_margin);
+                            previous_limited_allowed = ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+                                previous_limited_allowed, clip_box);
+                        }
+                    } else
+                        previous_limited_allowed.clear();
+                } else
+                    previous_limited_allowed.clear();
+            } else {
+                previous_limited_allowed.clear();
+            }
+            previous_base_allowed = std::move(base_allowed[layer_idx]);
         }
     }
 
     tbb::parallel_for(tbb::blocked_range<size_t>(0, std::min(move_bounds.size(), slices.size()), 1),
-        [&print_object, &config, &slices, &bottom_contacts, &top_contacts, &intermediate_layers, &layer_storage, &throw_on_cancel](const tbb::blocked_range<size_t> &range) {
+        [&print_object, &config, &slices, &bottom_contacts, &top_contacts, &intermediate_layers, &layer_storage,
+         &protected_regions, &free_layers, &layer_grown, &layer_growth, &layer_fill_allowed,
+         &throw_on_cancel](const tbb::blocked_range<size_t> &range) {
         for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++layer_idx) {
             Slice &slice = slices[layer_idx];
             assert(intermediate_layers[layer_idx] == nullptr);
@@ -4478,16 +4873,31 @@ void organic_draw_branches(
             Polygons bottom_contact_polygons = slice.bottom_contacts.empty() ? Polygons{} :
                 (slice.num_branches > 1 ? union_(slice.bottom_contacts) : std::move(slice.bottom_contacts));
 
+            SupportGeneratorLayer *top_contact_layer = top_contacts.empty() ? nullptr : top_contacts[layer_idx];
             if (! base_layer_polygons.empty()) {
                 // Most of the time in this function is this union call. Can take 300+ ms when a lot of areas are to be unioned.
                 base_layer_polygons = smooth_outward(union_(base_layer_polygons), config.support_line_width); //FIXME was .smooth(50);
                 //smooth_outward(closing(std::move(bottom), closing_distance + minimum_island_radius, closing_distance, SUPPORT_SURFACES_OFFSET_PARAMETERS), smoothing_distance) :
                 // simplify a bit, to ensure the output does not contain outrageous amounts of vertices. Should not be necessary, just a precaution.
                 base_layer_polygons = polygons_simplify(base_layer_polygons, std::min(scaled<double>(0.03), double(config.resolution)));
+                if (layer_idx < layer_grown.size() && layer_grown[layer_idx]) {
+                    // The expansion merges branch sections with thin growth along narrow bays. Outward
+                    // smoothing folds such a bay into a narrow flap whose walls shift relative to the
+                    // neighbouring layers, so close the narrow bays after smoothing. Only layers that
+                    // really grew are closed, and closing additions stay out of the protected
+                    // interface regions and the contacts.
+                    Polygons non_fillable = layer_idx < protected_regions.size() ? protected_regions[layer_idx] : Polygons{};
+                    if (top_contact_layer != nullptr && ! top_contact_layer->polygons.empty())
+                        polygons_append(non_fillable, top_contact_layer->polygons);
+                    if (! bottom_contact_polygons.empty())
+                        polygons_append(non_fillable, bottom_contact_polygons);
+                    base_layer_polygons = close_grown_sections(base_layer_polygons, non_fillable,
+                        layer_idx < layer_fill_allowed.size() ? layer_fill_allowed[layer_idx] : Polygons{},
+                        float(0.5 * config.support_line_width));
+                }
             }
 
             // Subtract top contact layer polygons from support base.
-            SupportGeneratorLayer *top_contact_layer = top_contacts.empty() ? nullptr : top_contacts[layer_idx];
             if (top_contact_layer && ! top_contact_layer->polygons.empty() && ! base_layer_polygons.empty()) {
                 base_layer_polygons = diff(base_layer_polygons, top_contact_layer->polygons);
                 if (! bottom_contact_polygons.empty())
@@ -4503,7 +4913,48 @@ void organic_draw_branches(
             if (! base_layer_polygons.empty()) {
                 SupportGeneratorLayer *base_layer = intermediate_layers[layer_idx] = &layer_allocate(
                     layer_storage, SupporLayerType::Base, print_object.slicing_parameters(), config, layer_idx);
-                base_layer->polygons = union_(base_layer_polygons);
+                const bool grown_layer = layer_idx < layer_grown.size() && layer_grown[layer_idx];
+                if (! grown_layer) {
+                    // Layer did not grow: identical to the disabled path (no closing, no void fill).
+                    base_layer->polygons = union_(base_layer_polygons);
+                } else {
+                    // The outward smoothing above closes the mouths of narrow gaps between a
+                    // section and the channel growth around it, enclosing voids inside the
+                    // support. Fill only voids bridged by this layer's growth and lying in the
+                    // free space, outside the protected interface regions and contacts, and
+                    // inside the 45 degree allowance of the previous layer's printed support.
+                    ExPolygons base_ex = union_ex(base_layer_polygons);
+                    Polygons   non_fillable = layer_idx < protected_regions.size() ? protected_regions[layer_idx] : Polygons{};
+                    if (top_contact_layer != nullptr && ! top_contact_layer->polygons.empty())
+                        polygons_append(non_fillable, top_contact_layer->polygons);
+                    if (! bottom_contacts.empty() && bottom_contacts[layer_idx] != nullptr)
+                        polygons_append(non_fillable, bottom_contacts[layer_idx]->polygons);
+                    const Polygons &free_space = free_layers[layer_idx];
+                    const Polygons  growth_polygons = layer_idx < layer_growth.size() ? layer_growth[layer_idx] : Polygons{};
+                    const Polygons  growth_near = growth_polygons.empty() ? Polygons{} :
+                        offset(growth_polygons, float(scaled<coord_t>(0.01)), jtRound, scaled<float>(0.01));
+                    const Polygons &allowed = layer_idx < layer_fill_allowed.size() ? layer_fill_allowed[layer_idx] : Polygons{};
+                    const Polygons  allowed_tolerant = allowed.empty() ? Polygons{} :
+                        offset(allowed, float(scaled<coord_t>(0.1)), jtRound, scaled<float>(0.01));
+                    for (ExPolygon &component : base_ex) {
+                        if (component.holes.empty())
+                            continue;
+                        Polygons holes;
+                        for (Polygon &hole : component.holes) {
+                            const Polygons hole_poly{ hole };
+                            const bool fillable =
+                                (free_space.empty() || diff(hole_poly, free_space).empty()) &&
+                                (non_fillable.empty() || intersection(hole_poly, non_fillable).empty()) &&
+                                ! growth_near.empty() && ! intersection(hole_poly, growth_near).empty() &&
+                                ! allowed_tolerant.empty() && diff(hole_poly, allowed_tolerant).empty();
+                            if (fillable)
+                                continue;
+                            holes.emplace_back(std::move(hole));
+                        }
+                        component.holes = std::move(holes);
+                    }
+                    base_layer->polygons = to_polygons(base_ex);
+                }
             }
 
             throw_on_cancel();

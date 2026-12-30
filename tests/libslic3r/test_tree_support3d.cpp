@@ -351,3 +351,118 @@ TEST_CASE("Expansion handles empty inputs and leaves holes unfilled", "[TreeSupp
         CHECK_THAT(area_mm2(diff_ex(result, holed_free)), WithinAbs(0., 0.01));
     }
 }
+
+TEST_CASE("Closing a grown layer keeps the baseline and never enters protected regions", "[TreeSupport3D]")
+{
+    // Two 4 mm wide bars separated by a 0.3 mm gap: a 0.21 mm closing bridges the gap.
+    const Polygons base = { square(0., 0., 4., 10.), square(4.3, 0., 8.3, 10.) };
+    const Polygons bridge_zone = { square(3.8, 0., 4.5, 10.) };
+
+    SECTION("Without protection the narrow gap is closed and the baseline is kept") {
+        const Polygons result = TreeSupport3D::close_grown_sections(base, Polygons{}, Polygons{}, float(scale_(0.21)));
+        CHECK_THAT(area_mm2(diff_ex(base, result)), WithinAbs(0., 0.01));
+        CHECK(area_mm2(result) > area_mm2(base) + 1.0);
+        CHECK(area_mm2(intersection(result, bridge_zone)) > area_mm2(intersection(base, bridge_zone)) + 1.0);
+    }
+    SECTION("Protected regions are not modified by closing") {
+        const Polygons result = TreeSupport3D::close_grown_sections(base, bridge_zone, Polygons{}, float(scale_(0.21)));
+        CHECK_THAT(area_mm2(diff_ex(base, result)), WithinAbs(0., 0.01));
+        CHECK_THAT(area_mm2(intersection(result, bridge_zone)), WithinAbs(area_mm2(intersection(base, bridge_zone)), 0.01));
+        // Area outside the protected bridge zone may still be closed.
+        CHECK(area_mm2(result) >= area_mm2(base) - 0.01);
+    }
+    SECTION("Closing additions stay inside the slope allowance") {
+        const Polygons allowed = { square(0., 0., 2., 10.) }; // does not cover the gap at x 4..4.3
+        const Polygons result = TreeSupport3D::close_grown_sections(base, Polygons{}, allowed, float(scale_(0.21)));
+        CHECK_THAT(area_mm2(diff_ex(base, result)), WithinAbs(0., 0.01));
+        const Polygons added = diff(result, base);
+        CHECK_THAT(area_mm2(diff_ex(added, allowed)), WithinAbs(0., 0.01));
+    }
+}
+
+namespace {
+
+// A base strip and a U shaped growth together enclose a 5 x 6 mm void (x 3..8, y 2..8).
+ExPolygons enclosed_void_layer(ExPolygons &base_out, ExPolygons &growth_out)
+{
+    ExPolygon base;
+    base.contour = square(0., 0., 3., 10.);
+    base_out = { base };
+
+    Polygon growth;
+    growth.points = {
+        Point::new_scale(3., 0.),  Point::new_scale(10., 0.), Point::new_scale(10., 10.),
+        Point::new_scale(3., 10.), Point::new_scale(3., 8.),  Point::new_scale(8., 8.),
+        Point::new_scale(8., 2.),  Point::new_scale(3., 2.)
+    };
+    ExPolygon growth_ex;
+    growth_ex.contour = growth;
+    growth_out = { growth_ex };
+
+    ExPolygon total;
+    total.contour = square(0., 0., 10., 10.);
+    Polygon hole = square(3., 2., 8., 8.);
+    hole.reverse();
+    total.holes.emplace_back(std::move(hole));
+    return { total };
+}
+
+} // namespace
+
+TEST_CASE("A void bridged by growth is only filled inside the 45 degree allowance", "[TreeSupport3D]")
+{
+    ExPolygons base, growth;
+    const ExPolygons total = enclosed_void_layer(base, growth);
+    const Polygons free_space = { square(0., 0., 10., 10.) };
+
+    SECTION("A void inside the allowance is filled") {
+        const Polygons allowed = { square(0., 0., 10., 10.) };
+        ExPolygons added;
+        const ExPolygons result = union_ex(TreeSupport3D::merge_added_growth(total, base, growth, free_space, Polygons{}, allowed, added));
+        REQUIRE(result.size() == 1);
+        CHECK(result.front().holes.empty());
+        CHECK_THAT(area_mm2(result), WithinAbs(100., 0.1));
+    }
+    SECTION("A void extending outside the allowance is kept") {
+        const Polygons allowed = { square(0., 0., 5., 10.) }; // void reaches x = 8, outside allowed
+        ExPolygons added;
+        const ExPolygons result = union_ex(TreeSupport3D::merge_added_growth(total, base, growth, free_space, Polygons{}, allowed, added));
+        REQUIRE(result.size() == 1);
+        CHECK(result.front().holes.size() == 1);
+        CHECK_THAT(area_mm2(result), WithinAbs(70., 0.1)); // 100 - 5*6 void
+    }
+    SECTION("No allowance keeps the void open") {
+        ExPolygons added;
+        const ExPolygons result = union_ex(TreeSupport3D::merge_added_growth(total, base, growth, free_space, Polygons{}, Polygons{}, added));
+        REQUIRE(result.size() == 1);
+        CHECK(result.front().holes.size() == 1);
+        CHECK_THAT(area_mm2(result), WithinAbs(70., 0.1));
+    }
+    SECTION("Without growth a baseline void is kept open") {
+        // A layer that did not grow emits no growth and must not fill baseline voids (the caller
+        // skips merge entirely, but the merge helper itself also refuses to fill without growth).
+        ExPolygons added;
+        const ExPolygons result = union_ex(TreeSupport3D::merge_added_growth(total, base, ExPolygons{}, free_space, Polygons{}, Polygons{ square(0., 0., 10., 10.) }, added));
+        REQUIRE(result.size() == 1);
+        CHECK(result.front().holes.size() == 1);
+        CHECK_THAT(area_mm2(result), WithinAbs(70., 0.1));
+    }
+}
+
+TEST_CASE("Every base component is kept even when the vertex probe misses one", "[TreeSupport3D]")
+{
+    ExPolygons base, growth;
+    const ExPolygons total = enclosed_void_layer(base, growth);
+    // Simulate a probe miss: add a base component that is not covered by total.
+    ExPolygon extra;
+    extra.contour = square(20., 0., 23., 10.);
+    base.emplace_back(extra);
+    const Polygons allowed = { square(0., 0., 30., 10.) };
+    const Polygons free_space = { square(0., 0., 30., 10.) };
+    ExPolygons added;
+    const ExPolygons result = TreeSupport3D::merge_added_growth(total, base, growth, free_space, Polygons{}, allowed, added);
+
+    // The baseline geometry is never dropped: the extra component is preserved.
+    const ExPolygons missing = diff_ex(base, result);
+    CHECK_THAT(area_mm2(missing), WithinAbs(0., 0.01));
+}

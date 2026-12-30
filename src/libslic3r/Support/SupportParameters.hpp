@@ -220,6 +220,13 @@ struct SupportParameters {
                 support_style = smsGrid;
             }
         }
+        // True only when organic channel expansion will actually run (see organic_draw_branches):
+        // organic tree supports with the option enabled and a non zero per side cap. Support
+        // toolpath generation keys its layer to layer stable seam on this flag so the disabled
+        // configuration keeps producing the same paths as before.
+        this->tree_channel_expansion = object_config.tree_support_channel_expansion.value &&
+            scaled<coord_t>(object_config.tree_support_channel_expansion_max.value) > 0 &&
+            support_style == smsTreeOrganic;
     }
     // Zero-gap interface flags for top / bottom contact.
     bool                    zero_gap_interface_top;
@@ -294,6 +301,8 @@ struct SupportParameters {
     bool                    with_sheath;
     // Branches of organic supports with area larger than this threshold will be extruded with double lines.
     double                  tree_branch_diameter_double_wall_area_scaled = 0.25 * sqr(scaled<double>(5.0)) * M_PI;;
+    // Organic channel expansion is enabled and will widen the branch sections of this object.
+    bool                    tree_channel_expansion;
 
     float 					raft_angle_1st_layer;
     float 					raft_angle_base;
