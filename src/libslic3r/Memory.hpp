@@ -36,9 +36,10 @@ size_t peak_process_rss_bytes();
 //   Windows:          only the oneTBB caches: the Win32 heap has no call that returns its unused
 //                     pages without also evicting the process working set, which is what
 //                     trim_process_memory() adds. The CRT heap therefore stays as it is here.
-// Returns true when the oneTBB command succeeded. That, like every return value below, reports
-// that the mechanism ran, never how much it reclaimed: malloc_trim(0) returns 0 when the heap had
-// nothing to give, which is not a failure. Safe to call from any thread and at any point.
+// Returns true when the oneTBB command was accepted (TBBMALLOC_OK or TBBMALLOC_NO_EFFECT). That,
+// like every return value below, reports that the mechanism ran, never how much it reclaimed:
+// NO_EFFECT and malloc_trim(0) returning 0 both mean nothing was there to give back, which is not
+// a failure. Safe to call from any thread and at any point.
 bool trim_allocator_caches();
 
 // trim_allocator_caches() plus the platform's working-set reclaim:

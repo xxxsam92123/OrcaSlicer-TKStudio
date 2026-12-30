@@ -13,6 +13,7 @@
 #include "GCode/SpiralVase.hpp"
 #include "GCode/PressureEqualizer.hpp"
 #include "GCode/SmallAreaInfillFlowCompensator.hpp"
+#include "GCode/SpareBlocks.hpp"
 #include "GCode/CoolingBuffer.hpp"
 #include "GCode/AdaptivePAProcessor.hpp"
 #include "GCode/ExternalBridgeSeams.hpp"
@@ -70,6 +71,7 @@
 #include <Shiny/ShinyMacros.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <boost/algorithm/string/predicate.hpp>
@@ -125,6 +127,7 @@
 
 #include "SVG.hpp"
 
+#include <tbb/concurrent_queue.h>
 #include <tbb/parallel_for.h>
 #include <vector>
 #include "calib.hpp"
@@ -3468,6 +3471,7 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     // export-heavy run, so give the allocator's share of it back here rather than at the next
     // slice. Allocator caches only: the caller still reads this print's layers.
     trim_allocator_caches();
+    trim_process_memory();
 
     {
         LifecycleEventContext ctx;
@@ -3803,8 +3807,8 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     // The payload request is settled inside init_gcode_processor(), after the reset it starts
     // with: the pre-heat injector can still overrule it (see GCodeProcessor::materialize_moves()).
     DoExport::init_gcode_processor(print.config(), m_processor, print.get_layered_nozzle_group_result(), preview_payload);
-    // Reserve the move payload from the sliced geometry before anything is appended to it: this
-    // result's moves are released after every plate of a many-plate project, so the vector starts
+    // Estimate the move payload from the sliced geometry before anything is appended to it: this
+    // result's moves are released after every plate of a many-plate project, so the payload starts
     // from the dummy move each time and can only be sized from an estimate. A pass that does not
     // store the payload has nothing to size.
     if (m_processor.materialize_moves()) {
@@ -3827,10 +3831,10 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         // never more than 20 GiB. Commit (RAM + pagefile), not installed RAM, is what a reserve() of
         // this size is charged against, and it is what a plate actually runs out of. The ceiling is
         // deliberately the whole of that figure and not a fraction of it, because a clip is not
-        // free: the export then grows through ensure_move_capacity(), which holds the clipped block
-        // and the grown one at once. Half of the available commit was measured here and it clipped
-        // this project's plate 2 (12.92 GB asked, 9.53 GB granted), grew it to 107.3M moves, and the
-        // run died on plate 2 with 25.2 GB committed - the failure the ceiling was meant to prevent.
+        // free: the export then grows its move storage, which holds the clipped part and the grown
+        // part at once. Half of the available commit was measured here and it clipped this
+        // project's plate 2 (12.92 GB asked, 9.53 GB granted), grew it to 107.3M moves, and the run
+        // died on plate 2 with 25.2 GB committed - the failure the ceiling was meant to prevent.
         // What the ceiling does buy is the pathological estimate: an estimate that is orders of
         // magnitude off is refused up front instead of being reserved and then failing at the first
         // reallocation. When the platform cannot report a commit limit, half of the physical memory
@@ -3842,12 +3846,13 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                                                                       : 20ull * 1024 * 1024 * 1024;
         const size_t cap = std::min<size_t>(commit_budget, 20ull * 1024 * 1024 * 1024) / bytes_per_move;
         if (cap > 0 && reserved > cap) {
-            BOOST_LOG_TRIVIAL(info) << boost::format("preview payload: reservation capped to %1% moves (the estimate asked for %2%)")
+            BOOST_LOG_TRIVIAL(info) << boost::format("preview payload: move estimate capped to %1% moves (the estimate asked for %2%)")
                 % cap % reserved;
             reserved = cap;
         }
-        m_processor.reserve_preview_payload(reserved);
-        BOOST_LOG_TRIVIAL(info) << boost::format("preview payload: reserved %1% moves for %2% extrusion points (arc fitting %3%)")
+        // The moves live in a block deque (GCodeProcessorResult::Moves), which allocates its blocks
+        // as the export grows, so the estimate is only reported and nothing is reserved up front.
+        BOOST_LOG_TRIVIAL(info) << boost::format("preview payload: estimated %1% moves for %2% extrusion points (arc fitting %3%)")
             % reserved % estimated_points % (arc_fitting ? "on" : "off");
     }
     set_mass_locator(m_processor, print);
@@ -5758,6 +5763,71 @@ static auto precomputed_layers_source(size_t &next_index, size_t layer_count, bo
                });
 }
 
+// Reads the layers to cool in order, slows them down in parallel, and applies the slowdown and the fan speeds in order.
+static auto cooled_layers(CoolingBuffer &cooling_buffer)
+{
+    using Layer = std::shared_ptr<CoolingLayer>;
+    return tbb::make_filter<LayerResult, Layer>(slic3r_tbb_filtermode::serial_in_order,
+               [&cooling_buffer](LayerResult in) -> Layer {
+                   if (in.nop_layer_result)
+                       return {};
+                   return cooling_buffer.read_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
+               }) &
+           tbb::make_filter<Layer, Layer>(slic3r_tbb_filtermode::parallel,
+               [&cooling_buffer](Layer layer) -> Layer {
+                   if (layer)
+                       cooling_buffer.slow_down_layer(*layer);
+                   return layer;
+               }) &
+           tbb::make_filter<Layer, std::string>(slic3r_tbb_filtermode::serial_in_order,
+               [&cooling_buffer](Layer layer) -> std::string {
+                   return layer ? cooling_buffer.write_layer(*layer) : std::string();
+               });
+}
+
+// Parses the G-code of the layers in parallel, then estimates their time in order, and last writes them and adds up the
+// masses of their extrusions in order.
+template<typename OutputStream>
+static auto layers_output(OutputStream &output_stream)
+{
+    using Parsed = GCodeReader::ParsedBuffer;
+    using Masses = std::vector<GCodeProcessor::ExtrusionMass>;
+    struct Estimated
+    {
+        Parsed gcode;
+        Masses masses;
+    };
+    // The masses and the preview moves of a layer take megabytes. This spares the estimate, the slowest stage, from waiting for
+    // new memory: it reuses the memory of the masses already added up, and the parallel stage prepares the memory of the moves.
+    struct SpareMemory
+    {
+        tbb::concurrent_queue<Masses> masses;
+        SpareBlocks                   moves{GCodeProcessorResult::MOVES_PER_BLOCK * sizeof(GCodeProcessorResult::MoveVertex)};
+        std::atomic<size_t>           lines_ahead{0};
+    };
+    auto spare = std::make_shared<SpareMemory>();
+    return tbb::make_filter<std::string, Parsed>(slic3r_tbb_filtermode::parallel,
+               [spare](std::string gcode) {
+                   Parsed parsed(std::move(gcode));
+                   // A line adds up to three moves: its own, and one at each change of its actual speed.
+                   spare->moves.prepare((spare->lines_ahead += parsed.lines_count()) * 3 / GCodeProcessorResult::MOVES_PER_BLOCK);
+                   return parsed;
+               }) &
+           tbb::make_filter<Parsed, Estimated>(slic3r_tbb_filtermode::serial_in_order,
+               [&output_stream, spare](Parsed gcode) {
+                   Masses masses;
+                   spare->masses.try_pop(masses);
+                   output_stream.estimate(gcode, masses, spare->moves);
+                   spare->lines_ahead -= gcode.lines_count();
+                   return Estimated{std::move(gcode), std::move(masses)};
+               }) &
+           tbb::make_filter<Estimated, void>(slic3r_tbb_filtermode::serial_in_order,
+               [&output_stream, spare](Estimated layer) {
+                   output_stream.write_estimated(layer.gcode, layer.masses);
+                   spare->masses.push(std::move(layer.masses));
+               });
+}
+
 // Whether the overhang fan can switch on for any filament.
 static bool overhang_fan_enabled(const PrintConfig &config, bool cooling_markers)
 {
@@ -5817,21 +5887,14 @@ void GCode::process_layers(
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
             return pressure_equalizer->process_layer(std::move(in));
         });
-    const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get()](LayerResult in) -> std::string {
-        	if (in.nop_layer_result)
-                return in.gcode;
-            return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
-        });
+    const auto cooling = cooled_layers(*m_cooling_buffer);
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
             [&pa_processor = *this->m_pa_processor](std::string in) -> std::string {
                 return pa_processor.process_layer(std::move(in));
             }
         );
     
-    const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
-        [&output_stream](std::string s) { output_stream.write(s); }
-    );
+    const auto output = layers_output(output_stream);
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
             [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
@@ -5913,21 +5976,14 @@ void GCode::process_layers(
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
              return pressure_equalizer->process_layer(std::move(in));
         });
-    const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get()](LayerResult in)->std::string {
-            if (in.nop_layer_result)
-                return in.gcode;
-            return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
-        });
+    const auto cooling = cooled_layers(*m_cooling_buffer);
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [&pa_processor = *this->m_pa_processor](std::string in) -> std::string {
             return pa_processor.process_layer(std::move(in));
         }
     );
     
-    const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
-        [&output_stream](std::string s) { output_stream.write(s); }
-    );
+    const auto output = layers_output(output_stream);
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
@@ -10000,15 +10056,24 @@ void GCode::GCodeOutputStream::close()
 void GCode::GCodeOutputStream::write(const char *what)
 {
     if (what != nullptr) {
-        const char* gcode = what;
-        // writes string to file
-        const size_t len = ::strlen(gcode);
-        errno = 0;
-        if (::fwrite(gcode, 1, len, this->f) != len && m_write_errno == 0)
-            m_write_errno = errno;
+        this->write_to_file(what);
         //FIXME don't allocate a string, maybe process a batch of lines?
-        m_processor.process_buffer(std::string(gcode));
+        m_processor.process_buffer(std::string(what));
     }
+}
+
+void GCode::GCodeOutputStream::write_estimated(const GCodeReader::ParsedBuffer &what, const std::vector<GCodeProcessor::ExtrusionMass> &masses)
+{
+    this->write_to_file(what.text().c_str());
+    m_processor.add_masses(masses);
+}
+
+void GCode::GCodeOutputStream::write_to_file(const char *what)
+{
+    const size_t len = ::strlen(what);
+    errno = 0;
+    if (::fwrite(what, 1, len, this->f) != len && m_write_errno == 0)
+        m_write_errno = errno;
 }
 
 void GCode::GCodeOutputStream::writeln(const std::string &what)
