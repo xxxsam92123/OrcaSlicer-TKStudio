@@ -22,6 +22,7 @@
 #include "ExternalBridgeSourceKey.hpp"
 #include "SVG.hpp"
 #include "Algorithm/RegionExpansion.hpp"
+#include "Fill/Fill.hpp"
 #include "libslic3r.h"
 #include "Utils.hpp"
 
@@ -66,7 +67,7 @@ Flow LayerRegion::bridging_flow(FlowRole role, bool thick_bridge) const
     const PrintObject       &print_object   = *this->layer()->object();
     Flow bridge_flow;
     // Here this->extruder(role) - 1 may underflow to MAX_INT, but then the get_at() will fall back to zero'th element, so everything is all right.
-    auto nozzle_diameter = float(nozzle_diameter_for_filament(print_object.print()->config(), region.extruder(role), print_object.print()->is_BBL_printer()));
+    auto nozzle_diameter = float(nozzle_diameter_for_filament(print_object.print()->config(), region.extruder(role), print_object.print()->filament_map_assigns_tools()));
     const ConfigOptionFloatOrPercent& bridge_width_opt = region_config.bridge_line_width;
     const double                      bridge_width      = bridge_width_opt.get_abs_value(nozzle_diameter);
     const bool                        has_bridge_width  = bridge_width > 0.;
@@ -108,8 +109,12 @@ void LayerRegion::slices_to_fill_surfaces_clipped()
         const SurfacesPtr &this_surfaces = by_surface[surface_type];
         if (! this_surfaces.empty()) {
             // Select the bridge boundary before clipping away the original slice.
-            const ExPolygons &boundary = surface_type == size_t(stBottomBridge) ?
-                this->external_bridge_fill_expolygons : this->fill_expolygons;
+            // ORCA: the external bridge boundary is further limited to the fill area of this region.
+            // An overhang handed to extra perimeters is diffed out of fill_surfaces (and with it out of
+            // fill_expolygons) by PerimeterGenerator, while external_bridge_fill_expolygons keeps the full
+            // overhang: intersecting the two is what keeps that overhang out of the bottom bridge surfaces.
+            const ExPolygons boundary = surface_type == size_t(stBottomBridge) ?
+                intersection_ex(this->external_bridge_fill_expolygons, this->fill_expolygons) : this->fill_expolygons;
             this->fill_surfaces.append(intersection_ex_by_piece(to_expolygons(this_surfaces), to_polygons(boundary)), SurfaceType(surface_type));
         }
     }
@@ -722,12 +727,16 @@ LabelledSurfaces expand_merge_surfaces(
         append(expansions, std::move(zone_expansions));
     }
 
-    std::vector<ExPolygon> expanded = merge_expansions_into_expolygons(std::move(src), std::move(expansions));
+    std::vector<ExPolygon> expanded = merge_expansions_into_expolygons(ExPolygons(src), std::move(expansions));
     //NOTE: The current regularization of the shells can create small unasigned regions in the object (E.G. benchy)
     // without the following closing operation, those regions will stay unfilled and cause small holes in the expanded surface.
     // look for narrow_ensure_vertical_wall_thickness_region_radius filter.
     // ORCA: the closing must not fuse the fills on both sides of a wall.
-    expanded = intersection_ex(closing_ex(expanded, closing_radius), fill_boundaries);
+    const ExPolygons closed = closing_ex(expanded, closing_radius);
+    // Closing regularizes the expansion and must not remove its classified
+    // source surfaces through offset rounding. Only added coverage is clipped
+    // to the fill boundary; the sources were already clipped when classified.
+    expanded = union_ex(src, intersection_ex(closed, fill_boundaries));
     // ORCA: geometry only. The fork's provenance refs are published from the reach computed below,
     // never from the position of a polygon in this output.
     // Trim the zones by the expanded expolygons. ORCA: all of them, the closing reaches into zones not expanded into.
@@ -973,6 +982,12 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
         // Orca: The external bridge fill (EBG) bounds where a bridge is detected at all: the seed
         // overhangs and the areas they may expand their anchors into are both limited to it, so
         // that no bridge is grown outside the external bridge boundary.
+        // ORCA: that bound is additionally limited to this region's fill area (fill_expolygons):
+        // external_bridge_fill_expolygons comes from the slices and does not shrink when extra
+        // perimeters take an overhang, while fill_surfaces (hence fill_expolygons) does. Without
+        // this intersection an overhang already covered by extra perimeters would seed a bridge
+        // again, duplicating extrusion over those walls.
+        const ExPolygons bridge_boundary = intersection_ex(this->external_bridge_fill_expolygons, this->fill_expolygons);
         SurfaceCollection bridge_input;
         if (region_config.bottom_shell_layers.value > 0)
             for (const Surface &surface : this->slices.surfaces)
@@ -981,7 +996,7 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
                     // removes entirely publishes no record at all (no orphan seed, no inflated
                     // `seeds` count). Same call, same order, same geometry as before.
                     ExPolygons clipped = intersection_ex(ExPolygons{ surface.expolygon },
-                                                          this->external_bridge_fill_expolygons);
+                                                          bridge_boundary);
                     if (clipped.empty())
                         continue;
                     // The seed record describes the original stBottomBridge slice, before the clip.
@@ -1008,7 +1023,7 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
         std::vector<ExpansionZone> bridge_expansion_zones = expansion_zones;
         const ExPolygons bridge_seeds = to_expolygons(bridge_input.surfaces);
         for (ExpansionZone &zone : bridge_expansion_zones)
-            zone.expolygons = diff_ex(intersection_ex(zone.expolygons, this->external_bridge_fill_expolygons), bridge_seeds);
+            zone.expolygons = diff_ex(intersection_ex(zone.expolygons, bridge_boundary), bridge_seeds);
 
         // Orca: The supported parts of the other regions anchor a bridge as well, as one segmented into a region of its own.
         Polygons other_regions_anchors;
@@ -1022,7 +1037,7 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
         // the external bridge fill is allowed to occupy.
         bridges.surfaces = ((custom_angle_deg > 0.0 && !relative_angle) ?
             expand_merge_surfaces(bridge_input.surfaces, stBottomBridge, bridge_expansion_zones, closing_radius,
-                                  this->external_bridge_fill_expolygons, custom_angle_rad + align_offset_rad, this) :
+                                  bridge_boundary, custom_angle_rad + align_offset_rad, this) :
             expand_bridges_detect_orientations(bridge_input.surfaces, bridge_expansion_zones, closing_radius, other_regions_anchors, this)).surfaces;
         if (custom_angle_deg > 0.0 && relative_angle) {
             for (Surface &bridge_surface : bridges.surfaces) {
@@ -1516,7 +1531,7 @@ void LayerRegion::prepare_fill_surfaces()
                 surface.surface_type = stInternal;
     }
 
-    if (!spiral_mode && fabs(this->region().config().sparse_infill_density.value - 100.) < EPSILON) {
+    if (!spiral_mode && sparse_infill_prints_solid(this->region().config())) {
         // Turn all internal sparse infill into solid infill, if sparse_infill_density is 100%
         for (Surface &surface : this->fill_surfaces.surfaces)
             if (surface.surface_type == stInternal)

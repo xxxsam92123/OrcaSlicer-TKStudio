@@ -6,6 +6,7 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include "catch2/catch_message.hpp"
 #include "test_helpers.hpp"
 #include "test_utils.hpp"
 
@@ -22,6 +23,7 @@
 #include "libslic3r/ArcFitter.hpp"
 #include "libslic3r/Circle.hpp"
 #include "libslic3r/Point.hpp"
+#include <limits>
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -300,7 +302,7 @@ TEST_CASE("Cooling consumes the support interface fan markers while the fan is h
         { "cooling",                             true },
         { "close_fan_the_first_x_layers",        5 },
     });
-    REQUIRE(gcode.find(GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role) + ExtrusionEntity::role_to_string(erSupportMaterialInterface)) !=
+    REQUIRE(gcode.find(GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, false) + ExtrusionEntity::role_to_string(erSupportMaterialInterface)) !=
             std::string::npos);
     CHECK(gcode.find(";_SUPP_INTERFACE_FAN") == std::string::npos);
 }
@@ -363,6 +365,58 @@ TEST_CASE("Arc fitting remains active with overhang fan control", "[Cooling][Reg
 
     const std::string uniform_overhang_gcode = slice({ make_sphere(50.0, 2.0 * PI / 72.0) }, config);
     CHECK(has_arc_with_overhang_fan(uniform_overhang_gcode));
+}
+
+// The fan stays on along the whole wall here, so it is no reason to print the wall in separate moves instead of arcs.
+TEST_CASE("An overhanging wall that ends on a support keeps its arcs", "[Cooling][Regression]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "enable_arc_fitting",          "enabled" },
+        { "enable_overhang_bridge_fan",  true },
+        { "enable_overhang_speed",       false },
+        { "initial_layer_print_height",  0.2 },
+        { "layer_height",                0.2 },
+        { "outer_wall_line_width",       0.42 },
+        { "overhang_fan_threshold",      "25%" },
+        { "seam_gap",                    "0.3" },
+        { "seam_position",               "back" },
+        { "slow_down_for_layer_cooling", false },
+        { "sparse_infill_density",       "0%" },
+        { "wall_direction",              "ccw" },
+        { "wall_generator",              "classic" },
+        { "wall_loops",                  1 },
+    });
+
+    // A disc that overhangs the disc below it by most of a line width all around. Only a nub at the back, where the
+    // seam is, supports it. The tab on the right has nothing below it, so the wall after it is a path of its own, from
+    // the tab to the nub.
+    TriangleMesh discs = make_cylinder(10., 1., 2. * PI / 72.);
+    TriangleMesh nub   = make_cube(1.5, 5.35, 1.);
+    nub.translate(-0.75f, 5.f, 0.f);
+    discs.merge(nub);
+    TriangleMesh upper = make_cylinder(10.35, 1., 2. * PI / 72.);
+    TriangleMesh tab = make_cube(5., 3., 1.);
+    tab.translate(8.f, -3.f, 0.f);
+    upper.merge(tab);
+    upper.translate(0.f, 0.f, 1.f);
+    discs.merge(upper);
+
+    std::istringstream input(slice({ discs }, config));
+    std::string        line;
+    while (std::getline(input, line) && line.rfind(";TYPE:Overhang wall", 0) != 0) {}
+    while (std::getline(input, line) && line.rfind(";TYPE:Outer wall", 0) != 0) {}
+    REQUIRE(input);
+    size_t arcs = 0, lines = 0;
+    while (std::getline(input, line) && line.rfind(";TYPE:", 0) != 0 && line.rfind(";LAYER_CHANGE", 0) != 0) {
+        const bool extrudes = line.find(" X") != std::string::npos && line.find(" E") != std::string::npos;
+        if (extrudes && line.rfind("G1 ", 0) == 0)
+            ++lines;
+        else if (extrudes && (line.rfind("G2 ", 0) == 0 || line.rfind("G3 ", 0) == 0))
+            ++arcs;
+    }
+    CAPTURE(lines);
+    CHECK(arcs > 0);
 }
 
 TEST_CASE("Overhang fan transitions do not depend on overhang speed", "[Cooling][Regression]")
@@ -430,6 +484,118 @@ TEST_CASE("Overhang fan transitions do not depend on overhang speed", "[Cooling]
                         [](const auto &command) { return command.second.find("S255") != std::string::npos; }));
     REQUIRE(with_speed_feedrates != without_speed_feedrates);
     CHECK(with_speed_fan == without_speed_fan);
+}
+
+// The part cooling fan speed, in percent, at each of `positions` along the front outer wall of `mesh` on the layer at
+// `print_z`. Positions are in mm from the left side of the mesh. Not found is -1.
+static std::vector<float> front_wall_fan(const TriangleMesh &mesh, const DynamicPrintConfig &config, double print_z,
+                                         const std::vector<double> &positions)
+{
+    Print print;
+    Model model;
+    init_print({ mesh }, print, model, config);
+    GCodeProcessorResult result;
+    gcode(print, &result);
+
+    struct Span
+    {
+        Vec2d from;
+        Vec2d to;
+        float fan;
+    };
+    std::vector<Span> spans;
+    Vec2d             min_corner = Vec2d::Constant(std::numeric_limits<double>::max());
+    for (size_t i = 1; i < result.moves.size(); ++i) {
+        const GCodeProcessorResult::MoveVertex &move = result.moves[i];
+        if (move.type != EMoveType::Extrude || move.extrusion_role != erExternalPerimeter ||
+            std::abs(move.position.z() - print_z) > 0.01)
+            continue;
+        spans.push_back({ result.moves[i - 1].position.head<2>().cast<double>(), move.position.head<2>().cast<double>(),
+                          move.fan_speed });
+        min_corner = min_corner.cwiseMin(spans.back().to);
+    }
+
+    const double       left = min_corner.x() - 0.5 * config.get_abs_value("outer_wall_line_width");
+    std::vector<float> fan(positions.size(), -1.f);
+    for (const Span &span : spans) {
+        if (std::max(span.from.y(), span.to.y()) > min_corner.y() + 0.01)
+            continue;
+        const auto [from, to] = std::minmax({ span.from.x() - left, span.to.x() - left });
+        for (size_t i = 0; i < positions.size(); ++i)
+            if (positions[i] > from && positions[i] < to)
+                fan[i] = span.fan;
+    }
+    return fan;
+}
+
+// The fan of a stretch of wall depends on that stretch alone, not on the one printed after it.
+TEST_CASE("The overhang fan cools an overhang whichever way its wall is printed", "[Cooling][Regression]")
+{
+    constexpr float normal_fan   = 20.f;
+    constexpr float overhang_fan = 100.f;
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "bottom_shell_layers",            0 },
+        { "close_fan_the_first_x_layers",   0 },
+        { "enable_arc_fitting",             "disabled" },
+        { "enable_overhang_bridge_fan",     true },
+        { "enable_overhang_speed",          true },
+        { "fan_max_speed",                  normal_fan },
+        { "fan_min_speed",                  normal_fan },
+        { "full_fan_speed_layer",           0 },
+        { "initial_layer_print_height",     0.2 },
+        { "layer_height",                   0.2 },
+        { "outer_wall_line_width",          0.4 },
+        { "overhang_fan_speed",             int(overhang_fan) },
+        // Preset loading migrates the legacy overhang keys into the five-band wall schema this fork uses;
+        // set the migrated bands to the same target so the overhang wall keeps its requested fan.
+        { "overhang_fan_speed_2_5",          int(overhang_fan) },
+        { "overhang_fan_speed_3_5",          int(overhang_fan) },
+        { "overhang_fan_speed_4_5",          int(overhang_fan) },
+        { "overhang_fan_speed_5_5",          int(overhang_fan) },
+        { "overhang_fan_threshold",         "25%" },
+        { "reduce_fan_stop_start_freq",     true },
+        { "seam_position",                  "back" },
+        { "slow_down_for_layer_cooling",    false },
+        { "slowdown_for_curled_perimeters", false },
+        { "sparse_infill_density",          "0%" },
+        { "top_shell_layers",               0 },
+        { "wall_generator",                 "classic" },
+        { "wall_loops",                     1 },
+    });
+
+    // A block 16mm wide whose front face is set back by half the wall's width from x = 5.5 to 9mm, up to z = 1mm. The
+    // front wall of the layer above overhangs there.
+    TriangleMesh block = make_cube(16., 7.8, 1.);
+    block.translate(0.f, 0.2f, 0.f);
+    block.merge(make_cube(5.5, 1., 1.));
+    TriangleMesh right = make_cube(7., 1., 1.);
+    right.translate(9.f, 0.f, 0.f);
+    block.merge(right);
+    TriangleMesh top = make_cube(16., 8., 1.);
+    top.translate(0.f, 0.f, 1.f);
+    block.merge(top);
+
+    // Clear of the cuts in the wall, which lie 1.95mm apart from its end at 0.2mm.
+    std::vector<double> positions;
+    for (int i = 1; i < 32; ++i)
+        positions.push_back(0.5 * i + 0.25);
+    config.set_deserialize_strict({ { "wall_direction", "ccw" } });
+    const std::vector<float> ccw = front_wall_fan(block, config, 1.2, positions);
+    config.set_deserialize_strict({ { "wall_direction", "cw" } });
+    const std::vector<float> cw = front_wall_fan(block, config, 1.2, positions);
+
+    CHECK(ccw == cw);
+    for (size_t i = 0; i < positions.size(); ++i) {
+        // Between the overhang and the ends of the wall, the fan may switch anywhere.
+        const bool overhang  = positions[i] > 5.5 && positions[i] < 9.;
+        const bool supported = positions[i] < 2. || positions[i] > 14.;
+        if (!overhang && !supported)
+            continue;
+        CAPTURE(positions[i]);
+        CHECK_THAT(ccw[i], Catch::Matchers::WithinAbs(overhang ? overhang_fan : normal_fan, 0.5));
+        CHECK_THAT(cw[i], Catch::Matchers::WithinAbs(overhang ? overhang_fan : normal_fan, 0.5));
+    }
 }
 
 // Speeds of the extruding moves, in mm/s, in print order.
@@ -727,11 +893,12 @@ static RoleFans fans_of_role(const std::vector<Extrusion> &extrusions, Extrusion
 
 // Every role but `excluded`, with each fan speed its extrusions run at and how many run there: a
 // compact fingerprint of the fan behaviour an external bridge fan must leave alone.
-static std::vector<std::string> fan_histogram(const std::vector<Extrusion> &extrusions, ExtrusionRole excluded)
+static std::vector<std::string> fan_histogram_excluding(const std::vector<Extrusion> &extrusions,
+                                                        std::initializer_list<ExtrusionRole> excluded)
 {
     std::map<std::pair<int, int>, size_t> counts;
     for (const Extrusion &extrusion : extrusions)
-        if (extrusion.role != excluded)
+        if (std::find(excluded.begin(), excluded.end(), extrusion.role) == excluded.end())
             ++ counts[{ int(extrusion.role), extrusion.fan }];
     std::vector<std::string> histogram;
     histogram.reserve(counts.size());
@@ -739,6 +906,11 @@ static std::vector<std::string> fan_histogram(const std::vector<Extrusion> &extr
         histogram.push_back(ExtrusionEntity::role_to_string(ExtrusionRole(entry.first.first)) + " at " +
                             std::to_string(entry.first.second) + "% x " + std::to_string(entry.second));
     return histogram;
+}
+
+static std::vector<std::string> fan_histogram(const std::vector<Extrusion> &extrusions, ExtrusionRole excluded)
+{
+    return fan_histogram_excluding(extrusions, { excluded });
 }
 
 // The part cooling fan and tool change commands of a print, in the order the G-code prints them. This is
@@ -876,6 +1048,36 @@ static void set_external_bridge_fan_speed(DynamicPrintConfig &config, int percen
     config.set_deserialize_strict({ { "external_bridge_fan_speed", percent } });
 }
 
+// The role-isolation cases below compare an explicit external bridge fan against the reference
+// run. The touching-wall rule still applies on this fixture: the bridge fill reaches the innermost
+// overhang walls even when external_bridge_infill_wall_overlap is set to 0% (its surface already
+// meets the wall band, where the overlap option only controls further growth), so a whole overhang
+// command the bridge covers legally takes the explicit bridge fan. Those walls are checked apart
+// from the role fingerprint: every wall must run at either its reference fan or the explicit fan,
+// an untouched wall must keep the reference fan and at least one touched wall must take the
+// explicit fan. The contact count itself is not pinned, because it differs between platforms (one
+// wall on Linux CI, two on Windows).
+static void check_overhang_wall_bridge_contact(const std::vector<Extrusion> &reference,
+                                               const std::vector<Extrusion> &external, int explicit_fan)
+{
+    const RoleFans reference_walls = fans_of_role(reference, erOverhangPerimeter);
+    const RoleFans external_walls  = fans_of_role(external, erOverhangPerimeter);
+    REQUIRE(reference_walls.moves > 0);
+    REQUIRE(external_walls.moves == reference_walls.moves);
+    REQUIRE(reference_walls.fans.size() == 1);
+    const int reference_fan = reference_walls.fans.front();
+    REQUIRE(reference_fan != explicit_fan);
+    INFO("overhang walls: reference fan " << reference_fan << "%, explicit bridge fan " << explicit_fan << "%");
+    for (const int fan : external_walls.fans) {
+        INFO("overhang wall fan " << fan << "%");
+        CHECK((fan == reference_fan || fan == explicit_fan));
+    }
+    CHECK(std::find(external_walls.fans.begin(), external_walls.fans.end(), reference_fan) !=
+          external_walls.fans.end());
+    CHECK(std::find(external_walls.fans.begin(), external_walls.fans.end(), explicit_fan) !=
+          external_walls.fans.end());
+}
+
 // The contract in one case: 30% takes the bridge off the layer fan even though it is below it, which
 // the old "the overhang fan only wins above the layer fan" rule could never do.
 TEST_CASE("An explicit external bridge fan speed below the layer fan still reaches the bridge",
@@ -903,12 +1105,16 @@ TEST_CASE("An explicit external bridge fan speed below the layer fan still reach
     CHECK(explicit_bridges.fans == std::vector<int>{ 30 });
     // The marker is for the cooling buffer only: none of it survives into the G-code.
     CHECK(external_30.gcode.find("_EXTERNAL_BRIDGE") == std::string::npos);
-    // The bridge moves in and out of the layer fan's 60% without disturbing anything else.
-    CHECK(fan_histogram(external_30.extrusions, erBridgeInfill) == fan_histogram(reference.extrusions, erBridgeInfill));
+    // The bridge moves in and out of the layer fan's 60% without disturbing anything else: every
+    // role but the overhang walls keeps its exact fan fingerprint, and the walls follow the
+    // touching-wall rule (explicit bridge fan where covered, reference fan everywhere else).
+    CHECK(fan_histogram_excluding(external_30.extrusions, { erBridgeInfill, erOverhangPerimeter }) ==
+          fan_histogram_excluding(reference.extrusions, { erBridgeInfill, erOverhangPerimeter }));
+    check_overhang_wall_bridge_contact(reference.extrusions, external_30.extrusions, 30);
 }
 
 // An explicit zero is a real value, not "unset": the bridge prints with the fan off while the rest of
-// the layer keeps its 60%.
+// the layer keeps its 60% (the overhang walls the fitted bridge touches take the 0% by contract).
 TEST_CASE("An explicit external bridge fan speed of zero turns the fan off on external bridges",
           "[Cooling][ExternalBridgeFan]")
 {
@@ -927,7 +1133,9 @@ TEST_CASE("An explicit external bridge fan speed of zero turns the fan off on ex
     CHECK(reference_bridges.fans == std::vector<int>{ 80 });
     INFO("bridge fan " << explicit_bridges.fans.front() << "% over " << explicit_bridges.moves << " extrusions");
     CHECK(explicit_bridges.fans == std::vector<int>{ 0 });
-    CHECK(fan_histogram(external_0.extrusions, erBridgeInfill) == fan_histogram(reference.extrusions, erBridgeInfill));
+    CHECK(fan_histogram_excluding(external_0.extrusions, { erBridgeInfill, erOverhangPerimeter }) ==
+          fan_histogram_excluding(reference.extrusions, { erBridgeInfill, erOverhangPerimeter }));
+    check_overhang_wall_bridge_contact(reference.extrusions, external_0.extrusions, 0);
 }
 
 // The default keeps the old rule: the overhang fan wins on the bridge when it is above the layer fan,
@@ -982,7 +1190,9 @@ TEST_CASE("The overhang threshold does not gate an explicit external bridge fan 
 }
 
 // Overhang walls and internal bridges keep the overhang fan: only the external bridge role is split
-// off. The deck mesh prints both roles in one slice.
+// off. The deck mesh prints both roles in one slice. The overhang walls whose whole command the
+// fitted bridge covers take the explicit fan by the touching-wall contract; the rest, and every
+// internal bridge, stay on the overhang fan.
 TEST_CASE("An explicit external bridge fan leaves internal bridges and overhang walls alone",
           "[Cooling][ExternalBridgeFan]")
 {
@@ -1001,9 +1211,9 @@ TEST_CASE("An explicit external bridge fan leaves internal bridges and overhang 
     REQUIRE(internal.moves > 0);
     CHECK(internal.fans == std::vector<int>{ 80 });
     CHECK(fans_of_role(reference.extrusions, erInternalBridgeInfill).fans == internal.fans);
-    CHECK(fans_of_role(external_30.extrusions, erOverhangPerimeter).fans ==
-          fans_of_role(reference.extrusions, erOverhangPerimeter).fans);
-    CHECK(fan_histogram(external_30.extrusions, erBridgeInfill) == fan_histogram(reference.extrusions, erBridgeInfill));
+    check_overhang_wall_bridge_contact(reference.extrusions, external_30.extrusions, 30);
+    CHECK(fan_histogram_excluding(external_30.extrusions, { erBridgeInfill, erOverhangPerimeter }) ==
+          fan_histogram_excluding(reference.extrusions, { erBridgeInfill, erOverhangPerimeter }));
 }
 
 // The sphere's overhang walls keep their ordinary-wall cooling when the external bridge fan changes.
@@ -1228,12 +1438,12 @@ TEST_CASE("Each filament's external bridge fan speed reaches only its own bridge
 // what the writer emitted.
 //
 // The footprint the frozen material analysis used, and the one this fixture's own widths support: a
-// bridge command is as wide as its own ;WIDTH (0.4 mm on this layer), square ended, and it joins a
-// wall only where it covers that wall's centre line inward half band [0, w/2] along the whole
-// command. That 0.4 is the width of the seam walls and of the bridge commands themselves, never the
-// 0.45 of the layer's inner, outer and infill commands: at 0.45 with round ends the same geometry
-// would cover the partial walls end to end (their gap closes at 0.449784 mm), so the widths below
-// are pinned as well as the verdicts.
+// bridge command is as wide as its own ;WIDTH (0.39814 mm on this layer, the width of the lines the
+// bridge fill fits between the walls), square ended, and it joins a wall only where it covers that
+// wall's centre line inward half band [0, w/2] along the whole command. The seam walls keep their
+// 0.4 mm and the layer's inner, outer and infill commands keep 0.45; the bridge is never widened
+// to that 0.45, which would cover the partial walls end to end, so the widths below are pinned as
+// well as the verdicts.
 //
 // Every command of the layer is pinned, in emission order, against the frozen capture of this very
 // fixture: role, printed ;WIDTH, both endpoints, modal delta E and the fan the contract wants. The
@@ -1246,7 +1456,7 @@ TEST_CASE("Each filament's external bridge fan speed reaches only its own bridge
 constexpr double gcode_coordinate_quantum  = 0.001; // mm, three printed decimals
 constexpr double native_endpoint_tolerance = 1.5 * gcode_coordinate_quantum;
 constexpr double native_e_tolerance        = 1.1e-5; // mm, E prints at most five decimals
-constexpr double native_width_tolerance    = 5e-4;   // mm, ;WIDTH prints two decimals
+constexpr double native_width_tolerance    = 5e-4;   // mm, ;WIDTH prints with %g (six significant digits)
 // The fixture's own fans: fan_min_speed 60 for the layer, overhang_fan_speed 100 for overhang
 // walls, and the case's explicit value for the bridge.
 constexpr int layer_fan_percent    = 60;
@@ -1668,8 +1878,10 @@ using Role = NativeRole;
 using Fan  = NativeFan;
 
 // Layer Z=1.2 of this fixture, command by command: the sixth layer, the only one that bridges and
-// writes overhang walls. Read from the frozen capture (`provenance-plan/stair/stair-30.gcode`,
-// identical in `stair-0.gcode` and `stair--1.gcode`), in emission order.
+// writes overhang walls. Re-frozen from the emitted G-code of this fixture, in emission order: the
+// bridge fill fits its lines between the walls (#18452), so the right bridge run (0.39814 mm wide)
+// now precedes the sparse infill and the left bridge run follows it, while the overhang walls keep
+// their endpoints, widths and order.
 const NativeCommandKey layer5_commands[] = {
     { Role::InnerWall, 0.45, Vec2d(9.907, -8.918), Vec2d(10.2, -8.918), 0.00993, Fan::Layer },
     { Role::OverhangWall, 0.40, Vec2d(10.2, -8.918), Vec2d(13.918, -8.918), 0.11039, Fan::Overhang },
@@ -1698,6 +1910,37 @@ const NativeCommandKey layer5_commands[] = {
     { Role::OverhangWall, 0.40, Vec2d(-14.775, 9.775), Vec2d(-14.775, -9.775), 0.58046, Fan::Overhang },
     { Role::OverhangWall, 0.40, Vec2d(-14.775, -9.775), Vec2d(-10.2, -9.775), 0.13584, Fan::Overhang },
     { Role::OuterWall, 0.45, Vec2d(-10.2, -9.775), Vec2d(9.867, -9.775), 0.67923, Fan::Layer },
+    { Role::Bridge, 0.39814, Vec2d(13.792, 8.964), Vec2d(13.792, -8.805), 0.52484, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(13.792, -8.805), Vec2d(13.437, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(13.437, -8.805), Vec2d(13.437, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(13.437, 8.805), Vec2d(13.082, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(13.082, 8.805), Vec2d(13.082, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(13.082, -8.805), Vec2d(12.726, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(12.726, -8.805), Vec2d(12.726, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(12.726, 8.805), Vec2d(12.371, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(12.371, 8.805), Vec2d(12.371, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(12.371, -8.805), Vec2d(12.016, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(12.016, -8.805), Vec2d(12.016, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(12.016, 8.805), Vec2d(11.661, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(11.661, 8.805), Vec2d(11.661, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(11.661, -8.805), Vec2d(11.306, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(11.306, -8.805), Vec2d(11.306, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(11.306, 8.805), Vec2d(10.95, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.95, 8.805), Vec2d(10.95, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.95, -8.805), Vec2d(10.595, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.595, -8.805), Vec2d(10.595, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.595, 8.805), Vec2d(10.378, 8.805), 0.00642, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.378, 8.805), Vec2d(10.378, 8.537), 0.00791, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.378, 8.537), Vec2d(10.24, 8.537), 0.00407, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.24, 8.537), Vec2d(10.24, -8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(10.24, -8.537), Vec2d(9.885, -8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(9.885, -8.537), Vec2d(9.885, 8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(9.885, 8.537), Vec2d(9.529, 8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(9.529, 8.537), Vec2d(9.529, -8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(9.529, -8.537), Vec2d(9.174, -8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(9.174, -8.537), Vec2d(9.174, 8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(9.174, 8.537), Vec2d(8.819, 8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(8.819, 8.537), Vec2d(8.819, -8.697), 0.50902, Fan::Bridge },
     { Role::SparseInfill, 0.45, Vec2d(5.344, -8.572), Vec2d(6.972, -8.572), 0.05512, Fan::Layer },
     { Role::SparseInfill, 0.45, Vec2d(6.972, -8.572), Vec2d(8.425, -7.118), 0.06957, Fan::Layer },
     { Role::SparseInfill, 0.45, Vec2d(8.425, -7.118), Vec2d(8.425, -4.01), 0.10523, Fan::Layer },
@@ -1721,64 +1964,37 @@ const NativeCommandKey layer5_commands[] = {
     { Role::SparseInfill, 0.45, Vec2d(-8.425, 4.01), Vec2d(-8.425, 7.118), 0.10523, Fan::Layer },
     { Role::SparseInfill, 0.45, Vec2d(-8.425, 7.118), Vec2d(-6.972, 8.572), 0.06957, Fan::Layer },
     { Role::SparseInfill, 0.45, Vec2d(-6.972, 8.572), Vec2d(-5.344, 8.572), 0.05512, Fan::Layer },
-    { Role::Bridge, 0.40, Vec2d(13.747, 8.964), Vec2d(13.747, -8.804), 0.52755, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(13.747, -8.804), Vec2d(13.39, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(13.39, -8.804), Vec2d(13.39, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(13.39, 8.804), Vec2d(13.033, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(13.033, 8.804), Vec2d(13.033, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(13.033, -8.804), Vec2d(12.676, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(12.676, -8.804), Vec2d(12.676, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(12.676, 8.804), Vec2d(12.319, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(12.319, 8.804), Vec2d(12.319, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(12.319, -8.804), Vec2d(11.962, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(11.962, -8.804), Vec2d(11.962, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(11.962, 8.804), Vec2d(11.605, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(11.605, 8.804), Vec2d(11.605, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(11.605, -8.804), Vec2d(11.248, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(11.248, -8.804), Vec2d(11.248, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(11.248, 8.804), Vec2d(10.891, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.891, 8.804), Vec2d(10.891, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.891, -8.804), Vec2d(10.534, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.534, -8.804), Vec2d(10.534, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.534, 8.804), Vec2d(10.379, 8.804), 0.00461, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.379, 8.804), Vec2d(10.379, 8.536), 0.00795, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.379, 8.536), Vec2d(10.177, 8.536), 0.00599, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.177, 8.536), Vec2d(10.177, -8.536), 0.50688, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(10.177, -8.536), Vec2d(9.82, -8.536), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(9.82, -8.536), Vec2d(9.82, 8.536), 0.50688, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(9.82, 8.536), Vec2d(9.463, 8.536), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(9.463, 8.536), Vec2d(9.463, -8.536), 0.50688, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(9.463, -8.536), Vec2d(9.105, -8.536), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(9.105, -8.536), Vec2d(9.105, 8.697), 0.51165, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-13.747, -8.964), Vec2d(-13.747, 8.804), 0.52755, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-13.747, 8.804), Vec2d(-13.39, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-13.39, 8.804), Vec2d(-13.39, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-13.39, -8.804), Vec2d(-13.033, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-13.033, -8.804), Vec2d(-13.033, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-13.033, 8.804), Vec2d(-12.676, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-12.676, 8.804), Vec2d(-12.676, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-12.676, -8.804), Vec2d(-12.319, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-12.319, -8.804), Vec2d(-12.319, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-12.319, 8.804), Vec2d(-11.962, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-11.962, 8.804), Vec2d(-11.962, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-11.962, -8.804), Vec2d(-11.605, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-11.605, -8.804), Vec2d(-11.605, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-11.605, 8.804), Vec2d(-11.248, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-11.248, 8.804), Vec2d(-11.248, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-11.248, -8.804), Vec2d(-10.891, -8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.891, -8.804), Vec2d(-10.891, 8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.891, 8.804), Vec2d(-10.534, 8.804), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.534, 8.804), Vec2d(-10.534, -8.804), 0.52278, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.534, -8.804), Vec2d(-10.379, -8.804), 0.00461, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.379, -8.804), Vec2d(-10.379, -8.536), 0.00795, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.379, -8.536), Vec2d(-10.177, -8.536), 0.00599, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.177, -8.536), Vec2d(-10.177, 8.536), 0.50688, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-10.177, 8.536), Vec2d(-9.82, 8.536), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-9.82, 8.536), Vec2d(-9.82, -8.536), 0.50688, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-9.82, -8.536), Vec2d(-9.463, -8.536), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-9.463, -8.536), Vec2d(-9.463, 8.536), 0.50688, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-9.463, 8.536), Vec2d(-9.105, 8.536), 0.01060, Fan::Bridge },
-    { Role::Bridge, 0.40, Vec2d(-9.105, 8.536), Vec2d(-9.105, -8.697), 0.51165, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-13.792, -8.964), Vec2d(-13.792, 8.805), 0.52484, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-13.792, 8.805), Vec2d(-13.437, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-13.437, 8.805), Vec2d(-13.437, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-13.437, -8.805), Vec2d(-13.082, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-13.082, -8.805), Vec2d(-13.082, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-13.082, 8.805), Vec2d(-12.726, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-12.726, 8.805), Vec2d(-12.726, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-12.726, -8.805), Vec2d(-12.371, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-12.371, -8.805), Vec2d(-12.371, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-12.371, 8.805), Vec2d(-12.016, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-12.016, 8.805), Vec2d(-12.016, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-12.016, -8.805), Vec2d(-11.661, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-11.661, -8.805), Vec2d(-11.661, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-11.661, 8.805), Vec2d(-11.306, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-11.306, 8.805), Vec2d(-11.306, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-11.306, -8.805), Vec2d(-10.95, -8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.95, -8.805), Vec2d(-10.95, 8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.95, 8.805), Vec2d(-10.595, 8.805), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.595, 8.805), Vec2d(-10.595, -8.805), 0.52012, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.595, -8.805), Vec2d(-10.378, -8.805), 0.00642, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.378, -8.805), Vec2d(-10.378, -8.537), 0.00791, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.378, -8.537), Vec2d(-10.24, -8.537), 0.00407, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.24, -8.537), Vec2d(-10.24, 8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-10.24, 8.537), Vec2d(-9.885, 8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-9.885, 8.537), Vec2d(-9.885, -8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-9.885, -8.537), Vec2d(-9.529, -8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-9.529, -8.537), Vec2d(-9.529, 8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-9.529, 8.537), Vec2d(-9.174, 8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-9.174, 8.537), Vec2d(-9.174, -8.537), 0.50430, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-9.174, -8.537), Vec2d(-8.819, -8.537), 0.01049, Fan::Bridge },
+    { Role::Bridge, 0.39814, Vec2d(-8.819, -8.537), Vec2d(-8.819, 8.697), 0.50902, Fan::Bridge },
 };
 
 // How an overhang wall of that layer relates to the bridge material, as the frozen material
@@ -1798,7 +2014,7 @@ struct SeamWindow
 
 // The 18 overhang walls of the layer, in fixture-centred millimetres, as directed segments: the
 // direction of the move is part of the key, so a reversed command is a different key. Taken from
-// the same frozen capture; the coordinates are printed values, not line numbers.
+// the same emitted-layer reading; the coordinates are printed values, not line numbers.
 //
 // The two `short` walls of the complete group are thin positives and that is intended: the bridge
 // covers them for 3.718 mm of 3.718 mm, but by only 0.086 mm of half-band depth over the body and
@@ -1904,7 +2120,7 @@ struct SeamWindowFans
 
 // |x| of the bridge's outermost line on each side: the material the seam is made of, written as
 // whole G1 lines like the walls.
-constexpr double bridge_lane_x = 13.747; // mm
+constexpr double bridge_lane_x = 13.792; // mm
 
 // The fans and widths of the whole native commands of every seam window of the bridged layer. A
 // window is addressed only by exactly one command whose two endpoints and direction match it.
@@ -2052,8 +2268,8 @@ static NativeLayerReading judge_layer(const NativeLayer &layer, const Vec2d &cen
 }
 
 // The contract, in one predicate: the frozen signature of the whole layer, every window addressed
-// by exactly one command, the seam walls and the bridge at the commands' own 0.4 mm, and the fans of
-// every group and of every single command as the case states them.
+// by exactly one command, the seam walls at their own 0.4 mm, the fitted bridge lines at their own
+// 0.39814 mm, and the fans of every group and of every single command as the case states them.
 static bool layer_contract_holds(const NativeLayerReading &reading, int bridge_percent)
 {
     const SeamWindowFans &windows = reading.windows;
@@ -2061,7 +2277,7 @@ static bool layer_contract_holds(const NativeLayerReading &reading, int bridge_p
            windows.complete == 4 && windows.partial == 2 && windows.adjacent == 4 && windows.detached == 8 &&
            windows.bridges > 0 && windows.bridge_lane > 0 &&
            windows.seam_widths   == std::vector<double>{ 0.4 } &&
-           windows.bridge_widths == std::vector<double>{ 0.4 } &&
+           windows.bridge_widths == std::vector<double>{ 0.39814 } &&
            windows.bridge_fans      == std::vector<int>{ bridge_percent } &&
            windows.bridge_lane_fans == std::vector<int>{ bridge_percent } &&
            windows.complete_fans    == std::vector<int>{ bridge_percent } &&
@@ -2192,7 +2408,7 @@ TEST_CASE("Ordinary overhang walls touching an external bridge use its fan speed
         INFO(describe_command(seam.layer, violation.row) << ": expected " << violation.wanted << "%, emitted "
                                                          << violation.emitted << "%");
 
-    // The whole layer, command by command, as frozen: role, 0.4/0.45 width, both endpoints, delta E
+    // The whole layer, command by command, as frozen: role, 0.4/0.39814/0.45 width, both endpoints, delta E
     // and order. A split, reordered, reshaped or re-extruded command fails here, so no fan reading
     // below can be about a command that moved.
     REQUIRE(measured.signature.empty());
@@ -2207,10 +2423,11 @@ TEST_CASE("Ordinary overhang walls touching an external bridge use its fan speed
     REQUIRE(windows.bridges > 0);
     REQUIRE(windows.bridge_lane > 0);
 
-    // The footprint is as wide as the commands themselves: 0.4, not the 0.45 of the layer's other
-    // extrusions, or the partial walls would read as covered end to end.
+    // The footprint is the commands' own width: the seam walls stay 0.4 and the fitted bridge lines
+    // run at 0.39814, never widened to the 0.45 of the layer's other extrusions, or the partial
+    // walls would read as covered end to end.
     CHECK(windows.seam_widths   == std::vector<double>{ 0.4 });
-    CHECK(windows.bridge_widths == std::vector<double>{ 0.4 });
+    CHECK(windows.bridge_widths == std::vector<double>{ 0.39814 });
 
     // Bridge -1 uses the legacy bridge fallback. The fixture sets the same target for unsupported walls.
     CHECK(windows.bridge_fans      == std::vector<int>{ expected });
@@ -3871,4 +4088,31 @@ TEST_CASE("Five fan bands use the logical filament while layer fan uses its sele
     };
     check(-.20, layer_fan); // 10% unsupported: the first band requests the actual layer fan.
     check(-.10, band_fan);  // 30% unsupported: the second band requests the logical filament's override.
+}
+
+// Some printers, such as the P3C, have a second auxiliary fan (P10) that has to run with the auxiliary fan (P2).
+// sync_auxiliary_fan_to_second_fan gives it the auxiliary fan's speed.
+TEST_CASE("The second auxiliary fan follows the auxiliary fan when synchronised", "[Cooling]")
+{
+    const bool sync = GENERATE(false, true);
+    CAPTURE(sync);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "auxiliary_fan", 1 },
+        { "additional_cooling_fan_speed", "70" },
+        { "sync_auxiliary_fan_to_second_fan", sync },
+    });
+    std::istringstream gcode(slice({ cube(10) }, config));
+    std::vector<std::string> auxiliary, second;
+    for (std::string line; std::getline(gcode, line);) {
+        if (line.rfind("M106 P2 S", 0) == 0)
+            auxiliary.push_back(line.substr(8, line.find_first_of(" ;", 9) - 8));
+        else if (line.rfind("M106 P10 S", 0) == 0)
+            second.push_back(line.substr(9, line.find_first_of(" ;", 10) - 9));
+    }
+    REQUIRE_FALSE(auxiliary.empty());
+    if (sync)
+        CHECK(second == auxiliary);
+    else
+        CHECK(second.empty());
 }

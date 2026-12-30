@@ -2,6 +2,7 @@
 #include "Tab.hpp"
 #include "PresetHints.hpp"
 #include "libslic3r/IMEXHelpers.hpp"
+#include "libslic3r/MachineTopology.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/BeltTransform.hpp"
@@ -120,6 +121,9 @@
 #include "libslic3r/GCode/Thumbnails.hpp"
 #include "WipeTowerDialog.hpp"
 #include "SmallAreaInfillFlowCompensationDialog.hpp"
+#include "FilamentMapPanel.hpp"
+#include "LaneFeedsDialog.hpp"
+#include "LaneFeedsModel.hpp"
 
 
 #ifdef WIN32
@@ -2140,6 +2144,21 @@ void Tab::update_visibility()
     Thaw();
 }
 
+void Tab::set_page_hidden(const wxString& title, bool hidden, const wxString& reason)
+{
+    for (const PageShp& page : m_pages) {
+        if (page->title() != title || page->is_hidden() == hidden)
+            continue;
+        page->set_hidden(hidden);
+        for (const ConfigOptionsGroupShp& group : page->m_optgroups)
+            for (const auto& kvp : group->opt_map())
+                m_option_state_registry.set_page_hidden(kvp.second.first, hidden, reason);
+        update_visibility();
+        update_changed_tree_ui();
+        return;
+    }
+}
+
 void Tab::msw_rescale()
 {
     m_em_unit = em_unit(m_parent);
@@ -2632,9 +2651,12 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
         update_wiping_button_visibility();
 
 
-    if (opt_key == "single_extruder_multi_material"  ){
+    // All four decide whether a toolhead is fed by several lanes.
+    if (opt_key == "single_extruder_multi_material" || opt_key == "extruders_count" || opt_key == "lane_feeds" || opt_key == "is_imex") {
         wxGetApp().sidebar().show_SEMM_buttons();
         wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
+        // update() only marks the lines to show, this shows or hides them on the open page.
+        wxGetApp().get_tab(Preset::TYPE_PRINT)->update_visibility();
     }
 
     if(opt_key == "purge_in_prime_tower")
@@ -3076,13 +3098,20 @@ void Tab::activate_option(const std::string& opt_key, const wxString& category)
 
     while (cur_item >= 0) {
         if (page_title.empty()) {
+            const wxString item_title = m_tabctrl->GetItemText(cur_item);
             bool has = false;
-            for (auto &g : m_pages[cur_item]->m_optgroups) {
-                for (auto &l : g->get_lines()) {
-                    for (auto &o : l.get_options()) { if (o.opt.opt_key == opt_key) { has = true; break; } }
+            // Tree positions skip hidden pages, so find the item's page by its title.
+            for (const PageShp &page : m_pages) {
+                if (translate_category(page->title(), m_type) != item_title)
+                    continue;
+                for (auto &g : page->m_optgroups) {
+                    for (auto &l : g->get_lines()) {
+                        for (auto &o : l.get_options()) { if (o.opt.opt_key == opt_key) { has = true; break; } }
+                        if (has) break;
+                    }
                     if (has) break;
                 }
-                if (has) break;
+                break;
             }
             if (!has) {
                 cur_item = m_tabctrl->GetNextVisible(cur_item);
@@ -3438,7 +3467,6 @@ void TabPrint::build()
         auto optgroup = page->new_optgroup(L("Layer height"), L"param_layer_height");
         optgroup->append_single_option_line("layer_height","quality_settings_layer_height");
         optgroup->append_single_option_line("initial_layer_print_height","quality_settings_layer_height");
-        optgroup->append_single_option_line("enable_mixed_color_sublayer");
 
         optgroup = page->new_optgroup(L("Line width"), L"param_line_width");
         optgroup->append_single_option_line("line_width","quality_settings_line_width");
@@ -3524,6 +3552,7 @@ void TabPrint::build()
         optgroup = page->new_optgroup(L("Walls and surfaces"), L"param_wall_surface");
         optgroup->append_single_option_line("wall_sequence", "quality_settings_wall_and_surfaces#walls-printing-order");
         optgroup->append_single_option_line("is_infill_first", "quality_settings_wall_and_surfaces#print-infill-first");
+        optgroup->append_single_option_line("first_layer_infill_first", "quality_settings_wall_and_surfaces#print-infill-first-on-first-layer");
         optgroup->append_single_option_line("wall_direction", "quality_settings_wall_and_surfaces#wall-loop-direction");
         optgroup->append_single_option_line("print_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio");
         optgroup->append_single_option_line("top_solid_infill_flow_ratio", "quality_settings_wall_and_surfaces#surface-flow-ratio", 0);
@@ -3569,8 +3598,13 @@ void TabPrint::build()
         optgroup->append_single_option_line("internal_bridge_flow", "quality_settings_bridging#flow-ratio");
         optgroup->append_single_option_line("bridge_density", "quality_settings_bridging#bridge-density");
         optgroup->append_single_option_line("internal_bridge_density", "quality_settings_bridging#bridge-density");
+        optgroup->append_single_option_line("bridge_pattern", "quality_settings_bridging#bridge-pattern");
+        optgroup->append_single_option_line("cantilever_bridge_pattern", "quality_settings_bridging#bridge-pattern");
+        optgroup->append_single_option_line("bridge_fill_order", "quality_settings_bridging#bridge-pattern");
+        optgroup->append_single_option_line("bridge_global_fill", "quality_settings_bridging#bridge-pattern");
         optgroup->append_single_option_line("thick_bridges", "quality_settings_bridging#thick-bridges");
         optgroup->append_single_option_line("thick_internal_bridges", "quality_settings_bridging#thick-bridges");
+        optgroup->append_single_option_line("thick_wave_bridges", "quality_settings_bridging#thick-bridges");
         optgroup->append_single_option_line("enable_extra_bridge_layer", "quality_settings_bridging#extra-bridge-layers");
         optgroup->append_single_option_line("dont_filter_internal_bridges", "quality_settings_bridging#filter-out-small-internal-bridges");
         optgroup->append_single_option_line("counterbore_hole_bridging", "quality_settings_bridging#bridge-counterbore-hole");
@@ -3597,7 +3631,6 @@ void TabPrint::build()
 
         optgroup->append_single_option_line("top_shell_layers", "strength_settings_top_bottom_shells#shell-layers");
         optgroup->append_single_option_line("top_shell_thickness", "strength_settings_top_bottom_shells#shell-thickness");
-        optgroup->append_single_option_line("top_color_penetration_layers", "strength_settings_top_bottom_shells#paint-penetration-layers");
         optgroup->append_single_option_line("top_surface_density", "strength_settings_top_bottom_shells#surface-density");
         optgroup->append_single_option_line("top_surface_pattern", "strength_settings_top_bottom_shells#surface-pattern");
         optgroup->append_single_option_line("top_surface_fill_order", "strength_settings_top_bottom_shells#fill-order");
@@ -3608,7 +3641,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("top_surface_expansion_direction", "strength_settings_top_bottom_shells#surface-expansion-direction");
         optgroup->append_single_option_line("bottom_shell_layers", "strength_settings_top_bottom_shells#shell-layers");
         optgroup->append_single_option_line("bottom_shell_thickness", "strength_settings_top_bottom_shells#shell-thickness");
-        optgroup->append_single_option_line("bottom_color_penetration_layers", "strength_settings_top_bottom_shells#paint-penetration-layers");
         optgroup->append_single_option_line("bottom_surface_density", "strength_settings_top_bottom_shells#surface-density");
         optgroup->append_single_option_line("bottom_surface_pattern", "strength_settings_top_bottom_shells#surface-pattern");
         optgroup->append_single_option_line("bottom_surface_fill_order", "strength_settings_top_bottom_shells#fill-order");
@@ -3716,12 +3748,23 @@ void TabPrint::build()
         optgroup->append_single_option_line("enable_overhang_speed", "speed_settings_overhang_speed#slow-down-for-overhang", 0);
 
         optgroup->append_single_option_line("slowdown_for_curled_perimeters", "speed_settings_overhang_speed#slow-down-for-curled-perimeters", 0);
-        Line line = { L("Overhang speed"), optgroup->get_option("overhang_1_4_speed", 0).opt.tooltip };
+        optgroup->append_single_option_line("allow_overhang_speedup", "speed_settings_overhang_speed#allow-overhang-speeds-above-wall-speed", 0);
+        Line line = { L("Overhang speed"),
+            // xgettext:no-c-format, no-boost-format
+            L("Overhang is the unsupported fraction of the wall line width. "
+            "Speeds are interpolated between targets at 10%, 25%, 50%, 75% and 87%. "
+            "The reference speed is the outer or inner wall speed after volumetric and scarf-seam limits; percentage values use this reference. "
+            "Targets above it print faster only with Allow overhang speeds above wall speed enabled; other targets retain existing path-speed limits. "
+            "Setting the first target to 0 disables interpolation below 10%. For the targets from 25% to 87%, 0 uses wall speed at that point; "
+            "neighboring targets can still change speed in between. "
+            "The 100% speed is for fully overhanging walls that are not straight lines, and 0 there leaves them at the speed they get without it.") };
         line.label_path = "speed_settings_overhang_speed#speed";
+        line.append_option(optgroup->get_option("overhang_0_4_speed", 0));
         line.append_option(optgroup->get_option("overhang_1_4_speed", 0));
         line.append_option(optgroup->get_option("overhang_2_4_speed", 0));
         line.append_option(optgroup->get_option("overhang_3_4_speed", 0));
         line.append_option(optgroup->get_option("overhang_4_4_speed", 0));
+        line.append_option(optgroup->get_option("overhang_totally_speed", 0));
         optgroup->append_line(line);
         optgroup->append_separator();
         line = { L("Bridge"), L("Set speed for external and internal bridges") };
@@ -3734,6 +3777,7 @@ void TabPrint::build()
         line.append_option(optgroup->get_option("bridge_volumetric_flow", 0));
         line.append_option(optgroup->get_option("internal_bridge_volumetric_flow", 0));
         optgroup->append_line(line);
+        optgroup->append_single_option_line("wave_bridge_speed", "speed_settings_overhang_speed#bridge-speed", 0);
 
         optgroup = page->new_optgroup(L("Travel speed"), L"param_travel_speed", 15);
         optgroup->append_single_option_line("travel_speed", "speed_settings_travel", 0);
@@ -3841,6 +3885,22 @@ void TabPrint::build()
         optgroup->append_single_option_line("tree_support_channel_expansion_max", "support_settings_tree");
 
     page = add_options_page(L("Multimaterial"), "custom-gcode_multi_material"); // ORCA: icon only visible on placeholders
+        optgroup = page->new_optgroup(L("Multicolor"), L"param_mixed_color");
+        optgroup->append_single_option_line("top_color_penetration_layers", "multimaterial_settings_multicolor#paint-penetration-layers");
+        optgroup->append_single_option_line("bottom_color_penetration_layers", "multimaterial_settings_multicolor#paint-penetration-layers");
+        optgroup->append_single_option_line("mmu_segmented_region_max_width", "multimaterial_settings_multicolor#maximum-width-of-segmented-region");
+        optgroup->append_single_option_line("enable_mixed_color_sublayer", "multimaterial_settings_multicolor#mixed-color-sublayer");
+
+        optgroup = page->new_optgroup(L("Filament for Features"), L"param_filament_for_features");
+        optgroup->append_single_option_line("outer_wall_filament_id", "multimaterial_settings_filament_for_features#outer-walls");
+        optgroup->append_single_option_line("inner_wall_filament_id", "multimaterial_settings_filament_for_features#inner-walls");
+        optgroup->append_single_option_line("sparse_infill_filament_id", "multimaterial_settings_filament_for_features#sparse-infill");
+        optgroup->append_single_option_line("internal_solid_filament_id", "multimaterial_settings_filament_for_features#internal-solid-infill");
+        optgroup->append_single_option_line("top_surface_filament_id", "multimaterial_settings_filament_for_features#top-surface");
+        optgroup->append_single_option_line("bottom_surface_filament_id", "multimaterial_settings_filament_for_features#bottom-surface");
+        optgroup->append_single_option_line("brim_filament_id", "multimaterial_settings_filament_for_features#brim");
+        optgroup->append_single_option_line("wipe_tower_filament", "multimaterial_settings_filament_for_features#wipe-tower");
+
         optgroup = page->new_optgroup(L("Prime tower"), L"param_tower");
         optgroup->append_single_option_line("enable_prime_tower", "multimaterial_settings_prime_tower");
         optgroup->append_single_option_line("prime_tower_skip_points", "multimaterial_settings_prime_tower#skip-points");
@@ -3866,16 +3926,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("wipe_tower_sparse_layers_combination", "multimaterial_settings_prime_tower#combine-sparse-layers");
         optgroup->append_single_option_line("single_extruder_multi_material_priming", "multimaterial_settings_prime_tower#prime-all-printing-extruders");
 
-        optgroup = page->new_optgroup(L("Filament for Features"), L"param_filament_for_features");
-        optgroup->append_single_option_line("outer_wall_filament_id", "multimaterial_settings_filament_for_features#outer-walls");
-        optgroup->append_single_option_line("inner_wall_filament_id", "multimaterial_settings_filament_for_features#inner-walls");
-        optgroup->append_single_option_line("sparse_infill_filament_id", "multimaterial_settings_filament_for_features#sparse-infill");
-        optgroup->append_single_option_line("internal_solid_filament_id", "multimaterial_settings_filament_for_features#internal-solid-infill");
-        optgroup->append_single_option_line("top_surface_filament_id", "multimaterial_settings_filament_for_features#top-surface");
-        optgroup->append_single_option_line("bottom_surface_filament_id", "multimaterial_settings_filament_for_features#bottom-surface");
-        optgroup->append_single_option_line("brim_filament_id", "multimaterial_settings_filament_for_features#brim");
-        optgroup->append_single_option_line("wipe_tower_filament", "multimaterial_settings_filament_for_features#wipe-tower");
-
         optgroup = page->new_optgroup(L("Ooze prevention"), L"param_ooze_prevention");
         optgroup->append_single_option_line("ooze_prevention", "multimaterial_settings_ooze_prevention");
         optgroup->append_single_option_line("standby_temperature_delta", "multimaterial_settings_ooze_prevention#temperature-variation");
@@ -3891,8 +3941,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("toolchange_ordering", "multimaterial_settings_advanced#toolchange-ordering");
         optgroup->append_single_option_line("toolchange_cyclic_order", "multimaterial_settings_advanced#toolchange-order");
         optgroup->append_single_option_line("toolchange_cyclic_first_layer", "multimaterial_settings_advanced#toolchange-order");
+        optgroup->append_single_option_line("toolchange_cyclic_reduce_purge", "multimaterial_settings_advanced#toolchange-order");
         optgroup->append_single_option_line("interface_shells", "multimaterial_settings_advanced#interface-shells");
-        optgroup->append_single_option_line("mmu_segmented_region_max_width", "multimaterial_settings_advanced#maximum-width-of-segmented-region");
         optgroup->append_single_option_line("mmu_segmented_region_interlocking_depth", "multimaterial_settings_advanced#interlocking-depth-of-segmented-region");
         optgroup->append_single_option_line("interlocking_beam_width", "multimaterial_settings_advanced#interlocking-beam-width");
         optgroup->append_single_option_line("interlocking_orientation", "multimaterial_settings_advanced#interlocking-direction");
@@ -3960,6 +4010,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("gcode_label_objects", "others_settings_g_code_output#label-objects");
         optgroup->append_single_option_line("exclude_object", "others_settings_g_code_output#exclude-objects");
         optgroup->append_single_option_line("exclude_object_tolerance", "others_settings_g_code_output#outline-tolerance");
+        optgroup->append_single_option_line("gcode_overhangs", "others_settings_g_code_output#overhang-metadata");
         Option option = optgroup->get_option("filename_format");
         // option.opt.full_width = true;
         option.opt.is_code = true;
@@ -5381,7 +5432,7 @@ void TabFilament::build()
         line.append_option(optgroup->get_option("supertack_plate_temp"));
         optgroup->append_line(line);
 
-        line = { L("Cool Plate"),
+        line = { L("Smooth Cool Plate"),
                  L("This is the bed temperature when the Cool Plate is installed. A value of 0 means the filament does not support printing on the Cool Plate.") };
         line.label_path = "material_temperatures#bed";
         line.append_option(optgroup->get_option("cool_plate_temp_initial_layer"));
@@ -5402,7 +5453,7 @@ void TabFilament::build()
         line.append_option(optgroup->get_option("eng_plate_temp"));
         optgroup->append_line(line);
 
-        line = { L("Smooth PEI Plate / High Temp Plate"),
+        line = { L("Smooth High Temp Plate"),
                  L("This is the bed temperature when the Smooth PEI Plate/High Temperature Plate is installed. A value of 0 means the filament does not support printing on the Smooth PEI Plate/High Temp Plate.") };
         line.label_path = "material_temperatures#bed";
         line.append_option(optgroup->get_option("hot_plate_temp_initial_layer"));
@@ -6605,6 +6656,10 @@ if (is_marlin_flavor)
             if (!optgroup_sh)
                 return;
 
+            // The plater's config still has the lanes from before the edit.
+            if (opt_key == "lane_feeds" && !m_publish_host)
+                m_preset_bundle->update_flush_multipliers_on_lane_change(configured_lane_feeds(*wxGetApp().plater()->config()));
+
             // optgroup->get_value() return int for def.type == coInt,
             // Thus, there should be boost::any_cast<int> !
             // Otherwise, boost::any_cast<size_t> causes an "unhandled unknown exception"
@@ -6670,6 +6725,10 @@ if (is_marlin_flavor)
                 }
             });
         };
+        create_line_with_widget(optgroup.get(), "lane_feeds", "printer_multimaterial_setup#toolhead-each-lane-feeds",
+                                [this, optgroup_wk = ConfigOptionsGroupWkp(optgroup)](wxWindow* parent) {
+                                    return create_lane_feeds_widget(parent, optgroup_wk);
+                                });
         optgroup->append_single_option_line("manual_filament_change", "printer_multimaterial_setup#manual-filament-change");
         optgroup->append_single_option_line("bed_temperature_formula", "printer_basic_information_advanced#bed-temperature-type");
 
@@ -7075,8 +7134,7 @@ void TabPrinter::on_preset_loaded()
 
     // Sidebar nozzle-count badge on the extruder cards. The `extruder_nozzle_stats` key is session-only —
     // saved presets never carry it, so any preset switch rebuilds the edited config without it — so
-    // re-baseline it whenever it is missing (each extruder gets extruder_max_nozzle_count nozzles of its
-    // selected volume type), then refresh the badges. Idempotent, so run on every preset load.
+    // re-baseline it whenever it is missing, then refresh the badges. Idempotent, so run on every preset load.
     if (wxGetApp().plater())
         wxGetApp().plater()->sidebar().enable_nozzle_count_edit(has_multiple_nozzle);
     const auto *nozzle_stats = m_preset_bundle->printers.get_edited_preset().config.option<ConfigOptionStrings>("extruder_nozzle_stats");
@@ -7163,6 +7221,7 @@ void TabPrinter::clear_pages()
     Tab::clear_pages();
     m_reset_to_filament_color = nullptr;
     m_imex_modes_ctrl   = nullptr;
+    m_lane_feeds_summary = nullptr;
 }
 
 std::vector<InputShaperType> input_shaper_types_for_flavor(GCodeFlavor flavor)
@@ -7471,6 +7530,11 @@ void TabPrinter::toggle_options()
         const wxString tool_change_tower_reason = _L("Use multiple extruders with wipe tower Type 2 on a non-Bambu printer and disable single extruder multimaterial mode.");
         toggle_option("tool_change_on_wipe_tower", !bSEMM && supports_wipe_tower_2 && extruders_count > 1, -1, tool_change_tower_reason);
         toggle_option("wait_for_temp_on_wipe_tower", !bSEMM && supports_wipe_tower_2 && extruders_count > 1, -1, tool_change_tower_reason);
+        PrintConfig printer_config;
+        printer_config.apply(*m_config, true);
+        toggle_line("lane_feeds", reads_lane_feeds(printer_config, nullptr), -1,
+                    _L("Use multiple extruders and disable single extruder multimaterial mode."));
+        update_lane_feeds_summary();
     }
     if (m_active_page->title() == L("Extruder") && m_extruders_count > 0)
     {
@@ -7712,6 +7776,22 @@ void TabPrinter::on_value_change(const std::string& opt_key, const boost::any& v
         Tab::on_value_change(opt_key, value);
 }
 
+// The Printer tab keeps its Multimaterial page: it holds the printer's multi-material setup.
+void update_multimaterial_pages()
+{
+    PresetBundle& bundle = *wxGetApp().preset_bundle;
+    // Bambu Lab smooth timelapse and clumping detection build a prime tower for one filament too.
+    const bool hide = bundle.filament_presets.size() < 2 && !bundle.is_bbl_vendor();
+    const wxString reason = _L("This setting requires more than one filament.");
+
+    std::vector<Tab*> tabs = wxGetApp().model_tabs_list;
+    tabs.push_back(wxGetApp().get_tab(Preset::TYPE_PRINT));
+    tabs.push_back(wxGetApp().get_tab(Preset::TYPE_FILAMENT));
+    for (Tab* tab : tabs)
+        if (tab)
+            tab->set_page_hidden("Multimaterial", hide, reason);
+}
+
 void TabPrinter::update()
 {
     m_update_cnt++;
@@ -7778,6 +7858,8 @@ void TabPrinter::update_fff()
             m_config->set_key_value("build_plate_tilt_y", new ConfigOptionFloat(0.));
     }
     m_was_belt_printer = m_config->opt_bool("belt_printer");
+
+    update_multimaterial_pages();
 
     toggle_options();
 }
@@ -8289,6 +8371,11 @@ bool Tab::select_preset(
 
         // check if there is something in the cache to move to the new selected preset
         apply_config_from_cache();
+
+        // The plater's config still has the lanes of the previous printer. Comes before update_selections(), so that the
+        // flush multipliers remembered for the new printer are used as they are.
+        if (printer_tab)
+            m_preset_bundle->update_flush_multipliers_on_lane_change(configured_lane_feeds(*wxGetApp().plater()->config()));
 
         // Orca: update presets for the selected printer
         if (m_type == Preset::TYPE_PRINTER && wxGetApp().app_config->get_bool("remember_printer_config")) {
@@ -9440,6 +9527,48 @@ void TabPrinter::set_extruder_volume_type(int extruder_id, NozzleVolumeType type
         wxGetApp().app_config->save_nozzle_volume_types_to_config(m_base_preset_name, nozzle_volume_type_str);
     }
 
+}
+
+wxSizer* TabPrinter::create_lane_feeds_widget(wxWindow* parent, std::weak_ptr<ConfigOptionsGroup> optgroup)
+{
+    Button* btn = new Button(parent, _L("Set") + " " + dots);
+    btn->SetStyle(ButtonStyle::Regular, ButtonType::Parameter);
+    btn->Bind(wxEVT_BUTTON, [this, optgroup](wxCommandEvent&) {
+        const std::string old_text = m_config->opt_string("lane_feeds");
+        LaneFeedsDialog   dlg(this, LaneFeedsModel(old_text, toolhead_positions(*m_config), selected_printer_default_lane_feeds()));
+        if (dlg.ShowModal() != wxID_OK || dlg.text() == old_text)
+            return;
+        // Changes the setting as an edit in a text field does, which updates the undo state.
+        if (const auto group = optgroup.lock())
+            group->on_change_OG("lane_feeds", dlg.text());
+    });
+
+    m_lane_feeds_summary = new Label(parent);
+    m_lane_feeds_summary->SetForegroundColour("#6B6A6A");
+    m_lane_feeds_summary->Bind(wxEVT_DPI_CHANGED, [summary = m_lane_feeds_summary](wxDPIChangedEvent& event) {
+        summary->SetSize(summary->GetBestSize());
+        event.Skip();
+    });
+    update_lane_feeds_summary();
+
+    auto sizer = new wxBoxSizer(wxHORIZONTAL);
+    sizer->Add(btn, 0, wxALIGN_CENTER_VERTICAL);
+    sizer->Add(m_lane_feeds_summary, 0, wxALIGN_CENTER_VERTICAL);
+    return sizer;
+}
+
+void TabPrinter::update_lane_feeds_summary()
+{
+    if (m_lane_feeds_summary == nullptr)
+        return;
+    // A settings row ignores sizer borders, so a space widens the gap to the button.
+    const wxString summary = " " + lane_feeds_summary(m_config->opt_string("lane_feeds"), toolhead_positions(*m_config));
+    if (m_lane_feeds_summary->GetLabel() == summary)
+        return;
+    m_lane_feeds_summary->SetLabel(summary);
+    m_lane_feeds_summary->SetSize(m_lane_feeds_summary->GetBestSize());
+    // Moves the row's reset arrow, which is drawn after the summary.
+    m_lane_feeds_summary->GetParent()->Refresh();
 }
 
 // Return a callback to create a TabPrinter widget to edit bed shape

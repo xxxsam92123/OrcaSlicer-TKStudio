@@ -58,7 +58,7 @@ function Set_RecentFile_MouseRightBtn_Event()
 	$(".FileActionsReveal").mousedown(function(e){		
 		RightBtnFilePath=$(this).attr('fpath');
 		if(e.which == 1 && RightBtnFilePath != "")
-			OnExploreRecentFile();
+			OnExploreRecentFile( encodeURI(RightBtnFilePath) );
 		return false; // Block events from parent
 	});
 	$(".FileActionsRemove").mousedown(function(e){		
@@ -537,13 +537,13 @@ function UpdateRecentClearBtnDisplay()
 
 
 
-function OnExploreRecentFile( )
+function OnExploreRecentFile( strPath )
 {
 	var tSend={};
 	tSend['sequence_id']=Math.round(new Date() / 1000);
 	tSend['command']="homepage_explore_recentfile";
 	tSend['data']={};
-	tSend['data']['path']=decodeURI(RightBtnFilePath);
+	tSend['data']['path']=decodeURI(strPath);
 	
 	SendWXMessage( JSON.stringify(tSend) );	
 	
