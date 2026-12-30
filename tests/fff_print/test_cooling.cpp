@@ -976,6 +976,17 @@ static std::map<unsigned int, std::vector<int>> bridge_fans_by_filament(const GC
     return fans;
 }
 
+// The single-layer form of the read -> slow down -> write pipeline the export runs: a layer that is
+// not flushed stays buffered in the buffer, as before, and emits nothing.
+static std::string cooling_process_layer(CoolingBuffer &buffer, std::string layer_gcode, size_t layer_id, bool flush)
+{
+    auto layer = buffer.read_layer(std::move(layer_gcode), layer_id, flush);
+    if (!layer)
+        return {};
+    buffer.slow_down_layer(*layer);
+    return buffer.write_layer(*layer);
+}
+
 // Run `layer_gcode` through the cooling buffer as one layer and return what it emits.
 static std::string cool_layer(const DynamicPrintConfig &config, const std::string &layer_gcode, size_t layer_id,
                              unsigned int filaments)
@@ -983,7 +994,7 @@ static std::string cool_layer(const DynamicPrintConfig &config, const std::strin
     CoolingTestGCode gcodegen(config, filaments);
     CoolingBuffer     buffer(gcodegen);
     buffer.set_current_extruder(0, 0);
-    return buffer.process_layer(std::string(layer_gcode), layer_id, true);
+    return cooling_process_layer(buffer, std::string(layer_gcode), layer_id, true);
 }
 
 // Two filaments whose layer fan is flat at 60%. `external_bridge`, `bridge_cooling` and `overhang` are the
@@ -3102,13 +3113,13 @@ static std::string seam_cool_two_layers(const DynamicPrintConfig &config, const 
     buffer.set_current_extruder(0, 0);
     if (! merge) {
         // Sequenced one call at a time: the order of a print, not the order of a `+` expression.
-        std::string out = buffer.process_layer(std::string(lower_layer), lower_layer_id, true);
-        out += buffer.process_layer(std::string(upper_layer), lower_layer_id + 1, true);
+        std::string out = cooling_process_layer(buffer, std::string(lower_layer), lower_layer_id, true);
+        out += cooling_process_layer(buffer, std::string(upper_layer), lower_layer_id + 1, true);
         return out;
     }
-    const std::string buffered = buffer.process_layer(std::string(lower_layer), lower_layer_id, false);
+    const std::string buffered = cooling_process_layer(buffer, std::string(lower_layer), lower_layer_id, false);
     REQUIRE(buffered.empty());
-    return buffer.process_layer(std::string(upper_layer), lower_layer_id + 1, true);
+    return cooling_process_layer(buffer, std::string(upper_layer), lower_layer_id + 1, true);
 }
 
 // The overhang region the generator opened is still live when the seam wall prints. The marker changes
@@ -3717,7 +3728,7 @@ TEST_CASE("Wall cooling follows the logical filament of a Bambu toolchange",
         review_deposit(11, 1100) + to_second + review_deposit(12, 1200) +
         to_first + review_deposit(13, 1300) + ";_OVERHANG_3_5_FAN_END\n" + review_deposit(14, 1400);
     INFO("X12 must use logical filament 1, not nozzle 0 or the previous filament; X13 switches back");
-    check_review_deposit_fans(buffer.process_layer(std::string(layer), 5, true),
+    check_review_deposit_fans(cooling_process_layer(buffer, std::string(layer), 5, true),
                              { { 11, 23 }, { 12, 41 }, { 13, 23 }, { 14, 60 } });
 }
 
@@ -3849,7 +3860,7 @@ TEST_CASE("Cooling accepts the writer legacy and manual logical tool prefixes",
     const std::string command = gcodegen.writer().toolchange(1, 0);
     const std::string layer = std::string(review_layer_start) + ";_OVERHANG_3_5_FAN_START\n" +
         review_deposit(11, 1100) + command + review_deposit(12, 1200) + ";_OVERHANG_3_5_FAN_END\n";
-    const std::string cooled = buffer.process_layer(std::string(layer), 5, true);
+    const std::string cooled = cooling_process_layer(buffer, std::string(layer), 5, true);
     REQUIRE_THAT(cooled, Catch::Matchers::ContainsSubstring(command));
     check_review_deposit_fans(cooled, { { 11, 23 }, { 12, 41 } });
 }
@@ -3952,7 +3963,7 @@ TEST_CASE("Wall deposition respects modal extrusion switches across layer buffer
     CoolingTestGCode gcodegen(config, 1);
     CoolingBuffer buffer(gcodegen);
     buffer.set_current_extruder(0, 0);
-    const std::string first = buffer.process_layer(
+    const std::string first = cooling_process_layer(buffer, 
         ";Z:1.2\nM83\nG92 E10\nG1 X10 Y10 F3000\n"
         "G1 X11 E0.5 F1100 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n"
         "M82\n;_OVERHANG_2_5_FAN_START\n"
@@ -3960,7 +3971,7 @@ TEST_CASE("Wall deposition respects modal extrusion switches across layer buffer
         ";_OVERHANG_2_5_FAN_END\n", 5, true);
     INFO(first);
     CHECK(fan_percents(first) == std::vector<int>{ 60 });
-    const std::string second = buffer.process_layer(
+    const std::string second = cooling_process_layer(buffer, 
         ";Z:1.4\n;_OVERHANG_2_5_FAN_START\n"
         "G1 F1300 ;_EXTRUDE_SET_SPEED\nG1 X13 E10.5\nG1 X14 E11\n;_EXTRUDE_END\n"
         ";_OVERHANG_2_5_FAN_END\nM83\nG1 X15 E0.5 F1400 ;_EXTRUDE_SET_SPEED\n;_EXTRUDE_END\n"

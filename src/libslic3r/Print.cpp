@@ -4029,6 +4029,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         // reads those copies again, and the next phase allocates perimeters and infill over the
         // same layers - the working set stays, only the allocators' unused pages go back.
         trim_allocator_caches();
+        trim_process_memory();
         for_each_object_step(needs_slicing, [&](PrintObject *obj) {
                 const bool was_done = obj->is_step_done(posPerimeters);
                 obj->make_perimeters();   // slice() inside is a no-op: posSlice already DONE
@@ -4048,6 +4049,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         // polygon sets they built are the last phase's peak and nothing holds them now. Allocator
         // caches only: the layers themselves are read again below.
         trim_allocator_caches();
+        trim_process_memory();
         for_each_object_step(needs_slicing, [&](PrintObject *obj) {
                 // split prepare_infill (fill-surface prep) from infill (make_fills) so a
                 // plugin can mutate fill surfaces at the PrepareInfill seam and have make_fills
@@ -4091,6 +4093,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         // working sets; support generation below is the next large allocator. Allocator caches
         // only - support reads the same layers.
         trim_allocator_caches();
+        trim_process_memory();
 
         // SlicingPipeline: support runs in the parallel block below; the hook must fire in a
         // sequential loop afterward. Snapshot per-object done-state just before the parallel_for.
@@ -4137,6 +4140,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         // sets of this half of the pipeline and both are complete here. Allocator caches only:
         // skirt and brim below still walk the layers.
         trim_allocator_caches();
+        trim_process_memory();
     }
     else {
         for (PrintObject *obj : m_objects) {
@@ -4499,6 +4503,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         // Milestone trim: every slicing step is done. What is left (paths, orderings, the G-code
         // export) needs the layers, not the working sets the steps built to produce them.
         trim_allocator_caches();
+        trim_process_memory();
 
         if (time_cost_with_cache) {
             end_time = (long long)Slic3r::Utils::get_current_time_utc();
@@ -4560,6 +4565,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     // that peak back before the caller starts the G-code export, which allocates its own preview
     // buffers; the layers the export reads stay in the working set.
     trim_allocator_caches();
+    trim_process_memory();
 
     {
         LifecycleEventContext ctx;
