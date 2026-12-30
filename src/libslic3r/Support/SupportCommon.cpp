@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <math.h>
@@ -768,7 +769,42 @@ void tree_supports_generate_paths(
             for (int idx_loop = 0; idx_loop < int(expoly.num_contours()); ++idx_loop) {
                 // Open the loop with a seam.
                 const Polygon &loop = expoly.contour_or_hole(idx_loop);
-                Polyline       pl(loop.points);
+                if (loop.points.empty())
+                    continue;
+                Polyline       pl;
+                if (support_params.tree_channel_expansion) {
+                    // The seam is where the loop is cut open and where the anchor corridor starts.
+                    // Clipper2 picks the first vertex of an offset contour from its geometry, so the
+                    // same outline can start on the opposite end of a flat edge from one layer to the
+                    // next. Rotate the loop to a canonical vertex: the vertex furthest along a fixed
+                    // oblique direction. A direction that is not axis aligned keeps the seam on a
+                    // corner that moves continuously while the section outline changes slightly, so
+                    // the anchor corridor stays put from one layer to the next. Ties (a flat edge
+                    // perpendicular to the primary direction, or corners separated by a multiple of
+                    // (217, -1000)) are resolved by a second oblique key perpendicular to the first
+                    // and finally by the vertex coordinates, so the choice never depends on the
+                    // order in which Clipper emits the vertices.
+                    auto better_seam = [](const Point &a, const Point &b) {
+                        const int64_t ax = a.x(), ay = a.y(), bx = b.x(), by = b.y();
+                        const int64_t primary_a = 1000 * ax + 217 * ay;
+                        const int64_t primary_b = 1000 * bx + 217 * by;
+                        if (primary_a != primary_b)
+                            return primary_a > primary_b;
+                        const int64_t secondary_a = 217 * ax - 1000 * ay;
+                        const int64_t secondary_b = 217 * bx - 1000 * by;
+                        if (secondary_a != secondary_b)
+                            return secondary_a > secondary_b;
+                        return ax != bx ? ax > bx : ay > by;
+                    };
+                    size_t seam_idx = 0;
+                    for (size_t i = 1; i < loop.points.size(); ++ i)
+                        if (better_seam(loop.points[i], loop.points[seam_idx]))
+                            seam_idx = i;
+                    pl.points.reserve(loop.points.size() + 1);
+                    for (size_t i = 0; i < loop.points.size(); ++ i)
+                        pl.points.emplace_back(loop.points[(seam_idx + i) % loop.points.size()]);
+                } else
+                    pl.points = loop.points;
                 // Orient all contours CW, because the anchor will be added to the end of polyline while we want to start a loop with the anchor.
                 if (idx_loop == 0)
                     // It is an outer contour.

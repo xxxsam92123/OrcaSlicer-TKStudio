@@ -9094,9 +9094,21 @@ void GCode::append_full_config(const Print &print, std::string &str)
         const ConfigOption *opt = cfg.option(key);
         return opt->type() == coStrings && static_cast<const ConfigOptionStrings *>(opt)->values.empty();
     };
+    // tree_support_channel_expansion is a newly-registered organic tree option whose default is off,
+    // so the slicing body is unchanged for every existing preset. While it is off, both its keys are
+    // omitted from the config block to keep the dump byte-identical (same rationale as
+    // enable_bridge_pressure_advance above). When it is on, both keys are written so the g-code
+    // viewer can show the active setting. Cost: a g-code round-trip loses an off switch, which comes
+    // back as the registered default (off).
+    auto is_inactive_channel_expansion = [&cfg](const std::string &key) {
+        if (key != "tree_support_channel_expansion" && key != "tree_support_channel_expansion_max")
+            return false;
+        const ConfigOptionBool *opt = cfg.option<ConfigOptionBool>("tree_support_channel_expansion");
+        return opt == nullptr || !opt->value;
+    };
     std::ostringstream ss;
     for (const std::string& key : cfg.keys()) {
-        if (!is_banned(key) && !cfg.option(key)->is_nil() && !is_empty_plugin_list(key)) {
+        if (!is_banned(key) && !cfg.option(key)->is_nil() && !is_empty_plugin_list(key) && !is_inactive_channel_expansion(key)) {
             if (key == "wipe_tower_x" || key == "wipe_tower_y") {
                 ss << std::fixed << std::setprecision(3) << "; " << key << " = " << dynamic_cast<const ConfigOptionFloats*>(cfg.option(key))->get_at(print.get_plate_index()) << "\n";
             }

@@ -9419,7 +9419,26 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("This setting specifies whether to add infill inside large hollows of tree support.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
-    
+
+    def = this->add("tree_support_channel_expansion", coBool);
+    def->label = L("Channel expansion");
+    def->category = L("Support");
+    def->tooltip = L("Widen organic tree support sections inside narrow channels within the free space of each layer. "
+                     "Branch center lines, support XY clearances and top and bottom contacts stay unchanged.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("tree_support_channel_expansion_max", coFloat);
+    def->label = L("Channel expansion limit");
+    def->category = L("Support");
+    def->tooltip = L("Maximum distance each side of an organic tree support section may grow inside a narrow channel. "
+                     "0 disables the expansion.");
+    def->sidetext = L("mm"); // millimeters, CIS languages need translation
+    def->min = 0;
+    def->max = 10;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(2.));
+
     def = this->add("support_ironing", coBool);
     def->label = L("Ironing Support Interface");
     def->category = L("Support");
