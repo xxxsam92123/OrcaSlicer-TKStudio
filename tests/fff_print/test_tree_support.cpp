@@ -12,6 +12,7 @@
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include <cstddef>
+#include <cstdlib>
 #include "libslic3r/libslic3r.h"
 
 #include <catch2/catch_test_macros.hpp>
