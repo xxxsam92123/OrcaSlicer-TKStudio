@@ -4744,6 +4744,26 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     SupportGeneratorLayer *layer = stack.layers[i];
                     if (layer->polygons.empty())
                         continue;
+                    if (stack.band && i == 0) {
+                        // The bottom layer of a graded top-interface band is the same kind of material as
+                        // the interface layer it replaces: an ordinary interface layer spans the branch
+                        // tips below it and is never held to being covered by them. The band has taken
+                        // the interface slabs into itself, so the support layer at its bottom Z is the
+                        // branch top; clipping the band bottom to it would shrink the whole band to those
+                        // tips and leave the rest of every claim printed by nobody, which withdraws the
+                        // entire band for a coverage no interface layer has. Only the existence of what
+                        // it stands on is proved here: a support layer at its own bottom Z. The band's
+                        // higher layers are clipped to the layer below them like any other stack, so a
+                        // trim that cuts a lower band layer and not the one above still withdraws the
+                        // band instead of printing that layer over the cut. Whether the band prints all
+                        // it claimed is settled by the post-trim account, which withdraws the band and
+                        // hands every claim back when that fails.
+                        if (! carrier_at(layer->bottom_print_z())) {
+                            carried[idx] = false;
+                            layer->polygons.clear();
+                        }
+                        continue;
+                    }
                     std::optional<Polygons> carrier;
                     if (i > 0)
                         // The layer before it in this stack, printed at the Z this one stands on. It may be

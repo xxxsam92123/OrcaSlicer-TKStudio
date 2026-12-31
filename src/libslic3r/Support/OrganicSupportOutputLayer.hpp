@@ -472,8 +472,11 @@ struct OrganicPostTrimStack
     // them cannot be withdrawn without the others. The caller numbers the groups; two stacks only share a
     // group when they really share a layer.
     size_t   layer_group { 0 };
-    // Every layer of the stack is carried by material printed directly below it. False when that material
-    // could not be found: "cannot prove" then counts as "not carried", never as "nothing to clip".
+    // Every layer of the stack is carried by material printed directly below it and clipped to it. The
+    // lowest layer of a top-interface band is only proved to exist (it is the same kind of material as the
+    // interface layer it replaces, which spans the branch tips below it and is never held to being covered
+    // by them). False when that material could not be found: "cannot prove" then counts as "not carried",
+    // never as "nothing to clip".
     bool     carried { true };
     // No other installed stack prints into the same space: the same Z band with an overlapping footprint, or
     // a merged output layer one of them clears. The install-time check could only see the support material
