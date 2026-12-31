@@ -1810,28 +1810,24 @@ static void generate_initial_areas(
     // Top-interface layers a band may cover: base-interface layers (another filament) stay on the grid.
     const size_t band_slab_limit = interface_placer.support_parameters.num_top_interface_layers_only();
     for (RichInterfacePlacer::Placement &placement : placements) {
+        // The placement's roofs seen as band inputs. A placement holds the roofs of every overhang part
+        // of this layer, and each part's chain has its own length, so M is counted per part by
+        // band_slabs_for_roof(): roofs of another part must not lengthen this roof's chain.
+        std::vector<OrganicBandRoof> roof_views;
+        roof_views.reserve(placement.roofs.size());
+        for (const RichInterfacePlacer::PendingRoof &roof : placement.roofs)
+            roof_views.push_back({ LayerIndex(roof.layer_idx), roof.dtt_roof, &roof.polygons });
         for (RichInterfacePlacer::PendingRoof &roof : placement.roofs) {
             if (roof.dtt_roof != 0 || roof.contact_top_z <= 0.)
                 continue;
             OrganicTopLocalPlan single_plan;
             bool                have_single_plan = false;
             if (independent_output_layers && band_slab_limit >= 2) {
-                // M: the consecutive top-interface roofs dtt = 0 .. M-1 of this contact layer. The
-                // base-interface layers are left on the grid, so only the first `band_slab_limit` top
-                // interface layers can belong to a band.
-                size_t band_slabs = 0;
-                for (size_t dtt = 0; dtt < band_slab_limit; ++ dtt) {
-                    bool present = false;
-                    for (const RichInterfacePlacer::PendingRoof &other : placement.roofs)
-                        if (other.dtt_roof == dtt && other.layer_idx + dtt == roof.layer_idx &&
-                            ! other.polygons.empty()) {
-                            present = true;
-                            break;
-                        }
-                    if (! present)
-                        break;
-                    ++ band_slabs;
-                }
+                // M: the consecutive top-interface roofs dtt = 0 .. M-1 of this contact roof's own
+                // overhang part. The base-interface layers are left on the grid, so only the first
+                // `band_slab_limit` top interface layers can belong to a band.
+                const size_t band_slabs = band_slabs_for_roof(roof_views,
+                    { LayerIndex(roof.layer_idx), roof.dtt_roof, &roof.polygons }, band_slab_limit);
                 if (band_slabs >= 2) {
                     OrganicInterfaceBandPlan band_plan = plan_top_interface_band(config.layer_grid,
                         LayerIndex(roof.layer_idx), band_slabs, band_slabs, roof.contact_top_z,
@@ -1847,7 +1843,7 @@ static void generate_initial_areas(
                         continue;
                     }
                     if (band_plan.result == TopLocalOutputLayerResult::Refused)
-                        note_band_refusal(roof.contact_top_z);
+                        note_band_refusal(band_plan.band_top_z);
                 }
             }
             if (! have_single_plan)
@@ -4049,10 +4045,14 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             bool                                replaces { false };
             // True for one source slab of a top-interface band: `source` is that slab's layer and
             // `claimed` its claim_k, while `layers` holds every layer of the band (all slabs share them,
-            // so the post-trim account withdraws the band as one group).
+            // so the post-trim account withdraws the band as one group). `band_id` names the installed
+            // band so the report counts bands by identity even when two bands share a layer_group.
             bool                                band { false };
+            size_t                              band_id { 0 };
         };
         std::vector<InstalledTopLocalStack> installed_top_local;
+        // Serial of the next installed band; one number per band, shared by its source-slab stacks.
+        size_t next_band_id = 0;
         // How many of them replace their contact layer's material, and where the first one starts. Counted
         // outside the organic branch because the post-trim account runs after the print's own trims.
         size_t top_local_replaced           = 0;
@@ -4431,9 +4431,10 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     band_collision_query, slab_support_layers);
                 if (check.install != TopLocalOutputLayerResult::Added) {
                     // The whole band is refused: no output layer of it is installed and no claim is booked.
-                    // Report it and fall back to the single-layer chain for this same overhang.
+                    // Report it and fall back to the single-layer chain for this same overhang. The Z
+                    // reported is the same as a planning refusal: the band's requested top (band_top_z).
                     if (band_refused ++ == 0)
-                        first_band_refused_z = band_bottom.bottom_z;
+                        first_band_refused_z = band.band_top_z;
                     if (stack.plan.result == TopLocalOutputLayerResult::Added)
                         install_single_stack(stack.plan, stack.contact_area);
                     else {
@@ -4474,6 +4475,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 // band's printed material, while every slab of the band shares all band layers - and
                 // therefore one layer_group, so the band is withdrawn as a whole.
                 const size_t first_band_stack = installed_top_local.size();
+                const size_t band_id          = next_band_id ++;
                 for (size_t k = 0; k < band.band_slabs; ++ k) {
                     InstalledTopLocalStack installed;
                     installed.source   = k < band_source_layers.size() ? band_source_layers[k] : nullptr;
@@ -4481,6 +4483,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     installed.bottom_z = band.band_bottom_z;
                     installed.replaces = true;
                     installed.band     = true;
+                    installed.band_id  = band_id;
                     installed_top_local.emplace_back(std::move(installed));
                 }
                 for (size_t idx = first_band_stack; idx < installed_top_local.size(); ++ idx)
@@ -4550,10 +4553,16 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 SupporLayerType layer_type = SupporLayerType::TopContact;
                 SupportGeneratorLayersPtr *destination = &top_contacts;
                 if (source.mapping.band_slabs > 0) {
-                    // Source slab rank of this band layer, bottom up: rank_dtt = M - 1 - band_index.
-                    // Rank 0 is the contact slab (dtt 0); the higher ranks are top-interface slabs.
-                    const size_t rank_dtt = source.mapping.band_index < source.mapping.band_slabs ?
-                        source.mapping.band_slabs - 1 - source.mapping.band_index : 0;
+                    // A band layer's role is the dtt of the highest source slab its Z range covers
+                    // (`material_last`), the design's classification (§3.2 step 5): the contact slab is
+                    // dtt 0, the slabs below it 1, 2, ... . The install check refuses a band layer with
+                    // `material_last` < 0, so an installed band layer always names a slab; a band_index
+                    // out of range is a contract violation and is asserted rather than reinterpreted.
+                    assert(source.mapping.band_index < source.mapping.band_size);
+                    const LayerIndex band_contact = source.mapping.source_layer_above - 1;
+                    const size_t     rank_dtt = source.mapping.material_last >= 0 &&
+                            band_contact >= source.mapping.material_last ?
+                        size_t(band_contact - source.mapping.material_last) : 0;
                     if (rank_dtt > 0) {
                         layer_type = SupporLayerType::TopInterface;
                         if (rank_dtt <= band_interface_threshold) {
@@ -4752,13 +4761,17 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                         // branch top; clipping the band bottom to it would shrink the whole band to those
                         // tips and leave the rest of every claim printed by nobody, which withdraws the
                         // entire band for a coverage no interface layer has. Only the existence of what
-                        // it stands on is proved here: a support layer at its own bottom Z. The band's
-                        // higher layers are clipped to the layer below them like any other stack, so a
-                        // trim that cuts a lower band layer and not the one above still withdraws the
-                        // band instead of printing that layer over the cut. Whether the band prints all
-                        // it claimed is settled by the post-trim account, which withdraws the band and
-                        // hands every claim back when that fails.
-                        if (! carrier_at(layer->bottom_print_z())) {
+                        // it stands on is proved here: a support layer at its own bottom Z that still
+                        // holds material. A layer object whose polygons were trimmed empty is not a
+                        // carrier - carrier_at() returns an engaged empty set for it, and material that
+                        // no longer exists cannot hold the band up. The band's higher layers are clipped
+                        // to the layer below them like any other stack, so a trim that cuts a lower band
+                        // layer and not the one above still withdraws the band instead of printing that
+                        // layer over the cut. Whether the band prints all it claimed is settled by the
+                        // post-trim account, which withdraws the band and hands every claim back when
+                        // that fails.
+                        const std::optional<Polygons> carrier = carrier_at(layer->bottom_print_z());
+                        if (! carrier || carrier->empty()) {
                             carried[idx] = false;
                             layer->polygons.clear();
                         }
@@ -4882,9 +4895,10 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             size_t withdrawn_bands    = 0;
             double first_withdrawn_z  = 0.;
             double first_band_withdrawn_z = 0.;
-            // One entry per group: a band is counted once even though each of its source slabs owns a
-            // post-trim stack in the group.
-            std::vector<char> band_group_counted(installed_top_local.size(), 0);
+            // One entry per installed band: a band is counted once even though each of its source slabs
+            // owns a post-trim stack, and two different bands are counted separately even when they
+            // merged into one layer_group (two overhangs at the same Z can share an output layer).
+            std::vector<size_t> withdrawn_band_ids;
             for (size_t idx = 0; idx < installed_top_local.size(); ++ idx) {
                 if (accounts[idx].keeps)
                     continue;
@@ -4901,10 +4915,10 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 }
                 if (stack.band) {
                     // All source slabs of a band share its layers, so one withdrawal clears them all;
-                    // count the band once and let every source slab below settle its own claim.
-                    const size_t root = group_root(idx);
-                    if (root < band_group_counted.size() && ! band_group_counted[root]) {
-                        band_group_counted[root] = 1;
+                    // count the band once by its own id and let every source slab below settle its claim.
+                    if (std::find(withdrawn_band_ids.begin(), withdrawn_band_ids.end(), stack.band_id) ==
+                        withdrawn_band_ids.end()) {
+                        withdrawn_band_ids.push_back(stack.band_id);
                         if (withdrawn_bands ++ == 0)
                             first_band_withdrawn_z = stack.bottom_z;
                     }

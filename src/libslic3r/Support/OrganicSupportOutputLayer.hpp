@@ -305,6 +305,32 @@ inline constexpr double kGradedStepCap = 0.02;
 // differ by one micron between adjacent layers after flooring).
 inline constexpr double kGradedGuard = 2e-6;
 
+// One roof a top-interface band could be planned from, as the planner's caller sees it: the roof part
+// sits on grid entry `layer_idx`, was generated at distance `dtt_roof` from the contact layer (0 is the
+// contact roof itself), and its area is `polygons`. `band_slabs_for_roof()` derives M from a placement's
+// roof list.
+struct OrganicBandRoof
+{
+    LayerIndex      layer_idx { -1 };
+    size_t          dtt_roof { 0 };
+    const Polygons *polygons { nullptr };
+};
+
+// Count M, the consecutive source slabs of the graded top-interface band that belongs to
+// `contact_roof`, walking dtt = 0, 1, ... while the chain is present, up to `band_slab_limit`.
+//
+// One Placement holds the roofs of every overhang part of one overhang layer: sample_overhang_area()
+// is called once per part, and the parts' dtt chains can end at different depths. A roof continues the
+// chain only when it belongs to the same part - it sits on the layer `contact_roof.layer_idx - dtt`
+// and its polygons overlap the contact roof's. The parts come from union_ex() and are disjoint, while
+// one part's roofs are nested subsets of its contact roof, so the overlap test identifies the part.
+// Roofs of another part are ignored rather than overstating M: a band that covered a source slab its
+// own part has no roof on would take material from a slab that never held this overhang (or refuse a
+// band that could have been planned). A chain that breaks before `band_slab_limit` yields the shorter
+// M; a non-empty contact roof with no further roof gives 1.
+[[nodiscard]] size_t band_slabs_for_roof(const std::vector<OrganicBandRoof> &roofs,
+                                         const OrganicBandRoof &contact_roof, size_t band_slab_limit);
+
 // The Z plan of a top-interface band: the support layers that print the material of the source slabs
 // `contact_layer - band_slabs + 1 .. contact_layer` between the grid top below them and the requested
 // top Z. Like OrganicTopLocalPlan it decides boundaries, heights, the G/O mapping and the P order only;
@@ -386,7 +412,10 @@ struct OrganicInterfaceBandPlan
 //   - each layer's mapping names the band (`band_slabs`, `band_index`, `band_size`), keeps
 //     `source_layer_below = contact_layer - band_slabs` and `source_layer_above = contact_layer + 1`,
 //     carries `plan_index`/`plan_size` and the source-slab range `material_first .. material_last` its
-//     Z range overlaps (both -1 for a layer entirely above the highest source slab).
+//     Z range overlaps (both -1 for a layer entirely above the highest source slab). Such a layer is
+//     still emitted when the Z arithmetic is legal: the planner decides the shape, not the material.
+//     check_and_install_top_interface_band() refuses the whole band as NoMaterial for it, so an
+//     installed band layer always names a source slab.
 //   - the grid is only read: no entry is added, moved or rewritten and no object layer is touched.
 [[nodiscard]] OrganicInterfaceBandPlan plan_top_interface_band(
     const TreeSupportLayerGrid &grid, LayerIndex contact_layer, size_t band_slabs, size_t out_layers,

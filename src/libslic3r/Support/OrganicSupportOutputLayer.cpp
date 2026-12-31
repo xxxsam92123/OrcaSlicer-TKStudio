@@ -185,6 +185,36 @@ OrganicTopLocalPlan plan_top_local_layers_replacing_contact(
                       OrganicTopLocalPlacement::ReplaceContactSlab);
 }
 
+size_t band_slabs_for_roof(const std::vector<OrganicBandRoof> &roofs,
+                           const OrganicBandRoof &contact_roof, const size_t band_slab_limit)
+{
+    if (band_slab_limit == 0 || contact_roof.dtt_roof != 0 || contact_roof.layer_idx < 0 ||
+        contact_roof.polygons == nullptr || contact_roof.polygons->empty())
+        return 0;
+    size_t band_slabs = 0;
+    for (size_t dtt = 0; dtt < band_slab_limit; ++ dtt) {
+        bool present = false;
+        for (const OrganicBandRoof &other : roofs) {
+            if (other.dtt_roof != dtt || other.layer_idx < 0 || other.polygons == nullptr ||
+                other.polygons->empty())
+                continue;
+            // Same overhang part: same layer for that dtt, and an area nested inside the contact roof.
+            // A roof of another part of the placement is disjoint from the contact roof (the parts come
+            // from union_ex()) and must not lengthen this part's chain.
+            if (size_t(other.layer_idx) + dtt != size_t(contact_roof.layer_idx))
+                continue;
+            if (intersection(*contact_roof.polygons, *other.polygons).empty())
+                continue;
+            present = true;
+            break;
+        }
+        if (! present)
+            break;
+        ++ band_slabs;
+    }
+    return band_slabs;
+}
+
 OrganicInterfaceBandPlan plan_top_interface_band(
     const TreeSupportLayerGrid &grid, const LayerIndex contact_layer, const size_t band_slabs,
     const size_t out_layers, const double contact_top_z, const double min_height,
@@ -194,6 +224,11 @@ OrganicInterfaceBandPlan plan_top_interface_band(
     plan.contact_layer = contact_layer;
     plan.band_slabs     = band_slabs;
     plan.out_layers     = out_layers;
+    // The band's requested top, floored to the micron. Recorded even for a refusal (it is NaN or infinite
+    // when the input is, which the non-finite check below refuses) so a caller reports the same top Z for
+    // every band refusal, whatever the reason.
+    const double band_top_z = floor_micron(contact_top_z);
+    plan.band_top_z = band_top_z;
     // A refusal never leaves a partial plan behind: the sequence is validated completely before any
     // layer is emitted.
     const auto refuse = [&plan](const TopLocalRefusalReason reason) {
@@ -221,7 +256,6 @@ OrganicInterfaceBandPlan plan_top_interface_band(
         if (size_t(g) < grid.raft_layers || grid.entries[size_t(g)].obj_layer_idx < 0)
             return refuse(TopLocalRefusalReason::NotAnObjectLayer);
 
-    const double band_top_z = floor_micron(contact_top_z);
     if (band_top_z <= grid.z(contact_layer) + EPSILON) {
         // The request already ends on the contact layer's top: no output layer is needed, as in
         // plan_top_local_layers().
@@ -233,7 +267,6 @@ OrganicInterfaceBandPlan plan_top_interface_band(
 
     const double band_bottom_z = grid.z(bottom_entry);
     plan.band_bottom_z = band_bottom_z;
-    plan.band_top_z    = band_top_z;
     const double depth = band_top_z - band_bottom_z;
     const double mean  = depth / double(out_layers);
 
