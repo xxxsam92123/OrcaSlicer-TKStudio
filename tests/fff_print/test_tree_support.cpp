@@ -44,6 +44,7 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Support/TreeSupportCommon.hpp"
 #include "libslic3r/Support/OrganicSupportOutputLayer.hpp"
+#include "libslic3r/Support/OrganicSupportSlab.hpp"
 #include "libslic3r/Support/SupportParameters.hpp"
 #include "libslic3r/Support/SupportLayer.hpp"
 #include "libslic3r/Support/SupportCommon.hpp"
@@ -54,6 +55,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <utility>
 #include <math.h>
 #include <optional>
@@ -6241,7 +6243,7 @@ TEST_CASE("Two additive stacks over one contact layer print when their footprint
     REQUIRE(plate_layer != nullptr);
     REQUIRE_THAT(plate_layer->height, Catch::Matchers::WithinAbs(0.1, 1e-6));
 
-    const auto contact_top = [&po, gap](const Layer &overhang) {
+    const auto contact_top = [&po](const Layer &overhang) {
         const double reference = overhang.print_z - overhang.height;
         double       top       = 0.;
         for (const Layer *layer : po.layers())

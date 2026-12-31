@@ -1,10 +1,16 @@
 #include "OrganicSupportSlab.hpp"
 
+#include "TreeSupportCommon.hpp"
+
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Polygon.hpp"
 #include "libslic3r/libslic3r.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <optional>
+#include <vector>
 
 namespace Slic3r {
 namespace TreeSupport3D {

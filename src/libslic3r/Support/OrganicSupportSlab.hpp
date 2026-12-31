@@ -21,6 +21,7 @@
 #include "TreeSupportCommon.hpp"
 
 #include "libslic3r/Polygon.hpp"
+#include "libslic3r/libslic3r.h"
 
 #include <optional>
 #include <vector>
