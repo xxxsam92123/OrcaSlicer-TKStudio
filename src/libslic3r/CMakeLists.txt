@@ -536,6 +536,10 @@ set(lisbslic3r_sources
     SourceDateEpoch.hpp
     Support/BeltFloorContext.cpp
     Support/BeltFloorContext.hpp
+    Support/OrganicSupportOutputLayer.cpp
+    Support/OrganicSupportOutputLayer.hpp
+    Support/OrganicSupportSlab.cpp
+    Support/OrganicSupportSlab.hpp
     Support/SupportCommon.cpp
     Support/SupportCommon.hpp
     Support/SupportLayer.hpp
@@ -549,6 +553,7 @@ set(lisbslic3r_sources
     Support/TreeSupport3D.cpp
     Support/TreeSupport3D.hpp
     Support/TreeSupportCommon.hpp
+    Support/TreeSupportContact.hpp
     Support/TreeSupport.cpp
     Support/TreeSupport.hpp
     SurfaceCollection.cpp
