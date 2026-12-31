@@ -66,7 +66,8 @@ private:
 
     void select_facets_by_angle(float threshold, bool block);
     // BBS
-    int get_selection_support_threshold_angle();
+    // Returns the initial highlight threshold angle and whether the support type is automatic.
+    std::pair<int, bool> get_selection_support_threshold_angle();
 
     int m_support_threshold_angle = -1;
 
