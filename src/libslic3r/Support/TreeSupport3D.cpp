@@ -1511,8 +1511,14 @@ void sample_overhang_area(
 // a roof polygon that may have grown past the layer it belongs to.
 struct PlannedOutputStack
 {
+    // The single-layer plan (plan_top_local_layers() or its replacement variant). For a band stack this
+    // is the single-layer fallback computed by the same old chain, tried when the band cannot be
+    // installed.
     OrganicTopLocalPlan plan;
     Polygons            contact_area;
+    // The graded top-interface band plan; only meaningful when `is_band` is true.
+    OrganicInterfaceBandPlan band;
+    bool                     is_band { false };
 };
 
 /*!
@@ -1557,6 +1563,10 @@ static void generate_initial_areas(
     // caller: only the switch being off makes the gap wider there.
     size_t                          &suppressed_exact_contacts,
     double                          &first_suppressed_contact_z,
+    // Number of this mesh's top-interface bands that could not be planned or installed, and the first
+    // such Z. Aggregated by the caller into the same warning as the refused top-local stacks.
+    size_t                          &band_refused,
+    double                          &first_band_refused_z,
     std::function<void()>            throw_on_cancel)
 {
     using                           AvoidanceType = TreeModelVolumes::AvoidanceType;
@@ -1793,25 +1803,70 @@ static void generate_initial_areas(
         }
         return plan;
     };
+    const auto note_band_refusal = [&band_refused, &first_band_refused_z](const double z) {
+        if (band_refused ++ == 0)
+            first_band_refused_z = z;
+    };
+    // Top-interface layers a band may cover: base-interface layers (another filament) stay on the grid.
+    const size_t band_slab_limit = interface_placer.support_parameters.num_top_interface_layers_only();
     for (RichInterfacePlacer::Placement &placement : placements) {
         for (RichInterfacePlacer::PendingRoof &roof : placement.roofs) {
             if (roof.dtt_roof != 0 || roof.contact_top_z <= 0.)
                 continue;
-            OrganicTopLocalPlan plan = plan_for_roof(roof);
+            OrganicTopLocalPlan single_plan;
+            bool                have_single_plan = false;
+            if (independent_output_layers && band_slab_limit >= 2) {
+                // M: the consecutive top-interface roofs dtt = 0 .. M-1 of this contact layer. The
+                // base-interface layers are left on the grid, so only the first `band_slab_limit` top
+                // interface layers can belong to a band.
+                size_t band_slabs = 0;
+                for (size_t dtt = 0; dtt < band_slab_limit; ++ dtt) {
+                    bool present = false;
+                    for (const RichInterfacePlacer::PendingRoof &other : placement.roofs)
+                        if (other.dtt_roof == dtt && other.layer_idx + dtt == roof.layer_idx &&
+                            ! other.polygons.empty()) {
+                            present = true;
+                            break;
+                        }
+                    if (! present)
+                        break;
+                    ++ band_slabs;
+                }
+                if (band_slabs >= 2) {
+                    OrganicInterfaceBandPlan band_plan = plan_top_interface_band(config.layer_grid,
+                        LayerIndex(roof.layer_idx), band_slabs, band_slabs, roof.contact_top_z,
+                        slicing_params.min_layer_height, slicing_params.max_suport_layer_height,
+                        OrganicBandHeightMode::Graded);
+                    if (band_plan.result == TopLocalOutputLayerResult::Added) {
+                        // Keep the single-layer fallback plan beside the band: if the band fails its
+                        // installation check, the old chain is tried for this same overhang.
+                        single_plan      = plan_for_roof(roof);
+                        have_single_plan = true;
+                        planned_output_stacks.push_back({ std::move(single_plan), roof.polygons,
+                            std::move(band_plan), true });
+                        continue;
+                    }
+                    if (band_plan.result == TopLocalOutputLayerResult::Refused)
+                        note_band_refusal(roof.contact_top_z);
+                }
+            }
+            if (! have_single_plan)
+                single_plan = plan_for_roof(roof);
             if (independent_output_layers) {
-                if (plan.result == TopLocalOutputLayerResult::Added) {
+                if (single_plan.result == TopLocalOutputLayerResult::Added) {
                     // The polygons of this roof are only a candidate material: the stack may print only
                     // the part its source contact layer really ends up holding, which is not known until
                     // the layer is final. Install later; here only the Z plan and the candidate area.
-                    planned_output_stacks.push_back({ std::move(plan), roof.polygons });
-                } else if (plan.result == TopLocalOutputLayerResult::Refused) {
+                    planned_output_stacks.push_back({ std::move(single_plan), roof.polygons,
+                        OrganicInterfaceBandPlan{}, false });
+                } else if (single_plan.result == TopLocalOutputLayerResult::Refused) {
                     // The gap cannot be printed on this profile, not even by replacing the contact layer's
                     // slab. Count it and remember the first Z so the caller can report the whole mesh group
                     // once instead of once per mesh.
                     if (refused_exact_contacts ++ == 0)
                         first_refused_contact_z = roof.contact_top_z;
                 }
-            } else if (plan.result == TopLocalOutputLayerResult::Added) {
+            } else if (single_plan.result == TopLocalOutputLayerResult::Added) {
                 // With independent_support_layer_height off, organic may not print a support layer of its
                 // own: the contact stays on the whole object layer, so the air gap is wider than requested,
                 // never narrower. Nothing is installed. The trial above only tells whether the switch is
@@ -3992,6 +4047,10 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             Polygons                            claimed;             // the material the stack took over
             double                              bottom_z { 0. };     // for the report
             bool                                replaces { false };
+            // True for one source slab of a top-interface band: `source` is that slab's layer and
+            // `claimed` its claim_k, while `layers` holds every layer of the band (all slabs share them,
+            // so the post-trim account withdraws the band as one group).
+            bool                                band { false };
         };
         std::vector<InstalledTopLocalStack> installed_top_local;
         // How many of them replace their contact layer's material, and where the first one starts. Counted
@@ -4049,12 +4108,16 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             double first_refused_contact_z    = 0.;
             size_t suppressed_exact_contacts   = 0;
             double first_suppressed_contact_z = 0.;
+            // Bands refused at planning or at the install check. Aggregated into the top-local warning.
+            size_t band_refused               = 0;
+            double first_band_refused_z       = 0.;
             for (size_t mesh_idx : processing.second)
                 generate_initial_areas(*print.get_object(mesh_idx), volumes, config,
                     support_params.independent_layer_height, overhangs, overhang_top_layer,
                     overhang_contact_top_z, move_bounds, interface_placer, planned_output_stacks,
                     exact_gap_refused, first_refused_contact_z,
-                    suppressed_exact_contacts, first_suppressed_contact_z, throw_on_cancel);
+                    suppressed_exact_contacts, first_suppressed_contact_z,
+                    band_refused, first_band_refused_z, throw_on_cancel);
             if (exact_gap_refused > 0) {
                 // Honest report instead of a silent degradation: the requested gap cannot be printed on this
                 // profile, the support really ends one whole layer lower rather than a layer being faked.
@@ -4201,40 +4264,42 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 const auto it = top_local_claims.find(const_cast<SupportGeneratorLayer *>(source));
                 return it == top_local_claims.end() ? source->polygons : diff(source->polygons, it->second);
             };
-            // A stack's material comes from the contact layer its mapping names, not from the grid entry it
-            // stands on: a replacement stack stands one entry lower and prints the contact above it.
-            const auto find_top_contact_at = [&top_contacts](const double print_z) -> SupportGeneratorLayer * {
-                for (SupportGeneratorLayer *layer : top_contacts)
+            // A support layer at a print_z, searched in one of the three committed lists. The band
+            // source slabs and the single-slab contact layer are all found this way instead of by G index.
+            const auto find_layer_at = [](const SupportGeneratorLayersPtr &layers, const double print_z) -> SupportGeneratorLayer * {
+                for (SupportGeneratorLayer *layer : layers)
                     if (layer != nullptr && std::abs(layer->print_z - print_z) <= TreeSupportLayerGrid::z_roundoff)
                         return layer;
                 return nullptr;
             };
-            for (const PlannedOutputStack &stack : planned_output_stacks) {
-                const OrganicSupportOutputLayer &lowest  = stack.plan.layers.front();
-                const OrganicSupportOutputLayer &highest = stack.plan.layers.back();
-                const bool       replaces       = stack.plan.placement == OrganicTopLocalPlacement::ReplaceContactSlab;
+            const auto install_single_stack = [&](const OrganicTopLocalPlan &plan, const Polygons &contact_area) {
+                if (plan.result != TopLocalOutputLayerResult::Added || plan.layers.empty())
+                    return;
+                const OrganicSupportOutputLayer &lowest  = plan.layers.front();
+                const OrganicSupportOutputLayer &highest = plan.layers.back();
+                const bool       replaces       = plan.placement == OrganicTopLocalPlacement::ReplaceContactSlab;
                 const LayerIndex material_layer = lowest.mapping.material_layer;
                 SupportGeneratorLayer *source   =
                     material_layer >= 0 && size_t(material_layer) < config.layer_grid.size() ?
-                        find_top_contact_at(config.layer_grid.z(material_layer)) : nullptr;
+                        find_layer_at(top_contacts, config.layer_grid.z(material_layer)) : nullptr;
                 Polygons material;
                 if (source != nullptr)
-                    material = top_local_output_material(stack.contact_area, unclaimed(source));
+                    material = top_local_output_material(contact_area, unclaimed(source));
                 if (material.empty()) {
                     ++ output_no_material;
                     note_refusal(lowest.bottom_z);
-                    continue;
+                    return;
                 }
 
                 // Every layer's physical height, measured from the layer below it: the nominal height the
                 // planner books is not what the machine prints, and a nominal bottom lowered into the source
                 // layer's material would not make the layer thicker.
                 double shortest_physical_height = std::numeric_limits<double>::max();
-                for (size_t i = 0; i < stack.plan.layers.size(); ++ i) {
+                for (size_t i = 0; i < plan.layers.size(); ++ i) {
                     const double layer_bottom = i == 0 ?
-                        config.layer_grid.z(lowest.mapping.source_layer_below) : stack.plan.layers[i - 1].print_z;
+                        config.layer_grid.z(lowest.mapping.source_layer_below) : plan.layers[i - 1].print_z;
                     shortest_physical_height = std::min(shortest_physical_height,
-                        stack.plan.layers[i].print_z - layer_bottom);
+                        plan.layers[i].print_z - layer_bottom);
                 }
                 const OrganicSupportMaterialSlab slab = resolve_material_slab(config.layer_grid,
                     OrganicSlabRequest{ lowest.mapping.source_layer_below, lowest.bottom_z, highest.print_z,
@@ -4252,7 +4317,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     // outside this footprint - is still counted, and the stack is clipped away from it.
                     other_support = diff(other_support, material);
 
-                const OrganicSlabInstallResult check = check_and_install_top_local_stack(output_layers, stack.plan,
+                const OrganicSlabInstallResult check = check_and_install_top_local_stack(output_layers, plan,
                     { std::move(material), lowest.mapping.source_layer_below },
                     unclaimed(source), slab, object_collision, other_support, replaces);
                 if (check.install != TopLocalOutputLayerResult::Added) {
@@ -4289,7 +4354,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     }
                     // Printing a partially installed stack would leave material without the layer it stands
                     // on, so nothing of it is installed.
-                    continue;
+                    return;
                 }
                 if (replaces) {
                     // The material ledger: the contact layer that held this footprint gives it up, so the
@@ -4315,29 +4380,145 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 installed.bottom_z = lowest.bottom_z;
                 installed.replaces = replaces;
                 installed_top_local.emplace_back(std::move(installed));
-                for (const OrganicSupportOutputLayer &layer : stack.plan.layers)
+                for (const OrganicSupportOutputLayer &layer : plan.layers)
                     top_local_at[layer.print_z].emplace_back(installed_top_local.size() - 1);
-                for (const OrganicSupportOutputLayer &layer : stack.plan.layers)
+                for (const OrganicSupportOutputLayer &layer : plan.layers)
                     output_owner[layer.print_z] = slab.owning_layer;
+            };
+            const OrganicSlabCollisionQuery band_collision_query =
+                [&volumes, use_min_xy_distance](const LayerIndex first_object_layer,
+                                               const LayerIndex last_object_layer) {
+                    return volumes.collision_for_material_slab(first_object_layer, last_object_layer,
+                        use_min_xy_distance);
+                };
+            for (const PlannedOutputStack &stack : planned_output_stacks) {
+                if (! stack.is_band) {
+                    install_single_stack(stack.plan, stack.contact_area);
+                    continue;
+                }
+                const OrganicInterfaceBandPlan &band       = stack.band;
+                const OrganicSupportOutputLayer &band_bottom = band.layers.front();
+                const LayerIndex source_below = band_bottom.mapping.source_layer_below;
+
+                // The band's source layers, ascending G: source_layer_below + 1 .. contact_layer. The
+                // topmost one is the contact layer in top_contacts; the lower ones are the top interface
+                // layers the roofs at dtt >= 1 were placed on.
+                std::vector<OrganicBandSourceSlab>  sources;
+                std::vector<SupportGeneratorLayer *> band_source_layers;
+                sources.reserve(band.band_slabs);
+                band_source_layers.reserve(band.band_slabs);
+                for (size_t k = 0; k < band.band_slabs; ++ k) {
+                    const LayerIndex g = source_below + 1 + LayerIndex(k);
+                    const double     z = config.layer_grid.z(g);
+                    SupportGeneratorLayer *source_layer = nullptr;
+                    if (g == band.contact_layer)
+                        source_layer = find_layer_at(top_contacts, z);
+                    else {
+                        source_layer = find_layer_at(interface_layers, z);
+                        if (source_layer == nullptr)
+                            source_layer = find_layer_at(base_interface_layers, z);
+                    }
+                    OrganicBandSourceSlab source;
+                    source.grid_layer     = g;
+                    source.layer_polygons = source_layer != nullptr ? &source_layer->polygons : nullptr;
+                    source.unclaimed      = unclaimed(source_layer);
+                    sources.push_back(std::move(source));
+                    band_source_layers.push_back(source_layer);
+                }
+
+                const OrganicBandInstallResult check = check_and_install_top_interface_band(
+                    output_layers, band, config.layer_grid, stack.contact_area, sources, output_gap,
+                    band_collision_query, slab_support_layers);
+                if (check.install != TopLocalOutputLayerResult::Added) {
+                    // The whole band is refused: no output layer of it is installed and no claim is booked.
+                    // Report it and fall back to the single-layer chain for this same overhang.
+                    if (band_refused ++ == 0)
+                        first_band_refused_z = band_bottom.bottom_z;
+                    if (stack.plan.result == TopLocalOutputLayerResult::Added)
+                        install_single_stack(stack.plan, stack.contact_area);
+                    else {
+                        ++ output_refused;
+                        note_refusal(band_bottom.bottom_z);
+                    }
+                    continue;
+                }
+                // The band replaces material on every source slab, not only on its contact layer: book
+                // each slab's claim_k on that slab's own layer.
+                for (size_t k = 0; k < sources.size(); ++ k) {
+                    if (k >= check.claims.size() || band_source_layers[k] == nullptr ||
+                        check.claims[k].material.empty())
+                        continue;
+                    Polygons &claim = top_local_claims[band_source_layers[k]];
+                    claim = claim.empty() ? check.claims[k].material : union_(claim, check.claims[k].material);
+                }
+                if (top_local_replaced ++ == 0)
+                    first_top_local_replaced_z = band_bottom.bottom_z;
+                if (std::any_of(check.removed_fraction.begin(), check.removed_fraction.end(),
+                        [](const double fraction) { return fraction > 0.; })) {
+                    if (output_trimmed ++ == 0)
+                        first_output_trimmed_z = band_bottom.bottom_z;
+                }
+                // The owning object layer of the band: the grid entry whose bottom is the band top plus
+                // the requested gap. It names `idx_object_layer_above` on the band's top layer only; the
+                // interface layers below it leave that index unknown, as a single-slab plan's lower
+                // layers would be a different kind of stack.
+                double shortest_physical_height = std::numeric_limits<double>::max();
+                for (const OrganicSupportOutputLayer &layer : band.layers)
+                    shortest_physical_height = std::min(shortest_physical_height, layer.height);
+                const OrganicSupportMaterialSlab band_slab = resolve_material_slab(config.layer_grid,
+                    OrganicSlabRequest{ source_below, band.band_bottom_z, band.band_top_z,
+                                        shortest_physical_height, output_gap, output_min_height });
+                const LayerIndex band_owning = band_slab.complete() ? band_slab.owning_layer : LayerIndex(-1);
+
+                // One post-trim account per source slab: each slab settles its own claim_k against the
+                // band's printed material, while every slab of the band shares all band layers - and
+                // therefore one layer_group, so the band is withdrawn as a whole.
+                const size_t first_band_stack = installed_top_local.size();
+                for (size_t k = 0; k < band.band_slabs; ++ k) {
+                    InstalledTopLocalStack installed;
+                    installed.source   = k < band_source_layers.size() ? band_source_layers[k] : nullptr;
+                    installed.claimed  = k < check.claims.size() ? check.claims[k].material : Polygons();
+                    installed.bottom_z = band.band_bottom_z;
+                    installed.replaces = true;
+                    installed.band     = true;
+                    installed_top_local.emplace_back(std::move(installed));
+                }
+                for (size_t idx = first_band_stack; idx < installed_top_local.size(); ++ idx)
+                    for (const OrganicSupportOutputLayer &layer : band.layers)
+                        top_local_at[layer.print_z].emplace_back(idx);
+                if (band_owning >= 0)
+                    output_owner[band.layers.back().print_z] = band_owning;
             }
             const size_t output_not_installed = output_no_material + output_conflicted + output_refused +
                 output_unprovable + output_collision + output_support_overlap + output_not_covered +
                 output_replacement_trimmed;
-            if (output_not_installed > 0) {
+            if (output_not_installed > 0 || band_refused > 0) {
                 std::ostringstream warning;
-                warning << "Organic support: " << output_not_installed
-                    << " top-local support layer stack(s) were not installed (first at Z " << first_output_refusal_z
-                    << "): " << output_no_material << " had no material on the contact layer they stand on, "
-                    << output_conflicted << " conflicted with an installed layer at the same or a nearly equal Z, "
-                    << output_refused << " were no longer self-consistent, "
-                    << output_unprovable << " had a Z band the object outlines could not prove free (below the "
-                    << "source layer's top, under the profile's minimum layer height, or outside the grid), "
-                    << output_not_covered << " were not covered by the layer they stand on, "
-                    << output_collision << " collided with the object's material inside their Z band, "
-                    << output_support_overlap << " with support material printed in it, and "
-                    << output_replacement_trimmed << " would have replaced a contact layer only partly (that "
-                    << "layer keeps its whole top instead). Those areas keep the whole contact layer below, so "
-                    << "their air gap is wider than requested, never narrower.";
+                warning << "Organic support: ";
+                if (output_not_installed > 0)
+                    warning << output_not_installed
+                        << " top-local support layer stack(s) were not installed (first at Z " << first_output_refusal_z
+                        << "): " << output_no_material << " had no material on the contact layer they stand on, "
+                        << output_conflicted << " conflicted with an installed layer at the same or a nearly equal Z, "
+                        << output_refused << " were no longer self-consistent, "
+                        << output_unprovable << " had a Z band the object outlines could not prove free (below the "
+                        << "source layer's top, under the profile's minimum layer height, or outside the grid), "
+                        << output_not_covered << " were not covered by the layer they stand on, "
+                        << output_collision << " collided with the object's material inside their Z band, "
+                        << output_support_overlap << " with support material printed in it, and "
+                        << output_replacement_trimmed << " would have replaced a contact layer only partly (that "
+                        << "layer keeps its whole top instead). Those areas keep the whole contact layer below, so "
+                        << "their air gap is wider than requested, never narrower.";
+                if (band_refused > 0) {
+                    if (output_not_installed > 0)
+                        warning << ' ';
+                    warning << band_refused
+                        << " graded top-interface band(s) were refused or not installed (first at Z "
+                        << first_band_refused_z
+                        << ") and fell back to the single-layer plan or kept the whole contact layer below; "
+                        << "where the single-layer plan cannot finish the gap it stays wider than requested, "
+                        << "never narrower.";
+                }
                 tree_supports_show_warning(warning.str());
             }
             if (output_trimmed > 0) {
@@ -4349,16 +4530,42 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 tree_supports_show_warning(warning.str());
             }
 
-            // Install the top-local output layers that finish an exact air gap. They are top contacts, so
-            // they join the list the toolpath stage reads; sorting keeps the print_z order that stage walks
-            // monotonically. `idx_object_layer_above` is the object layer this support layer holds up - the
-            // owning layer of the overhang whose gap it finishes - and stays unknown (-1) when the grid does
-            // not confirm it. G and the P order stay on the OrganicSupportOutputLayer entry, which is kept
-            // alive for the trace back to the plan instead of being forced into an index field that means
+            // Install the top-local output layers that finish an exact air gap. A single-slab output layer
+            // is a top contact. A top-interface band layer goes to the list its source slab role belongs
+            // to (its top layer is the contact, the lower ones the top interface layers of the band;
+            // base-interface layers never belong to a band), and each list is sorted so the toolpath
+            // stage walks it in print_z order. `idx_object_layer_above` is the object layer this support
+            // layer holds up - the owning layer of the overhang whose gap it finishes - and stays unknown
+            // (-1) when the grid does not confirm it or for the band's interface layers below the
+            // contact. G and the P order stay on the OrganicSupportOutputLayer entry, which is kept alive
+            // for the trace back to the plan instead of being forced into an index field that means
             // something else.
+            size_t band_interface_threshold = support_params.num_top_interface_layers_only();
+            if (band_interface_threshold > 0 && support_params.num_top_base_interface_layers > 0)
+                -- band_interface_threshold;
+            bool added_band_interface      = false;
+            bool added_band_base_interface = false;
             for (auto &output_layer : output_layers) {
                 OrganicSupportOutputLayer &source = output_layer.second;
-                SupportGeneratorLayer &layer = layer_storage.allocate_unguarded(SupporLayerType::TopContact);
+                SupporLayerType layer_type = SupporLayerType::TopContact;
+                SupportGeneratorLayersPtr *destination = &top_contacts;
+                if (source.mapping.band_slabs > 0) {
+                    // Source slab rank of this band layer, bottom up: rank_dtt = M - 1 - band_index.
+                    // Rank 0 is the contact slab (dtt 0); the higher ranks are top-interface slabs.
+                    const size_t rank_dtt = source.mapping.band_index < source.mapping.band_slabs ?
+                        source.mapping.band_slabs - 1 - source.mapping.band_index : 0;
+                    if (rank_dtt > 0) {
+                        layer_type = SupporLayerType::TopInterface;
+                        if (rank_dtt <= band_interface_threshold) {
+                            destination = &interface_layers;
+                            added_band_interface = true;
+                        } else {
+                            destination = &base_interface_layers;
+                            added_band_base_interface = true;
+                        }
+                    }
+                }
+                SupportGeneratorLayer &layer = layer_storage.allocate_unguarded(layer_type);
                 layer.print_z  = source.print_z;
                 layer.bottom_z = source.bottom_z;
                 layer.height   = source.height;
@@ -4368,7 +4575,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 const LayerIndex owning_object = owning >= 0 && size_t(owning) < config.layer_grid.size() ?
                     config.layer_grid.entries[size_t(owning)].obj_layer_idx : LayerIndex(-1);
                 layer.idx_object_layer_above = owning_object < 0 ? size_t(-1) : size_t(owning_object);
-                top_contacts.push_back(&layer);
+                destination->push_back(&layer);
                 // A stack keeps the layer it prints, so the post-trim account can read what survived the
                 // trims. A merged output layer is shared by every stack that planned that print_z.
                 if (const auto stacks = top_local_at.find(source.print_z); stacks != top_local_at.end())
@@ -4376,8 +4583,14 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                         installed_top_local[idx].layers.emplace_back(&layer);
             }
 
-            std::sort(top_contacts.begin(), top_contacts.end(),
-                [](const SupportGeneratorLayer *l1, const SupportGeneratorLayer *l2) { return *l1 < *l2; });
+            const auto layer_order = [](const SupportGeneratorLayer *l1, const SupportGeneratorLayer *l2) {
+                return *l1 < *l2;
+            };
+            std::sort(top_contacts.begin(), top_contacts.end(), layer_order);
+            if (added_band_interface)
+                std::sort(interface_layers.begin(), interface_layers.end(), layer_order);
+            if (added_band_base_interface)
+                std::sort(base_interface_layers.begin(), base_interface_layers.end(), layer_order);
 
             auto t_draw = std::chrono::high_resolution_clock::now();
             auto dur_pre_gen = 0.001 * std::chrono::duration_cast<std::chrono::microseconds>(t_precalc - t_start).count();
@@ -4646,14 +4859,19 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
 
             size_t withdrawn_replaced = 0;
             size_t withdrawn_additive = 0;
+            size_t withdrawn_bands    = 0;
             double first_withdrawn_z  = 0.;
+            double first_band_withdrawn_z = 0.;
+            // One entry per group: a band is counted once even though each of its source slabs owns a
+            // post-trim stack in the group.
+            std::vector<char> band_group_counted(installed_top_local.size(), 0);
             for (size_t idx = 0; idx < installed_top_local.size(); ++ idx) {
                 if (accounts[idx].keeps)
                     continue;
                 InstalledTopLocalStack &stack = installed_top_local[idx];
                 for (SupportGeneratorLayer *layer : stack.layers)
                     layer->polygons.clear();
-                if (withdrawn_replaced + withdrawn_additive == 0)
+                if (withdrawn_replaced + withdrawn_additive + withdrawn_bands == 0)
                     first_withdrawn_z = stack.bottom_z;
                 if (! stack.replaces) {
                     // It added material above a contact layer that still prints its own top, so nothing is
@@ -4661,7 +4879,17 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     ++ withdrawn_additive;
                     continue;
                 }
-                ++ withdrawn_replaced;
+                if (stack.band) {
+                    // All source slabs of a band share its layers, so one withdrawal clears them all;
+                    // count the band once and let every source slab below settle its own claim.
+                    const size_t root = group_root(idx);
+                    if (root < band_group_counted.size() && ! band_group_counted[root]) {
+                        band_group_counted[root] = 1;
+                        if (withdrawn_bands ++ == 0)
+                            first_band_withdrawn_z = stack.bottom_z;
+                    }
+                } else
+                    ++ withdrawn_replaced;
                 // The account already restricted the restore to the bed area and to what the contact layer's
                 // own trims leave, and it is the whole claim: the layer prints its top again, and because the
                 // stack prints nothing any more, each part of the claim is printed exactly once. The layer
@@ -4669,7 +4897,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 if (stack.source != nullptr && ! accounts[idx].contact_restore.empty())
                     stack.source->polygons = union_(stack.source->polygons, accounts[idx].contact_restore);
             }
-            if (const size_t withdrawn = withdrawn_replaced + withdrawn_additive; withdrawn > 0) {
+            if (const size_t withdrawn = withdrawn_replaced + withdrawn_additive + withdrawn_bands; withdrawn > 0) {
                 std::ostringstream warning;
                 warning << "Organic support: " << withdrawn
                     << " top-local support layer stack(s) were withdrawn because the exclusion volumes, the "
@@ -4679,13 +4907,19 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     << first_withdrawn_z
                     << "): " << withdrawn_replaced << " replaced a contact layer and hand their whole claim "
                     << "back to it, " << withdrawn_additive << " only added material and print nothing, so "
-                    << "the air gap is wider there. Every printable part of a replaced claim is printed once, "
-                    << "by the contact layer that takes it back.";
+                    << "the air gap is wider there.";
+                if (withdrawn_bands > 0)
+                    warning << " " << withdrawn_bands
+                        << " graded top-interface band(s) were withdrawn as a whole (first at Z "
+                        << first_band_withdrawn_z << "): every layer of the band is cleared and each source "
+                        << "layer takes back only its own printable claim.";
+                warning << " Every printable part of a replaced claim is printed once, by the contact layer "
+                    << "that takes it back.";
                 tree_supports_show_warning(warning.str());
             }
-            if (top_local_replaced > withdrawn_replaced)
+            if (top_local_replaced > withdrawn_replaced + withdrawn_bands)
                 BOOST_LOG_TRIVIAL(info)
-                    << "Organic support: " << (top_local_replaced - withdrawn_replaced)
+                    << "Organic support: " << (top_local_replaced - withdrawn_replaced - withdrawn_bands)
                     << " top-local support layer stack(s) replace the contact layer below them to print the "
                     << "requested gap exactly (first at Z " << first_top_local_replaced_z << "). The replaced "
                     << "contact footprint is printed by those stacks instead, never twice.";
