@@ -62,8 +62,10 @@ struct OrganicOutputLayerMapping
     double     source_next_top_z  { 0. };
     // G of the grid entry that holds the material this stack prints. A finishing stack stands on that entry,
     // so it equals `source_layer_below`; a replacement stack spans the slab above it and therefore prints the
-    // contact of `source_layer_below + 1`, whose own material is removed from that layer while the stack is
-    // installed. Read it instead of guessing the contact layer from a print_z.
+    // contact of `source_layer_below + 1`, whose own material is deducted from that layer after the exclusion
+    // volumes have trimmed it and after the support layers are grouped, but before the bed area and the belt
+    // floor trim it (see generate_support_areas() in TreeSupport3D.cpp). Read it instead of guessing the
+    // contact layer from a print_z.
     LayerIndex material_layer { -1 };
     // A slab may need more than one output layer: material thicker than the support profile's maximum
     // layer height has to be split. `plan_index` is this layer's position in that plan, counted up from
@@ -285,6 +287,63 @@ struct OrganicSlabInstallResult
     // contact layer it takes over, so the ledger stays exact instead of "roughly the same footprint".
     Polygons                  material;
 };
+
+// One installed stack, as the post-trim account sees it.
+//
+// The trims run after the installation and are per layer: the exclusion volumes take the layer's own Z
+// range, the bed area and the belt floor take its print_z. So the layers a stack prints and the contact
+// layer it replaced can be cut in different places. Whatever the stack claimed but no longer prints is
+// material nobody prints, because the contact layer gave the claim up - unless that layer takes it back.
+struct OrganicPostTrimStack
+{
+    // The material the stack took over from its contact layer. Empty for a stack that only adds material
+    // above the contact layer: such a stack borrows nothing, so withdrawing it can only widen the air gap.
+    Polygons claimed;
+    // What the stack's layers still print after every trim.
+    Polygons printed;
+    // What the contact layer's own trims remove - the exclusion volumes of its Z range and the belt floor at
+    // its print_z. The contact layer cannot print this material, so it is never handed back.
+    Polygons contact_excluded;
+    // Stacks that print one merged output layer carry the same id: their polygons are one set, so one of
+    // them cannot be withdrawn without the others. The caller numbers the groups; two stacks only share a
+    // group when they really share a layer.
+    size_t   layer_group { 0 };
+    // Every layer of the stack is carried by material printed directly below it. False when that material
+    // could not be found: "cannot prove" then counts as "not carried", never as "nothing to clip".
+    bool     carried { true };
+    // No other installed stack prints into the same space: the same Z band with an overlapping footprint, or
+    // a merged output layer one of them clears. The install-time check could only see the support material
+    // that existed before this round, so two layers planned over different slabs - each self-consistent on
+    // its own - can still overlap. Read as "the stack was proved alone", never as "the stack is alone".
+    bool     clear_of_others { true };
+    // The stack replaces its contact layer's material, so that layer gave the claim up.
+    bool     replaces { false };
+};
+
+// What the post-trim account decided for one installed stack.
+struct OrganicPostTrimAccount
+{
+    // The stack keeps printing: every part of its claim that the contact layer could still print is printed
+    // by the stack itself, so the two layers together print the claim exactly once.
+    bool     keeps { true };
+    // !keeps: the whole claim the contact layer can print - not only the part the stack lost - so that the
+    // layer prints its top again. It is already inside the bed area and outside `contact_excluded`, so the
+    // caller only unions it into that layer: restoring more would print inside a trim, restoring less would
+    // lose material, and restoring `printed` as well as the rest would print it twice.
+    Polygons contact_restore;
+};
+
+// Check the installed stacks against the trims. `bed_area` is the printable area - material outside it is
+// printed by no layer, so it is neither lost nor duplicated.
+//
+// A stack is withdrawn when it cannot prove the layer below carries it, when another installed stack prints
+// into the same space, or when a replacement prints less than the contact layer could - whether or not it
+// replaces anything. With it goes every stack that shares an output layer, because clearing one merged layer
+// clears what the others print in it. Each withdrawn stack still settles its own claim: a replacement hands
+// the whole printable claim back to its contact layer, an additive stack hands back nothing (it borrowed
+// nothing) and only leaves a wider gap.
+[[nodiscard]] std::vector<OrganicPostTrimAccount> check_top_local_post_trim(
+    const std::vector<OrganicPostTrimStack> &stacks, const Polygons &bed_area);
 
 // Gate one planned stack behind the conservative slab check, then install it:
 //

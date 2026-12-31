@@ -101,6 +101,52 @@ TriangleMesh two_tier_mesh_with_support_above(float upper_bottom_z = 16.f)
     return mesh;
 }
 
+// Two free-standing tables `offset` apart in X, built the same way: an 8 mm column under a 30 mm plate that
+// overhangs it by 11 mm on every side, with both plate undersides at z = 16. The two overhang roofs are
+// therefore planned over the same slab and at the same gap Z, which is the geometry in which two top-local
+// stacks end up in one merged output layer - the case the post-trim account has to settle per stack.
+TriangleMesh two_table_mesh(float offset = 60.f)
+{
+    TriangleMesh mesh;
+    for (const float x : { 10.f, 10.f + offset }) {
+        TriangleMesh column = make_cube(8, 8, 17);
+        column.translate(x + 11.f, 11.f, 0.f);
+        TriangleMesh plate = make_cube(30, 30, 3);
+        plate.translate(x, 0.f, 16.f);
+        mesh.merge(column);
+        mesh.merge(plate);
+    }
+    return mesh;
+}
+
+// A 36 x 36 frame with a 16 x 16 hole, 0.1 mm thick at z = 1.0, closed by a plate at z = 1.1 that has the
+// frame's own footprint, so the plate's only overhang is the hole. A column carries the frame from the bed.
+// With a layer stack that prints 0.2 mm layers up to z = 1.0 and 0.1 mm above it, the frame's underside is
+// the bottom of one layer and the plate's underside the bottom of the next: both overhangs end their gap
+// above the SAME contact layer, 0.06 mm and 0.16 mm above it. That is the one shape in which two additive
+// stacks stand on one contact layer at two different print_z with overlapping roofs - the frame's roof
+// covers the ring, the plate's roof reaches over it around the hole.
+TriangleMesh ring_shelf_mesh()
+{
+    TriangleMesh mesh;
+    // Four bars, overlapping at the corners instead of meeting on a face, reaching 0.05 mm into the plate
+    // above so the two solids never join on a coplanar face.
+    const float bars[4][4] = { { -18.f, -18.f, 10.f, 36.f }, { 8.f, -18.f, 10.f, 36.f },
+                               { -18.f, -18.f, 36.f, 10.f }, { -18.f, 8.f, 36.f, 10.f } };
+    for (const auto &bar : bars) {
+        TriangleMesh piece = make_cube(bar[2], bar[3], 0.15f);
+        piece.translate(bar[0], bar[1], 1.f);
+        mesh.merge(piece);
+    }
+    TriangleMesh plate = make_cube(36, 36, 3);
+    plate.translate(-18.f, -18.f, 1.1f);
+    mesh.merge(plate);
+    TriangleMesh column = make_cube(8, 8, 1.05f);
+    column.translate(-17.f, -4.f, 0.f);
+    mesh.merge(column);
+    return mesh;
+}
+
 // What the exact-gap contract says the printed support under the overhang ends at. `layer_bottom` is the
 // bottom of the object layer that carries the overhang (`print_z - height`): where that layer's material
 // starts, and therefore the plane `support_top_z_distance` is measured from. `grid_top` is the top of the
@@ -247,10 +293,13 @@ std::optional<double> owning_layer_bottom(const PrintObject &po, const double fa
     return owning->print_z - owning->height;
 }
 
-// `extra` is applied last, so a caller can add or override any key.
+// `extra` is applied last, so a caller can add or override any key. `arrange` false keeps the mesh where it
+// was built, which a fixture whose parts must both stay on the bed needs (the arranger centres the print on
+// the origin, and half of it would then lie outside the printable area).
 void slice_with_tree_support(const TriangleMesh &mesh, Slic3r::Print &print, const char *style,
                              int threshold_angle = 30, int build_plate_only = 0, int raft_layers = 0,
-                             std::initializer_list<Slic3r::ConfigBase::SetDeserializeItem> extra = {})
+                             std::initializer_list<Slic3r::ConfigBase::SetDeserializeItem> extra = {},
+                             const bool arrange = true)
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({
@@ -263,7 +312,9 @@ void slice_with_tree_support(const TriangleMesh &mesh, Slic3r::Print &print, con
         { "layer_height",                0.2 },
     });
     config.set_deserialize_strict(extra);
-    Slic3r::Test::init_and_process_print({ mesh }, print, config);
+    Slic3r::Model model;
+    Slic3r::Test::init_print(std::vector<TriangleMesh>{ mesh }, print, model, config, nullptr, arrange);
+    print.process();
 }
 
 Points support_points(const Slic3r::Print &print)
@@ -1349,7 +1400,8 @@ TEST_CASE("An organic top gap keeps a variable layer height profile's support la
 // and the settings a tree print of a 0.2 mm profile carries. `with_support` false slices the same profile
 // with support off: the reference for the object's own stack.
 void slice_with_layer_height_profile(Slic3r::Print &print, const std::vector<double> &profile, double gap,
-                                     bool with_support = true, const TriangleMesh *mesh = nullptr)
+                                     bool with_support = true, const TriangleMesh *mesh = nullptr,
+                                     std::initializer_list<Slic3r::ConfigBase::SetDeserializeItem> extra = {})
 {
     Slic3r::Model  model;
     ModelObject   *object = model.add_object();
@@ -1375,6 +1427,7 @@ void slice_with_layer_height_profile(Slic3r::Print &print, const std::vector<dou
         // Relative extruder addressing needs a reset at each layer, as validate() points out.
         { "before_layer_change_gcode",        "G92 E0" },
     });
+    config.set_deserialize_strict(extra);
     print.apply(model, config);
     REQUIRE(print.validate().string.empty());
     print.process();
@@ -2103,7 +2156,8 @@ TEST_CASE("A shallow slope sharing its overhang area with a shelf keeps the requ
 // offset is not zero, and measures the gap under every point of the contact against the mesh.
 // The belt fixture: two_tier_mesh() on a 45 degree belt printer, with and without organic support.
 // Returns what the generator printed to stdout, i.e. the support diagnostics.
-std::string slice_belt_two_tier(Slic3r::Print &print, const TriangleMesh &mesh, const bool with_support, const double gap)
+std::string slice_belt_two_tier(Slic3r::Print &print, const TriangleMesh &mesh, const bool with_support, const double gap,
+                                std::initializer_list<Slic3r::ConfigBase::SetDeserializeItem> extra = {})
 {
 
     Slic3r::Model        model;
@@ -2132,6 +2186,7 @@ std::string slice_belt_two_tier(Slic3r::Print &print, const TriangleMesh &mesh, 
         { "machine_start_gcode",          "T[initial_tool]\n" },
         { "before_layer_change_gcode",    "G92 E0" },
     });
+    config.set_deserialize_strict(extra);
     print.apply(model, config);
     const std::string validation = print.validate().string;
     INFO("validate: " << validation);
@@ -2904,6 +2959,105 @@ std::map<double, double> object_filament_by_layer(const std::string &gcode)
             by_layer[std::round(z * 1e6) / 1e6] += extruded;
     }
     return by_layer;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The object's own layer stack and the support stack's own fields, read as fields rather than through a hash
+// of the whole print. Installing, replacing or withdrawing a support stack may not move an object layer, and
+// an organic support layer's three fields follow one convention that is worth pinning down explicitly.
+// ---------------------------------------------------------------------------------------------------
+
+// Every object layer against the same fixture sliced with the feature off, field by field, and against the
+// uniform profile the fixture sets. The hash only says "equal"; this says which field moved and what it had
+// to be. The absolute expectations are the fixtures' profile, asserted as such first: the fixtures start on
+// the bed with no raft and no zaa, so layer i is the slab (i*h, (i+1)*h) and its slice plane is the middle of
+// that slab (PrintObjectSlice.cpp:56-106).
+size_t check_object_layer_fields(const PrintObject &po, const PrintObject &reference, const double layer_height)
+{
+    // The absolute expectations below assume zaa (a region option) is off and the fixtures add no raft.
+    for (size_t r = 0; r < po.num_printing_regions(); ++ r)
+        REQUIRE_FALSE(po.printing_region(r).config().zaa_enabled.value);
+    REQUIRE(po.config().raft_layers.value == 0);
+    REQUIRE(po.layer_count() == reference.layer_count());
+    size_t checked = 0;
+    for (size_t i = 0; i < po.layer_count(); ++ i) {
+        const Layer &layer = *po.get_layer(i);
+        const Layer &plain = *reference.get_layer(i);
+        INFO("object layer " << i << " print_z " << layer.print_z << " height " << layer.height
+                             << " slice_z " << layer.slice_z);
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(plain.print_z, 1e-12));
+        CHECK_THAT(layer.height,  Catch::Matchers::WithinAbs(plain.height,  1e-12));
+        CHECK_THAT(layer.slice_z, Catch::Matchers::WithinAbs(plain.slice_z, 1e-12));
+        CHECK_THAT(layer.height,  Catch::Matchers::WithinAbs(layer_height, 1e-9));
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(layer_height * double(i + 1), 1e-9));
+        CHECK_THAT(layer.slice_z, Catch::Matchers::WithinAbs(layer.print_z - 0.5 * layer.height, 1e-9));
+        ++ checked;
+    }
+    return checked;
+}
+
+// The field convention of an organic support stack in a print without a wipe tower, read from the layers
+// themselves. Organic support never goes through PrintObject::add_tree_support_layer(): every one of its
+// layers is created by add_support_layer() from SupportCommon.cpp:1610, which passes `slice_z = -1` and
+// leaves `support_type` at stInnerNormal (PrintObject.cpp:1443-1447). The tree engine's layers instead carry
+// `slice_z = print_z` (TreeSupport.cpp:3599), so this pins down which of the two conventions an organic print
+// is on. `slice_z` has no reader on a support layer - it is only written to JSON and dropped on load - so
+// this is a convention, not a claim about the printed geometry. print_z and height are the real ones: they
+// place the material and set its Flow. The stack's height is its own, not bounded by an object slab: on the
+// 0.15 mm gap fixtures a replacement layer prints 0.25 mm across an object layer boundary, which is exactly
+// what replaces the contact layer's slab.
+//
+// The premise is that this is an organic fixture with no wipe tower: a wipe tower brings layers of its own
+// convention, and this helper makes no claim about them. The guard below asserts that premise instead of
+// leaving the `-1` in the comment reading like a universal theorem.
+size_t check_organic_support_layer_fields(const PrintObject &po)
+{
+    REQUIRE_FALSE(po.print()->has_wipe_tower());
+    size_t checked = 0;
+    for (const SupportLayer *layer : po.support_layers()) {
+        INFO("support layer print_z " << layer->print_z << " height " << layer->height
+                                      << " slice_z " << layer->slice_z << " prints " << layer->has_extrusions());
+        CHECK(layer->print_z > 0.);
+        CHECK(layer->height > 0.);
+        // A sentinel, not a slice plane: add_support_layer() writes -1 into every organic support layer.
+        CHECK_THAT(layer->slice_z, Catch::Matchers::WithinAbs(-1., 0.));
+        CHECK(layer->support_type == stInnerNormal);
+        ++ checked;
+    }
+    return checked;
+}
+
+// The Flow every path of a layer really carries, against its own height and width. check_layer_paths_thickness()
+// compares mm3_per_mm only where a path is thinner than its layer; a base path at the layer's own height is
+// only checked to be positive there. Here every path is compared with Flow(width, height) - the constructor
+// the support generator builds its flows from - and that mm3_per_mm is what the G-code turns into e_per_mm.
+size_t check_support_path_flow(const SupportLayer &layer)
+{
+    size_t checked = 0;
+    for (const SupportPathSample &path : support_path_samples(layer)) {
+        INFO("path role " << int(path.role) << " height " << path.height << " width " << path.width
+                          << " mm3_per_mm " << path.mm3_per_mm);
+        CHECK_THAT(path.mm3_per_mm,
+                   Catch::Matchers::WithinRel(Flow(path.width, float(path.height), -1.f).mm3_per_mm(), 1e-6));
+        ++ checked;
+    }
+    return checked;
+}
+
+// The filament one support layer's paths account for: the sum of their length times mm3_per_mm, scaled by the
+// flow ratios GCode.cpp applies before dividing by the bare filament cross-section (`print_flow_ratio` and the
+// filament's own flow ratio, see GCode.cpp:9811-9866). The fixtures leave the per-role ratios off, which the
+// caller asserts. With that, the G-code of the layer and this sum have to agree. The caller also asserts the
+// filament diameter, so a non-positive cross-section is a call-site bug rather than something to swallow here.
+double expected_support_filament(const SupportLayer &layer, const double filament_cross_section,
+                                 const double flow_ratio)
+{
+    double volume = 0.;
+    for (const ExtrusionEntity *entity : layer.support_fills.flatten().entities)
+        if (const auto *path = dynamic_cast<const ExtrusionPath*>(entity))
+            // ExtrusionPath::length() is the polyline length in scaled units (Line::length over scaled points).
+            volume += unscaled(path->length()) * double(path->mm3_per_mm);
+    return volume * flow_ratio / filament_cross_section;
 }
 
 // The support area a layer covers including the spacing between its lines: what it really lays under the
@@ -4424,6 +4578,9 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contac
         { "support_top_z_distance",          gap },
         { "support_interface_top_layers",    2 },
         { "min_layer_height",                min_support },
+        // The absolute object-layer expectations below are this profile: no zaa, a 0.2 mm first layer.
+        { "initial_layer_print_height",      layer_height },
+        { "zaa_enabled",                     0 },
     });
     const PrintObject &po = *print.objects().front();
     REQUIRE_THAT(po.slicing_parameters().min_layer_height, Catch::Matchers::WithinAbs(min_support, 1e-9));
@@ -4459,6 +4616,12 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contac
     CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-9));
     CHECK(object_layer_at(po, top.print_z) == nullptr);
     check_exact_gap(layer_bottom - top.print_z, gap);
+    // The layer that does the replacing is a real top layer of the stack, 0.25 mm tall and spanning the object
+    // layer boundary it replaces, so it gets no slab invariant - only its own Flow: every path, the full-height
+    // base paths included, carries the Flow its width and height imply. check_layer_paths_thickness() checks
+    // only a positive mm3_per_mm for those.
+    const size_t top_flow_checked = check_support_path_flow(top);
+    REQUIRE(top_flow_checked > 0);
 
     // The finishing stack is contiguous from the grid top below the old contact layer to the requested Z,
     // and every layer of it is inside the support profile's size bounds.
@@ -4493,6 +4656,22 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contac
     const GcodeMotion motion     = support_gcode_motion(gcode_text);
     REQUIRE(! motion.support_moves.empty());
     CHECK(motion.extrusion_at(top.print_z) > 0.);
+    // ... and it is this layer's own material, not just some extrusion at its Z: the paths' lengths times
+    // their Flow, scaled by the flow ratios GCode.cpp applies and divided by the same filament cross-section
+    // it uses. The per-role flow ratios are off in this fixture, asserted before the sum means anything.
+    REQUIRE(po.num_printing_regions() == 1);
+    REQUIRE_FALSE(po.config().set_other_flow_ratios.value);
+    const PrintConfig &replacement_config = po.print()->config();
+    const double replacement_diameter = replacement_config.filament_diameter.get_at(0);
+    REQUIRE(replacement_diameter > 0.);
+    const double replacement_flow_ratio = po.printing_region(0).config().print_flow_ratio.value *
+                                          replacement_config.filament_flow_ratio.get_at(0);
+    const double replacement_filament = expected_support_filament(
+        top, 0.25 * PI * replacement_diameter * replacement_diameter, replacement_flow_ratio);
+    REQUIRE(replacement_filament > 0.);
+    INFO("replacement layer model filament " << replacement_filament << " gcode "
+                                             << motion.extrusion_at(top.print_z));
+    CHECK_THAT(motion.extrusion_at(top.print_z), Catch::Matchers::WithinRel(replacement_filament, 0.02));
     CHECK(motion.extrusion_at(grid_top) < 1e-3);
     const SupportLayer *old_top = nullptr;
     for (const SupportLayer *layer : printed_layers)
@@ -4512,12 +4691,20 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contac
         { "support_top_z_distance",          gap },
         { "support_interface_top_layers",    2 },
         { "min_layer_height",                min_support },
+        { "initial_layer_print_height",      layer_height },
+        { "zaa_enabled",                     0 },
     });
     const PrintObject &reference_po = *reference.objects().front();
     REQUIRE(reference_po.layer_count() == po.layer_count());
     const std::string reference_gcode = Slic3r::Test::gcode(reference);
     CHECK(object_stack_and_extrusion_hash(po, gcode_text) ==
           object_stack_and_extrusion_hash(reference_po, reference_gcode));
+    // The same thing field by field: every object layer keeps the print_z / height / slice_z of the print
+    // without the feature, and that is the uniform 0.2 mm profile with its slice plane in the middle.
+    CHECK(check_object_layer_fields(po, reference_po, layer_height) == po.layer_count());
+    // The organic support stack, read from its own layers: off-grid finishing layers included, it keeps the
+    // convention add_support_layer() gives it - a real print_z and height, and no slice plane (slice_z = -1).
+    CHECK(check_organic_support_layer_fields(po) > 0);
     // ... and so does the object's material: the same filament is laid down per object layer. The E values are
     // read from the machine moves (relative extrusion mode), not from a layer-height comment.
     const std::map<double, double> supported_filament = object_filament_by_layer(gcode_text);
@@ -4531,6 +4718,971 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contac
     }
     INFO("max object filament delta per layer " << max_filament_delta);
     CHECK(max_filament_delta < 1e-6);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The post-trim account of a top-local stack.
+//
+// The exclusion volumes, the bed area and the belt floor trim every layer from its own Z range or its own
+// print_z, so the layer a stack prints and the contact layer it stands on or replaces can be cut in
+// different places. For a replacement that is not only a narrower layer: the contact layer gave its
+// footprint up when the stack was installed, so whatever the stack does not print is printed by nobody.
+// These cases pin the resulting contract on the production path - from the printed support layers and the
+// real G-code, not from the generator's own bookkeeping.
+namespace {
+
+// A square in the object's own XY frame, which is the frame the support polygons live in.
+Polygons square(const double x0, const double y0, const double x1, const double y1)
+{
+    return Polygons{ Polygon{ { Point::new_scale(x0, y0), Point::new_scale(x1, y0),
+                               Point::new_scale(x1, y1), Point::new_scale(x0, y1) } } };
+}
+
+// Every support layer that really prints, ascending in Z.
+std::vector<const SupportLayer *> printed_support_layers(const PrintObject &po)
+{
+    std::vector<const SupportLayer *> printed;
+    for (const SupportLayer *layer : po.support_layers())
+        if (layer->has_extrusions())
+            printed.emplace_back(layer);
+    std::sort(printed.begin(), printed.end(),
+              [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
+    return printed;
+}
+
+// The area every printing support layer in [lo, hi] covers, as one polygon set.
+Polygons support_area_between(const std::vector<const SupportLayer *> &layers, const double lo, const double hi)
+{
+    Polygons combined;
+    for (const SupportLayer *layer : layers)
+        if (layer->print_z >= lo - 1e-6 && layer->print_z <= hi + 1e-6)
+            append(combined, support_covered_area(*layer));
+    return combined.empty() ? combined : union_(combined);
+}
+
+// The share of `region` that lies inside `window`, as a fraction of `region`'s own area.
+double inside_fraction(const Polygons &region, const Polygons &window)
+{
+    const double total = area(region);
+    return total > 0. ? area(intersection(region, window)) / total : 0.;
+}
+
+// The support material a print really lays down, from the machine moves of its support sections.
+double total_support_extrusion(const GcodeMotion &motion)
+{
+    double total = 0.;
+    for (const SupportMotionSample &move : motion.support_moves)
+        total += move.e_length;
+    return total;
+}
+
+} // namespace
+
+// The account itself: a stack's claim is material the contact layer gave up when the stack was installed, so
+// whatever the stack no longer prints has to go back to that layer - the whole claim, not only the loss.
+// Otherwise the part the stack already printed and the trims then cut from it is printed by nobody, which
+// is missing support under the overhang and not a wider air gap.
+TEST_CASE("The post-trim account hands a withdrawn stack's whole claim back to the contact layer it replaced",
+          "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const Polygons bed      = square(-50., -50., 50., 50.);
+    const Polygons claimed  = square(0., 0., 10., 10.);
+    // The trims cut this from the stack only: the contact layer keeps it, so it is material at risk.
+    const Polygons cut      = square(0., 0., 4., 10.);
+    // The contact layer's own trims remove this side of the claim, so it is never handed back.
+    const Polygons excluded = square(6., 0., 10., 10.);
+
+    const auto stack = [](const Polygons &claim, const Polygons &printed, const Polygons &excluded,
+                          const size_t group, const bool replaces) {
+        OrganicPostTrimStack stack;
+        stack.claimed          = claim;
+        stack.printed          = printed;
+        stack.contact_excluded = excluded;
+        stack.layer_group      = group;
+        stack.replaces         = replaces;
+        return stack;
+    };
+
+    SECTION("A stack that prints its whole claim keeps printing and hands nothing back") {
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(claimed, claimed, Polygons(), 0, true) }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK(accounts[0].keeps);
+        CHECK(accounts[0].contact_restore.empty());
+    }
+
+    SECTION("A cut the contact layer's own trims make as well keeps the stack") {
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(claimed, diff(claimed, cut), cut, 0, true) }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK(accounts[0].keeps);
+        CHECK(accounts[0].contact_restore.empty());
+    }
+
+    // The conservation rule of C-1: the printable part of the claim belongs to the stack's layers or to the
+    // contact layer's restore, and the restore is the whole printable claim - handing back only the part the
+    // stack lost would leave the part it printed in two layers, handing back less would lose it.
+    SECTION("A stack cut where its contact layer was not hands its whole printable claim back") {
+        const Polygons printed = diff(claimed, cut);
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(claimed, printed, excluded, 0, true) }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK_FALSE(accounts[0].keeps);
+        REQUIRE(! accounts[0].contact_restore.empty());
+        const Polygons printable = diff(claimed, excluded);
+        INFO("restore " << area(accounts[0].contact_restore) << " printable " << area(printable)
+                        << " printed in printable " << area(diff(printed, excluded)));
+        CHECK_THAT(area(accounts[0].contact_restore), Catch::Matchers::WithinRel(area(printable), 2e-2));
+        // It covers the material the stack lost ...
+        CHECK(diff(cut, accounts[0].contact_restore).empty());
+        // ... and the material the stack still printed inside the printable area, which it stops printing
+        // when it is withdrawn. Handing back only the loss would leave that part to nobody.
+        CHECK_THAT(area(intersection(accounts[0].contact_restore, printed)),
+                   Catch::Matchers::WithinRel(area(diff(printed, excluded)), 2e-2));
+        // Nothing of the printable claim escapes both: the conservation assertion of C-1.
+        CHECK(area(diff(printable, union_(printed, accounts[0].contact_restore))) < 0.5);
+        // And nothing the contact layer's own trims removed is handed back.
+        CHECK(area(intersection(accounts[0].contact_restore, excluded)) < 1e-3);
+    }
+
+    SECTION("A stack the trims emptied hands the whole claim back") {
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(claimed, Polygons(), Polygons(), 0, true) }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK_THAT(area(accounts[0].contact_restore), Catch::Matchers::WithinRel(area(claimed), 5e-3));
+    }
+
+    SECTION("Material outside the printable area is not lost by anybody") {
+        const Polygons half_bed = square(0., 0., 10., 5.);
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(claimed, intersection(claimed, half_bed), Polygons(), 0, true) }, half_bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK(accounts[0].keeps);
+        CHECK(accounts[0].contact_restore.empty());
+    }
+
+    // "Cannot prove the layer below carries it" is not "nothing to clip": a stack whose carrier could not be
+    // found is withdrawn and its whole claim goes back, so the overhang keeps the layer it had before.
+    SECTION("A stack whose carrier could not be found is withdrawn, never assumed safe") {
+        OrganicPostTrimStack unproven = stack(claimed, claimed, Polygons(), 0, true);
+        unproven.carried = false;
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim({ unproven }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK_THAT(area(accounts[0].contact_restore), Catch::Matchers::WithinRel(area(claimed), 5e-3));
+    }
+}
+
+// Two roof islands that stand on the same slab are planned as two stacks and share one merged output layer,
+// because the merge only compares print_z, layer height and the source layer. Clearing that layer for one of
+// them clears what the other prints in it too, so the account has to withdraw the group and settle each
+// stack against its own claim - the case where reusing one stack's account loses the other's material.
+TEST_CASE("Two replacement stacks that share a merged layer are withdrawn together and each hands its own claim back",
+          "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const Polygons bed      = square(-50., -50., 50., 50.);
+    const Polygons island_a = square(0., 0., 10., 10.);
+    const Polygons island_b = square(20., 0., 30., 10.);
+    const Polygons cut      = square(0., 0., 4., 10.);
+
+    const auto stack = [](const Polygons &claim, const Polygons &printed, const size_t group,
+                          const bool replaces) {
+        OrganicPostTrimStack stack;
+        stack.claimed     = claim;
+        stack.printed     = printed;
+        stack.layer_group = group;
+        stack.replaces    = replaces;
+        return stack;
+    };
+
+    SECTION("The safe stack of the merged pair is withdrawn and takes its own claim back") {
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(island_a, diff(island_a, cut), 0, true),   // cut where its contact layer was not
+              stack(island_b, island_b, 0, true) },            // intact, but it shares the merged layer
+            bed);
+        REQUIRE(accounts.size() == 2);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK_FALSE(accounts[1].keeps);
+        CHECK_THAT(area(accounts[0].contact_restore), Catch::Matchers::WithinRel(area(island_a), 5e-3));
+        // The intact stack's material is not lost with the shared layer: its own claim comes back whole.
+        CHECK_THAT(area(accounts[1].contact_restore), Catch::Matchers::WithinRel(area(island_b), 5e-3));
+        CHECK(area(intersection(accounts[0].contact_restore, island_b)) < 1e-3);
+        CHECK(area(intersection(accounts[1].contact_restore, island_a)) < 1e-3);
+    }
+
+    SECTION("An additive stack in the merged group is withdrawn but hands nothing back") {
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(island_a, diff(island_a, cut), 0, true),
+              stack(Polygons(), island_b, 0, false) },       // adds material, borrows nothing
+            bed);
+        REQUIRE(accounts.size() == 2);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK_FALSE(accounts[1].keeps);
+        CHECK(accounts[1].contact_restore.empty());
+    }
+
+    SECTION("Stacks that do not share a layer are settled one by one") {
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { stack(island_a, diff(island_a, cut), 0, true),
+              stack(island_b, island_b, 1, true) },          // a group of its own
+            bed);
+        REQUIRE(accounts.size() == 2);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK(accounts[1].keeps);
+        CHECK(accounts[1].contact_restore.empty());
+    }
+}
+
+// An additive stack takes nothing over from the contact layer, so withdrawing it must never book a restore.
+// It is still held to the same two safety proofs a replacement is: every layer has to be carried by the
+// material below it, and no other installed stack may print into the same space. The second one is what the
+// install-time check cannot answer - it only saw the support material that existed before this round - so an
+// additive stack that overlaps another one has to be withdrawn here or it extrudes into material already
+// printed.
+TEST_CASE("An additive stack is withdrawn by either safety proof and hands nothing back",
+          "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const Polygons bed    = square(-50., -50., 50., 50.);
+    const Polygons island = square(0., 0., 10., 10.);
+
+    const auto additive = [](const Polygons &printed, const size_t group) {
+        OrganicPostTrimStack stack;
+        stack.printed     = printed;
+        stack.layer_group = group;
+        stack.replaces    = false;
+        return stack;
+    };
+
+    SECTION("A stack whose carrier is proven keeps printing its own material") {
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim({ additive(island, 0) }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK(accounts[0].keeps);
+        CHECK(accounts[0].contact_restore.empty());
+    }
+
+    SECTION("A stack that cannot prove what carries it is withdrawn and hands nothing back") {
+        OrganicPostTrimStack stack = additive(island, 0);
+        stack.carried = false;
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim({ stack }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK(accounts[0].contact_restore.empty());
+    }
+
+    SECTION("A stack another stack prints into is withdrawn and hands nothing back") {
+        OrganicPostTrimStack stack = additive(island, 0);
+        stack.clear_of_others = false;
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim({ stack }, bed);
+        REQUIRE(accounts.size() == 1);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK(accounts[0].contact_restore.empty());
+    }
+}
+
+// Two additive stacks that planned one merged output layer are withdrawn together, and neither can hand
+// anything back: the contact layer they stand on never gave its top up. When one of the pair is a
+// replacement instead, its claim is settled on its own - the group going must not cost it the material its
+// contact layer gave up - and only the additive stack leaves nothing behind.
+TEST_CASE("An additive stack in a withdrawn group never costs the replacement stack its claim",
+          "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const Polygons bed      = square(-50., -50., 50., 50.);
+    const Polygons island_a = square(0., 0., 10., 10.);
+    const Polygons island_b = square(20., 0., 30., 10.);
+
+    SECTION("Two additive stacks in one merged layer leave the contact layer alone") {
+        OrganicPostTrimStack left  = OrganicPostTrimStack{};
+        left.printed = island_a;
+        OrganicPostTrimStack right = OrganicPostTrimStack{};
+        right.printed     = island_b;
+        right.carried     = false;   // no carrier under its lowest layer
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim({ left, right }, bed);
+        REQUIRE(accounts.size() == 2);
+        // The intact stack goes with the merged layer it shares, not on a proof of its own.
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK_FALSE(accounts[1].keeps);
+        CHECK(accounts[0].contact_restore.empty());
+        CHECK(accounts[1].contact_restore.empty());
+    }
+
+    SECTION("A failing additive stack takes the replacement it shares a layer with, which still gets its whole claim back") {
+        OrganicPostTrimStack replacement;
+        replacement.claimed     = island_a;
+        replacement.printed     = island_a;   // intact on its own: it would keep
+        replacement.layer_group = 0;
+        replacement.replaces    = true;
+        OrganicPostTrimStack additive;
+        additive.printed        = island_b;
+        additive.layer_group    = 0;
+        additive.replaces       = false;
+        additive.carried        = false;      // the member that fails the proof
+        const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(
+            { replacement, additive }, bed);
+        REQUIRE(accounts.size() == 2);
+        CHECK_FALSE(accounts[0].keeps);
+        CHECK_FALSE(accounts[1].keeps);
+        // The contact layer keeps the whole top the replacement gave up, and nothing of the additive stack's
+        // own material is booked into it.
+        CHECK_THAT(area(accounts[0].contact_restore), Catch::Matchers::WithinRel(area(island_a), 5e-3));
+        CHECK(area(intersection(accounts[0].contact_restore, island_b)) < 1e-3);
+        CHECK(accounts[1].contact_restore.empty());
+    }
+}
+
+// A collision volume that starts above the contact layer's own top cuts the stack and leaves the contact
+// layer alone. The install-time check already refuses that stack (its Z band reaches the volume), so the
+// contact keeps its whole top and the air gap is wider than asked: the print is exactly the feature-off
+// print, with no material lost under the overhang and nothing printed at the refused stack's Z.
+TEST_CASE("A collision volume that cuts a replacement stack but not its contact leaves the contact whole",
+          "[TreeSupportOrganicGap][TreeSupportOrganicGapExact][TreeSupportOrganicGapReplace][ExclusionVolume]")
+{
+    constexpr double gap         = 0.15;
+    constexpr double min_support = 0.08;
+    // The stack replaces the contact layer's slab and prints 15.6 .. 15.85. This volume starts at 15.81:
+    // inside the stack, above the contact layer's own top (15.8), and under the overhanging plate outside
+    // the column, so it cuts support and nothing else.
+    const std::string volumes = "15.81..15.9;16x16,24x16,24x24,16x24";
+
+    const auto slice = [&volumes](Slic3r::Print &print, const int independent) {
+        slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
+            { "independent_support_layer_height", independent },
+            { "support_top_z_distance",           gap },
+            { "support_interface_top_layers",     2 },
+            { "min_layer_height",                 min_support },
+            { "bed_exclude_volumes",              volumes },
+        });
+    };
+    Slic3r::Print supported;
+    Slic3r::Print unsupported;
+    slice(supported, 1);
+    slice(unsupported, 0);
+
+    const PrintObject &po           = *supported.objects().front();
+    const PrintObject &plain        = *unsupported.objects().front();
+    const double       layer_bottom = plate_underside_z(po);
+    const double       grid_top     = std::floor((layer_bottom - gap + 1e-9) / 0.2) * 0.2;
+    REQUIRE(po.layer_count() == 95);
+
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    REQUIRE(! printed.empty());
+    const SupportLayer &top = *printed.back();
+    INFO("top support layer " << top.print_z << " height " << top.height);
+    // The support ends on the contact layer's own top, i.e. the air gap really is wider than requested.
+    CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    CHECK(layer_bottom - top.print_z > gap + 1e-9);
+    // Nothing is printed at the Z the refused stack would have ended at.
+    for (const SupportLayer *layer : printed)
+        CHECK(std::abs(layer->print_z - (grid_top + 0.05)) > 1e-3);
+
+    // The contact layer keeps its whole top: the same material the feature-off print lays down. This is the
+    // material ledger on the printed layers, in both directions.
+    const std::vector<const SupportLayer *> plain_printed = printed_support_layers(plain);
+    REQUIRE(! plain_printed.empty());
+    CHECK_THAT(plain_printed.back()->print_z, Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    const Polygons restored   = support_covered_area(top);
+    const Polygons plain_area = support_covered_area(*plain_printed.back());
+    INFO("restored area " << area(restored) << " plain area " << area(plain_area));
+    CHECK(inside_fraction(diff(restored, offset(plain_area, scale_(0.05))), restored) < 0.01);
+    CHECK(inside_fraction(diff(plain_area, offset(restored, scale_(0.05))), plain_area) < 0.01);
+
+    // And the machine really extrudes it: material at the contact layer's own top, nothing above it.
+    const GcodeMotion motion       = support_gcode_motion(Slic3r::Test::gcode(supported));
+    const GcodeMotion plain_motion = support_gcode_motion(Slic3r::Test::gcode(unsupported));
+    REQUIRE(! motion.support_moves.empty());
+    REQUIRE(! plain_motion.support_moves.empty());
+    CHECK(motion.extrusion_at(grid_top) > 0.);
+    CHECK(motion.extrusion_at(grid_top + 0.05) < 1e-3);
+    INFO("total support extrusion " << total_support_extrusion(motion)
+                                    << " vs plain " << total_support_extrusion(plain_motion));
+    CHECK_THAT(total_support_extrusion(motion),
+               Catch::Matchers::WithinRel(total_support_extrusion(plain_motion), 1e-6));
+}
+
+// The other side of the rule: a volume that reaches both the stack and the contact layer cuts the same
+// footprint from both, so the contact gives up nothing it would have printed and the exact gap survives.
+// This is what separates the conservation check from a blunt "no clipping at all" refusal.
+TEST_CASE("A collision volume that trims a replacement stack and its contact alike keeps the exact gap",
+          "[TreeSupportOrganicGap][TreeSupportOrganicGapExact][TreeSupportOrganicGapReplace][ExclusionVolume]")
+{
+    constexpr double gap         = 0.15;
+    constexpr double min_support = 0.08;
+    const std::string volumes    = "15.0..15.9;16x16,24x16,24x24,16x24";
+    const Polygons    cut        = square(16., 16., 24., 24.);
+    const Polygons    inner      = offset(cut, -scale_(0.05));
+
+    const auto slice = [&volumes](Slic3r::Print &print, const bool with_volumes) {
+        slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
+            { "independent_support_layer_height", 1 },
+            { "support_top_z_distance",           gap },
+            { "support_interface_top_layers",     2 },
+            { "min_layer_height",                 min_support },
+            { "bed_exclude_volumes",              with_volumes ? volumes : std::string() },
+        });
+    };
+    Slic3r::Print trimmed;
+    Slic3r::Print reference;
+    slice(trimmed, true);
+    slice(reference, false);
+
+    const PrintObject &po           = *trimmed.objects().front();
+    const PrintObject &ref          = *reference.objects().front();
+    const double       layer_bottom = plate_underside_z(po);
+    const double       grid_top     = std::floor((layer_bottom - gap + 1e-9) / 0.2) * 0.2;
+    const double       wanted_top   = std::floor((layer_bottom - gap) * 1e6) / 1e6;
+
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    REQUIRE(! printed.empty());
+    const SupportLayer &top = *printed.back();
+    INFO("top support layer " << top.print_z << " height " << top.height);
+    CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-6));
+    check_exact_gap(layer_bottom - top.print_z, gap);
+
+    // Nothing prints inside the cut: not the stack, and not the contact layer below it.
+    for (const SupportLayer *layer : printed)
+        if (layer->print_z > grid_top - 0.25 && layer->print_z <= top.print_z + 1e-6) {
+            const double share = inside_fraction(support_covered_area(*layer), inner);
+            INFO("layer " << layer->print_z << " share inside the cut " << share);
+            CHECK(share < 0.02);
+        }
+
+    // The material account, in areas: the trimmed print lays down the untrimmed band minus the cut, and
+    // never more than it. `cut` is the part of the volume's footprint the reference band really covers.
+    const std::vector<const SupportLayer *> ref_printed = printed_support_layers(ref);
+    const Polygons ref_band = support_area_between(ref_printed, grid_top - 0.21, wanted_top + 1e-6);
+    const Polygons band     = support_area_between(printed,     grid_top - 0.21, wanted_top + 1e-6);
+    REQUIRE(! ref_band.empty());
+    REQUIRE(! band.empty());
+    const double removed  = area(intersection(ref_band, cut));
+    const double lost     = area(ref_band) - area(band);
+    INFO("band area " << area(band) << " reference band " << area(ref_band)
+                      << " inside the cut " << removed << " not printed " << lost);
+    REQUIRE(removed > 0.);
+    CHECK_THAT(lost, Catch::Matchers::WithinRel(removed, 5e-2));
+    CHECK(area(band) < area(ref_band) * 1.02);
+}
+
+// A finishing stack stands on the contact layer it prints above. A volume that cuts the contact layer but
+// not the stack leaves the contact with a hole the stack would print over - air under an exact layer. The
+// generated roof already avoids the volume, so the stack stays over material; the case pins that the exact
+// gap is not paid for with support printed over nothing.
+TEST_CASE("An exact contact layer never prints over a hole a collision volume cut in the layer it stands on",
+          "[TreeSupportOrganicGap][TreeSupportOrganicGapExact][ExclusionVolume]")
+{
+    constexpr double gap      = 0.25;
+    // A 0.25 mm gap on a 0.2 mm grid leaves 0.15 mm above the contact layer: a layer of its own, standing on
+    // the contact layer whose slab is [15.4, 15.6]. This volume is inside that slab and below the finishing
+    // layer, so only the contact layer is cut.
+    const std::string volumes = "15.45..15.55;16x16,24x16,24x24,16x24";
+    const Polygons    cut     = square(16., 16., 24., 24.);
+    const Polygons    inner   = offset(cut, -scale_(0.05));
+
+    Slic3r::Print print;
+    slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
+        { "independent_support_layer_height", 1 },
+        { "support_top_z_distance",           gap },
+        { "support_interface_top_layers",     2 },
+        { "bed_exclude_volumes",              volumes },
+    });
+    const PrintObject &po           = *print.objects().front();
+    const double       layer_bottom = plate_underside_z(po);
+    const double       grid_top     = std::floor((layer_bottom - gap + 1e-9) / 0.2) * 0.2;
+    const double       wanted_top   = std::floor((layer_bottom - gap) * 1e6) / 1e6;
+
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    REQUIRE(! printed.empty());
+    const SupportLayer &top = *printed.back();
+    INFO("top support layer " << top.print_z << " height " << top.height);
+    CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-6));
+    check_exact_gap(layer_bottom - top.print_z, gap);
+    REQUIRE(! support_covered_area(top).empty());
+
+    // The finishing layer does not print over the cut, and the contact layer it stands on does not either.
+    const double share_top = inside_fraction(support_covered_area(top), inner);
+    INFO("finishing layer share inside the cut " << share_top);
+    CHECK(share_top < 0.02);
+    const SupportLayer *contact = nullptr;
+    for (const SupportLayer *layer : printed)
+        if (std::abs(layer->print_z - grid_top) < 1e-6)
+            contact = layer;
+    REQUIRE(contact != nullptr);
+    const double share_contact = inside_fraction(support_covered_area(*contact), inner);
+    INFO("contact layer share inside the cut " << share_contact);
+    CHECK(share_contact < 0.02);
+    // ... and the finishing layer stays over the contact layer that carries it.
+    const Polygons floating = diff(support_covered_area(top),
+        offset(support_covered_area(*contact), scale_(0.5)));
+    INFO("finishing area outside the contact layer " << area(floating));
+    CHECK(inside_fraction(floating, support_covered_area(top)) < 0.05);
+}
+
+// The belt floor is the second per-Z trim and its cut moves with the layer's own print_z, so a belt print
+// that replaces a contact slab is the case where a stack and its contact can be cut differently. Whatever
+// the belt does, the exact contact may add material above the contact layer but never take any away.
+TEST_CASE("A belt print's exact contact never prints less material than the plain belt print",
+          "[TreeSupportOrganicGap][belt]")
+{
+    constexpr double gap = 0.15;
+
+    Slic3r::Print supported;
+    Slic3r::Print plain;
+    slice_belt_two_tier(supported, two_tier_mesh(), true, gap,
+                        { { "independent_support_layer_height", 1 } });
+    slice_belt_two_tier(plain, two_tier_mesh(), true, gap,
+                        { { "independent_support_layer_height", 0 } });
+
+    const PrintObject &po           = *supported.objects().front();
+    const PrintObject &plain_po     = *plain.objects().front();
+    const double       layer_bottom = plate_underside_z(po);
+
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    const std::vector<const SupportLayer *> plain_printed = printed_support_layers(plain_po);
+    REQUIRE(! printed.empty());
+    REQUIRE(! plain_printed.empty());
+
+    const Polygons band       = support_area_between(printed,       layer_bottom - 0.5, layer_bottom + 0.3);
+    const Polygons plain_band = support_area_between(plain_printed, layer_bottom - 0.5, layer_bottom + 0.3);
+    REQUIRE(! plain_band.empty());
+    INFO("top support layer " << printed.back()->print_z << " band area " << area(band)
+                              << " plain band " << area(plain_band));
+    CHECK(inside_fraction(diff(plain_band, band), plain_band) < 0.02);
+}
+
+// The withdrawal path, end to end and on real geometry. A collision volume inside the slab of the support
+// layer a replacement stack stands on cuts that layer out from under the stack, while touching neither the
+// stack's own band (it starts at 15.6) nor the contact layer above it (its range is 15.6 .. 15.8). The
+// stack then stops printing, and the contact layer it replaced has to print its whole top again: the
+// material the machine lays down must be the feature-off print, not a print with the overhang left in the
+// air because the layer that gave its footprint up never got a support layer back.
+//
+// The fixture forces the withdrawal by geometry alone - no switch, no test hook - and the control slice
+// proves the same configuration really installs the stack without the volume, so "nothing printed at the
+// stack's Z" cannot be a print that never had a stack. The run log carries the account's own
+// "... were withdrawn ..." line; the control is what makes the property checkable from the test itself.
+TEST_CASE("A support layer cut out from under a replacement stack gives the contact layer its whole top back",
+          "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap][TreeSupportOrganicGapReplace][ExclusionVolume]")
+{
+    constexpr double gap         = 0.15;
+    constexpr double min_support = 0.08;
+    // Under the plate, the support layer the stack stands on prints at 15.6 with the Z range [15.4, 15.6].
+    // This volume is inside that range and covers the column's footprint, but it starts above 15.4 (the
+    // layer below is untouched) and ends below 15.6 (the stack and its contact both start there).
+    const std::string volumes = "15.45..15.55;16x16,24x16,24x24,16x24";
+    const Polygons    cut     = square(16., 16., 24., 24.);
+    const Polygons    inner   = offset(cut, -scale_(0.05));
+
+    const auto slice = [](Slic3r::Print &print, const int independent, const std::string &volumes) {
+        slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
+            { "independent_support_layer_height", independent },
+            { "support_top_z_distance",           gap },
+            { "support_interface_top_layers",     2 },
+            { "min_layer_height",                 min_support },
+            { "bed_exclude_volumes",              volumes },
+            { "initial_layer_print_height",       0.2 },
+            { "zaa_enabled",                      0 },
+        });
+    };
+    // The control: the same profile and the same fixture without the volume, so the stack installs.
+    Slic3r::Print installed;
+    // The case: the same slice, with one support layer cut out from under the stack.
+    Slic3r::Print withdrawn;
+    // The yardstick: the same slice with the feature off, i.e. the print the withdrawal has to match.
+    Slic3r::Print feature_off;
+    slice(installed,  1, std::string());
+    slice(withdrawn,  1, volumes);
+    slice(feature_off, 0, volumes);
+
+    const PrintObject &po        = *withdrawn.objects().front();
+    const PrintObject &control   = *installed.objects().front();
+    const PrintObject &plain     = *feature_off.objects().front();
+    const double       layer_bottom = plate_underside_z(po);
+    REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
+    REQUIRE(po.layer_count() == 95);
+    REQUIRE(control.layer_count() == po.layer_count());
+    REQUIRE(plain.layer_count() == po.layer_count());
+    const double grid_top   = std::floor((layer_bottom - gap + 1e-9) / 0.2) * 0.2;
+    const double wanted_top = std::floor((layer_bottom - gap) * 1e6) / 1e6;
+
+    // The control prints the stack the planner asked for: material at the exact Z.
+    const GcodeMotion control_motion = support_gcode_motion(Slic3r::Test::gcode(installed));
+    REQUIRE(! control_motion.support_moves.empty());
+    INFO("control extrusion at " << wanted_top << " = " << control_motion.extrusion_at(wanted_top));
+    REQUIRE(control_motion.extrusion_at(wanted_top) > 0.);
+
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    REQUIRE(! printed.empty());
+    const SupportLayer &top = *printed.back();
+    INFO("top support layer " << top.print_z << " height " << top.height);
+    // The stack is withdrawn: nothing is printed at the Z it would have finished on ...
+    const std::string withdrawn_gcode = Slic3r::Test::gcode(withdrawn);
+    const GcodeMotion motion = support_gcode_motion(withdrawn_gcode);
+    REQUIRE(! motion.support_moves.empty());
+    CHECK(motion.extrusion_at(wanted_top) < 1e-3);
+    // ... and the contact layer prints its top again, at the object Z it always had. A wider gap is the
+    // documented outcome of a withdrawal; a layer printed by nobody is not.
+    CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    CHECK(layer_bottom - top.print_z > gap + 1e-9);
+    CHECK(motion.extrusion_at(grid_top) > 0.);
+    // The layer's own fields and Flow: its height is a real printed thickness, and every path that extrudes
+    // carries the flow that height and width imply - the base paths at the layer's full height included, which
+    // check_layer_paths_thickness() only checks for a positive value.
+    REQUIRE(top.height > 0.);
+    const size_t flow_checked = check_support_path_flow(top);
+    REQUIRE(flow_checked > 0);
+    // And the machine really lays that material down: the extrusion at this Z is the paths' lengths times their
+    // Flow, scaled by the flow ratios GCode.cpp applies and converted with the bare filament cross-section it
+    // divides by. Comparing it only with the feature-off print would say the two prints agree, not that these
+    // paths are what got printed.
+    REQUIRE(po.num_printing_regions() == 1);
+    const PrintConfig       &print_config  = po.print()->config();
+    const PrintObjectConfig &object_config = po.config();
+    // With the per-role flow ratios off, GCode.cpp scales a path's mm3_per_mm only by these two.
+    REQUIRE_FALSE(object_config.set_other_flow_ratios.value);
+    const double flow_ratio        = po.printing_region(0).config().print_flow_ratio.value *
+                                     print_config.filament_flow_ratio.get_at(0);
+    const double filament_diameter = print_config.filament_diameter.get_at(0);
+    REQUIRE(filament_diameter > 0.);
+    const double cross_section     = 0.25 * PI * filament_diameter * filament_diameter;
+    const double model_filament    = expected_support_filament(top, cross_section, flow_ratio);
+    REQUIRE(model_filament > 0.);
+    INFO("contact layer model filament " << model_filament << " gcode " << motion.extrusion_at(grid_top));
+    CHECK_THAT(motion.extrusion_at(grid_top), Catch::Matchers::WithinRel(model_filament, 0.02));
+
+    // The same material as the print without the feature: the contact layer's whole top, not a part of it
+    // and not more. This is what makes the withdrawal safe rather than a hole under the overhang.
+    const std::vector<const SupportLayer *> plain_printed = printed_support_layers(plain);
+    REQUIRE(! plain_printed.empty());
+    CHECK_THAT(plain_printed.back()->print_z, Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    const Polygons restored_area = support_covered_area(top);
+    const Polygons plain_area    = support_covered_area(*plain_printed.back());
+    INFO("restored area " << area(restored_area) << " feature-off area " << area(plain_area));
+    CHECK(inside_fraction(diff(restored_area, offset(plain_area, scale_(0.05))), restored_area) < 0.01);
+    CHECK(inside_fraction(diff(plain_area, offset(restored_area, scale_(0.05))), plain_area) < 0.01);
+    const GcodeMotion plain_motion = support_gcode_motion(Slic3r::Test::gcode(feature_off));
+    REQUIRE(! plain_motion.support_moves.empty());
+    INFO("support extrusion " << total_support_extrusion(motion) << " vs feature-off "
+                              << total_support_extrusion(plain_motion));
+    CHECK_THAT(total_support_extrusion(motion),
+               Catch::Matchers::WithinRel(total_support_extrusion(plain_motion), 1e-2));
+    CHECK_THAT(motion.extrusion_at(grid_top),
+               Catch::Matchers::WithinRel(plain_motion.extrusion_at(grid_top), 1e-2));
+
+    // Neither print enters the collision volume: the support layer whose Z range the volume sits in leaves
+    // the volume's footprint free, in the withdrawal and in the feature-off print alike.
+    for (const SupportLayer *layer : printed)
+        if (layer->print_z > 15.4 - 1e-6 && layer->print_z < 15.6 + 1e-6) {
+            const double share = inside_fraction(support_covered_area(*layer), inner);
+            INFO("layer " << layer->print_z << " share inside the volume " << share);
+            CHECK(share < 0.02);
+        }
+
+    // The object is not part of the trade: the same layer stack and the same object extrusion as the
+    // feature-off print, and the same filament per object layer.
+    const std::string plain_gcode = Slic3r::Test::gcode(feature_off);
+    CHECK(object_stack_and_extrusion_hash(po, withdrawn_gcode) ==
+          object_stack_and_extrusion_hash(plain, plain_gcode));
+    // The same, field by field and against the uniform profile: the support stack that was cut and withdrawn
+    // did not move a single object layer's print_z, height or slice_z - the hash says "equal", this says
+    // which field and what it had to be - and the organic support stack keeps the convention its layers are
+    // created with (a real print_z and height, no slice plane).
+    CHECK(check_object_layer_fields(po, plain, 0.2) == po.layer_count());
+    CHECK(check_organic_support_layer_fields(po) > 0);
+    const std::map<double, double> withdrawn_filament = object_filament_by_layer(withdrawn_gcode);
+    const std::map<double, double> plain_filament     = object_filament_by_layer(plain_gcode);
+    REQUIRE(withdrawn_filament.size() == plain_filament.size());
+    double max_filament_delta = 0.;
+    for (const auto &entry : withdrawn_filament) {
+        const auto it = plain_filament.find(entry.first);
+        REQUIRE(it != plain_filament.end());
+        max_filament_delta = std::max(max_filament_delta, std::abs(entry.second - it->second));
+    }
+    INFO("max object filament delta per layer " << max_filament_delta);
+    CHECK(max_filament_delta < 1e-6);
+}
+
+// Two overhang roofs at the same Z are planned over the same slab and merged into one output layer: the
+// layer is a single polygon set, so clearing it for one stack clears what the other prints in it too. The
+// account therefore withdraws the whole merged group, and each stack hands its own claim back to the
+// contact layer it took the material from - reusing one stack's account would leave the other's footprint
+// out of the layer that has to print it again.
+//
+// The fixture forces this with geometry alone: two identical free-standing tables, and one collision
+// volume inside the support layer at 15.6 under one table only. That layer carries both stacks and is cut
+// where neither stack nor either contact layer is (their Z ranges all start at 15.6).
+TEST_CASE("Withdrawing one of two stacks that share a merged layer takes the other with it and each contact layer prints its own top",
+          "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap][ExclusionVolume]")
+{
+    constexpr double gap         = 0.15;
+    constexpr double min_support = 0.08;
+    // Inside the support layer at 15.6 (Z range [15.4, 15.6]) and inside one table's footprint: it cuts
+    // that layer under that table, and touches neither stack (15.6 and up) nor either contact layer (its
+    // Z range is [15.6, 15.8]).
+    const std::string volumes = "15.45..15.55;16x1,44x1,44x14,16x14";
+
+    const auto slice = [](Slic3r::Print &print, const int independent, const std::string &volumes) {
+        slice_with_tree_support(two_table_mesh(), print, "organic", 30, 0, 0, {
+            { "independent_support_layer_height", independent },
+            { "support_top_z_distance",           gap },
+            { "support_interface_top_layers",     2 },
+            { "min_layer_height",                 min_support },
+            { "bed_exclude_volumes",              volumes },
+            { "initial_layer_print_height",       0.2 },
+            { "zaa_enabled",                      0 },
+        }, /*arrange=*/false);
+    };
+    // The control: both stacks install, so the merged layer covers both tables.
+    Slic3r::Print installed;
+    // The case: the layer both stacks stand on is cut under the right-hand table only.
+    Slic3r::Print withdrawn;
+    // The yardstick: the same slice with the feature off.
+    Slic3r::Print feature_off;
+    slice(installed,  1, std::string());
+    slice(withdrawn,  1, volumes);
+    slice(feature_off, 0, volumes);
+
+    const PrintObject &po      = *withdrawn.objects().front();
+    const PrintObject &control = *installed.objects().front();
+    const PrintObject &plain   = *feature_off.objects().front();
+    const double       layer_bottom = plate_underside_z(po);
+    REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
+    REQUIRE(po.layer_count() == 95);
+    REQUIRE(control.layer_count() == po.layer_count());
+    REQUIRE(plain.layer_count() == po.layer_count());
+    const double grid_top   = std::floor((layer_bottom - gap + 1e-9) / 0.2) * 0.2;
+    const double wanted_top = std::floor((layer_bottom - gap) * 1e6) / 1e6;
+
+    // The two plate footprints as the object was really sliced, left to right. Taking them from the sliced
+    // object keeps the windows independent of where the print ended up on the bed.
+    const auto table_footprints = [](const PrintObject &object, const double bottom) {
+        std::vector<Polygons> tables;
+        for (const Layer *layer : object.layers())
+            if (std::abs(layer->print_z - layer->height - bottom) <= 1e-9) {
+                for (const ExPolygon &part : layer->lslices)
+                    tables.emplace_back(Polygons{ part.contour });
+                break;
+            }
+        std::sort(tables.begin(), tables.end(), [](const Polygons &a, const Polygons &b) {
+            return get_extents(a).min.x() < get_extents(b).min.x();
+        });
+        return tables;
+    };
+    const std::vector<Polygons> tables = table_footprints(po, layer_bottom);
+    REQUIRE(tables.size() == 2);
+    const Polygons &left  = tables.front();
+    const Polygons &right = tables.back();
+    const auto table_area = [](const Polygons &area, const Polygons &table) {
+        return ::area(intersection(area, table));
+    };
+
+    // The support printed at one Z, over every layer printed there.
+    const auto support_area_at = [](const PrintObject &object, const double z) {
+        Polygons combined;
+        for (const SupportLayer *layer : printed_support_layers(object))
+            if (std::abs(layer->print_z - z) <= 1e-6)
+                append(combined, support_covered_area(*layer));
+        return combined.empty() ? combined : union_(combined);
+    };
+
+    // Both tables' stacks install in the control and print into ONE layer at the exact Z: material under
+    // both tables, at the Z the requested gap ends on. A fixture whose roofs were not merged would leave
+    // one of the two footprints empty here (its stack refused as a conflict or planned at another Z).
+    const std::vector<const SupportLayer *> control_printed = printed_support_layers(control);
+    REQUIRE(! control_printed.empty());
+    const SupportLayer &control_top = *control_printed.back();
+    INFO("control top support layer " << control_top.print_z << " height " << control_top.height);
+    REQUIRE_THAT(control_top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-6));
+    const Polygons control_area = support_covered_area(control_top);
+    REQUIRE(! control_area.empty());
+    const double control_total = ::area(control_area);
+    const double control_share_left  = table_area(control_area, left) / control_total;
+    const double control_share_right = table_area(control_area, right) / control_total;
+    INFO("control share under the left table " << control_share_left << " under the right table "
+                                               << control_share_right);
+    CHECK(control_share_left > 0.3);
+    CHECK(control_share_right > 0.3);
+
+    // The volume really cuts the layer both stacks stand on, and only under one of the two tables: the
+    // control keeps that layer's material under the other table and loses it under the cut one.
+    const Polygons control_carrier = support_area_at(control, grid_top - 0.2);
+    const Polygons carrier         = support_area_at(po, grid_top - 0.2);
+    REQUIRE(! control_carrier.empty());
+    REQUIRE(! carrier.empty());
+    const double left_loss  = 1. - table_area(carrier, left) / table_area(control_carrier, left);
+    const double right_loss = 1. - table_area(carrier, right) / table_area(control_carrier, right);
+    INFO("carrier loss under the left table " << left_loss << " under the right table " << right_loss);
+    CHECK(std::min(left_loss, right_loss) < 0.02);
+    CHECK(std::max(left_loss, right_loss) > 0.1);
+
+    // With the layer under one table cut, both stacks are withdrawn: nothing prints at the exact Z, under
+    // either table. The other table's stack is intact on its own - it goes with the shared layer, and this
+    // is the assertion that proves the two stacks really print one merged layer.
+    const std::string withdrawn_gcode = Slic3r::Test::gcode(withdrawn);
+    const GcodeMotion motion = support_gcode_motion(withdrawn_gcode);
+    REQUIRE(! motion.support_moves.empty());
+    INFO("withdrawn extrusion at " << wanted_top << " = " << motion.extrusion_at(wanted_top));
+    CHECK(motion.extrusion_at(wanted_top) < 1e-3);
+
+    // Each contact layer prints its own top again: the whole ring under each table, because each stack
+    // hands back exactly its own claim. The left-hand restore is the one a per-stack account is needed
+    // for - withdrawing the group without settling it would leave its ring unprinted.
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    REQUIRE(! printed.empty());
+    const SupportLayer &top = *printed.back();
+    INFO("top support layer " << top.print_z << " height " << top.height);
+    CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    CHECK(motion.extrusion_at(grid_top) > 0.);
+
+    const std::vector<const SupportLayer *> plain_printed = printed_support_layers(plain);
+    REQUIRE(! plain_printed.empty());
+    REQUIRE_THAT(plain_printed.back()->print_z, Catch::Matchers::WithinAbs(grid_top, 1e-6));
+    const Polygons restored_area = support_covered_area(top);
+    const Polygons plain_area    = support_covered_area(*plain_printed.back());
+    for (const auto &[name, footprint] : { std::pair<const char *, Polygons>{ "left table", left },
+                                           std::pair<const char *, Polygons>{ "right table", right } }) {
+        const Polygons restored = intersection(restored_area, footprint);
+        const Polygons expected = intersection(plain_area, footprint);
+        INFO(name << " restored area " << area(restored) << " feature-off area " << area(expected));
+        REQUIRE(! expected.empty());
+        CHECK(inside_fraction(diff(restored, offset(expected, scale_(0.05))), restored) < 0.02);
+        CHECK(inside_fraction(diff(expected, offset(restored, scale_(0.05))), expected) < 0.02);
+    }
+
+    // The object is not part of the trade either. Every object layer keeps the print_z / height / slice_z of
+    // the feature-off print, field by field, and the organic support stack keeps the convention its layers are
+    // created with - both stacks sharing one merged layer or not.
+    CHECK(check_object_layer_fields(po, plain, 0.2) == po.layer_count());
+    CHECK(check_organic_support_layer_fields(po) > 0);
+}
+
+// Two overhangs can end their gap above the same contact layer at two different print_z when the layer
+// stack under them is not uniform. ring_shelf_mesh() puts a frame's underside at 1.0 and the plate closing
+// its hole at 1.1; under a profile of 0.2 mm layers up to 1.0 and 0.1 mm above it, the frame leaves 0.06 mm
+// above the contact layer at 0.8 and the plate 0.16 mm. Both are additive stacks standing on that one grid
+// top, with Z bands that overlap, and the install-time check could not see either of them: it ran against
+// the support material that existed before the first one was installed.
+//
+// They still do not collide, and the reason is worth pinning here: an overhang area is the part of a layer
+// that the layer below does not hold - `diff(current.lslices, offset(lower.lslices, h / tan(angle)))` - so
+// two overhang areas of different layers are disjoint in XY by construction, whatever the layer heights are.
+// The frame's roof stops at the hole and the plate's roof starts inside it, and both stacks print.
+TEST_CASE("Two additive stacks over one contact layer print when their footprints do not overlap",
+          "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap]")
+{
+    constexpr double gap         = 0.14;
+    constexpr double min_support = 0.05;
+    // 0.2 mm layers up to z = 1.0, then 0.1 mm. The 0.01 mm wide step is never entered by a layer: the layer
+    // starting at 0.8 reads its height from the flat 0.2 mm segment and the one starting at 1.0 the 0.1 mm
+    // segment above it.
+    const std::vector<double> profile { 0., 0.2, 0.85, 0.2, 0.86, 0.1, 4.1, 0.1 };
+
+    Slic3r::Print     supported;
+    const TriangleMesh mesh = ring_shelf_mesh();
+    slice_with_layer_height_profile(supported, profile, gap, true, &mesh, {
+        { "min_layer_height", min_support },
+    });
+
+    const PrintObject &po = *supported.objects().front();
+
+    // The premise the fixture is built for: the sliced object really has the layer boundaries, and therefore
+    // the two remainders, that put both overhangs on one contact layer. If the profile stopped producing
+    // them, fail here rather than pass on a print that never had two additive stacks.
+    const auto layer_with_bottom = [](const PrintObject &object, const double bottom) -> const Layer * {
+        for (const Layer *layer : object.layers())
+            if (std::abs(layer->print_z - layer->height - bottom) <= 1e-6)
+                return layer;
+        return nullptr;
+    };
+    const Layer *frame_layer = layer_with_bottom(po, 1.0);
+    REQUIRE(frame_layer != nullptr);
+    REQUIRE_THAT(frame_layer->height, Catch::Matchers::WithinAbs(0.1, 1e-6));
+    const Layer *plate_layer = layer_above(po, *frame_layer);
+    REQUIRE(plate_layer != nullptr);
+    REQUIRE_THAT(plate_layer->height, Catch::Matchers::WithinAbs(0.1, 1e-6));
+
+    const auto contact_top = [&po, gap](const Layer &overhang) {
+        const double reference = overhang.print_z - overhang.height;
+        double       top       = 0.;
+        for (const Layer *layer : po.layers())
+            if (layer->print_z <= reference - gap + TreeSupport3D::TreeSupportLayerGrid::z_roundoff)
+                top = layer->print_z;
+        return top;
+    };
+    const double contact    = contact_top(*frame_layer);
+    const double contact_hi = contact_top(*plate_layer);
+    INFO("contact layers " << contact << " and " << contact_hi);
+    REQUIRE_THAT(contact_hi, Catch::Matchers::WithinAbs(contact, 1e-9));
+    REQUIRE_THAT(contact, Catch::Matchers::WithinAbs(0.8, 1e-9));
+    const double frame_top = std::floor((1.0 - gap) * 1e6) / 1e6;
+    const double plate_top = std::floor((1.1 - gap) * 1e6) / 1e6;
+    INFO("frame would finish at " << frame_top << ", plate at " << plate_top);
+    REQUIRE(frame_top - contact >= min_support - EPSILON);
+    REQUIRE(plate_top - contact >= min_support - EPSILON);
+    REQUIRE(plate_top - frame_top > EPSILON);
+    REQUIRE(plate_top + TreeSupport3D::TreeSupportLayerGrid::z_roundoff < contact + 0.2);
+
+    const Polygons frame = to_polygons(frame_layer->lslices);
+    const Polygons plate = to_polygons(plate_layer->lslices);
+    const Polygons hole  = diff(plate, frame);
+    REQUIRE(! hole.empty());
+
+    const auto support_area_at = [](const PrintObject &object, const double z) {
+        Polygons combined;
+        for (const SupportLayer *layer : printed_support_layers(object))
+            if (std::abs(layer->print_z - z) <= 1e-6)
+                append(combined, support_covered_area(*layer));
+        return combined.empty() ? combined : union_(combined);
+    };
+
+    // Both stacks were installed and print: material at the two Zs the two remainders ask for, each over the
+    // footprint its own overhang covers. A fixture that only installed one of them would leave one area empty.
+    const Polygons at_frame_top = support_area_at(po, frame_top);
+    const Polygons at_plate_top = support_area_at(po, plate_top);
+    INFO("material at " << frame_top << " = " << area(at_frame_top) << ", at " << plate_top << " = "
+                        << area(at_plate_top));
+    REQUIRE(! at_frame_top.empty());
+    REQUIRE(! at_plate_top.empty());
+    CHECK(inside_fraction(at_frame_top, frame) > 0.5);
+    CHECK(inside_fraction(at_plate_top, hole) > 0.5);
+
+    // Their bands really overlap in Z - that is what makes this the configuration the post-trim account has
+    // to judge - and their footprints do not, which is why both stay.
+    REQUIRE(frame_top > contact + EPSILON);
+    REQUIRE(plate_top - frame_top > EPSILON);
+    const double footprint_overlap = area(intersection(at_frame_top, at_plate_top));
+    INFO("the two stacks' printed material overlaps by " << footprint_overlap);
+    CHECK(footprint_overlap < 1e-3);
+
+    // The invariant, measured on everything the machine prints: two support layers that overlap in Z must not
+    // overlap in XY. Keeping both stacks is only correct because their material does not meet.
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    REQUIRE(! printed.empty());
+    for (size_t a = 0; a < printed.size(); ++ a)
+        for (size_t b = a + 1; b < printed.size(); ++ b) {
+            const SupportLayer &first  = *printed[a];
+            const SupportLayer &second = *printed[b];
+            if (first.print_z - first.height >= second.print_z - EPSILON ||
+                second.print_z - second.height >= first.print_z - EPSILON)
+                continue;
+            const double overlap = area(intersection(support_covered_area(first), support_covered_area(second)));
+            INFO("support layers at " << first.print_z << " and " << second.print_z
+                                      << " overlap by " << overlap);
+            CHECK(overlap < 1e-3);
+        }
+
+    // The contact layer both stacks stand on keeps printing, and both remainders really reach the machine.
+    const GcodeMotion motion = support_gcode_motion(Slic3r::Test::gcode(supported));
+    REQUIRE(! motion.support_moves.empty());
+    CHECK(motion.extrusion_at(contact) > 0.);
+    CHECK(motion.extrusion_at(frame_top) > 0.);
+    CHECK(motion.extrusion_at(plate_top) > 0.);
 }
 
 // The overhang face of a real slice need not sit on a layer boundary.

@@ -264,6 +264,63 @@ TopLocalOutputLayerResult add_top_local_output_layers(
     return TopLocalOutputLayerResult::Added;
 }
 
+std::vector<OrganicPostTrimAccount> check_top_local_post_trim(
+    const std::vector<OrganicPostTrimStack> &stacks, const Polygons &bed_area)
+{
+    std::vector<OrganicPostTrimAccount> accounts(stacks.size());
+    // The material the contact layer of each stack can take back: the whole claim, inside the printable area
+    // and outside the mask that layer's own trims apply. Handing back exactly this - and nothing the stack
+    // did not claim - keeps the ledger exact in both directions: the contact layer never grows past what it
+    // held before the installation, never prints inside an area its trims removed, and never prints a part
+    // the stack still prints.
+    std::vector<Polygons> printable_claim(stacks.size());
+    for (size_t idx = 0; idx < stacks.size(); ++ idx) {
+        const OrganicPostTrimStack &stack = stacks[idx];
+        // Both safety proofs cover every stack, additive ones included: a layer the trims cut from under it
+        // and a space another installed stack prints into are unsafe whether or not the stack replaced
+        // anything. An additive stack that fails either is withdrawn like any other - it just has no claim
+        // to settle, so withdrawing it hands nothing back and leaves the contact layer's own top untouched.
+        if (! stack.carried || ! stack.clear_of_others)
+            accounts[idx].keeps = false;
+        if (! stack.replaces)
+            continue;
+        Polygons claim = stack.claimed;
+        if (! claim.empty() && ! bed_area.empty())
+            claim = intersection(claim, bed_area);
+        // The trim's own operation, so a part on the boundary of an excluded area is decided exactly as the
+        // trim decided it, and never handed back into that area.
+        if (! claim.empty() && ! stack.contact_excluded.empty())
+            claim = diff(claim, stack.contact_excluded, ApplySafetyOffset::Yes);
+        printable_claim[idx] = std::move(claim);
+        // A part of the claim the contact layer could print and the stack does not print is printed by
+        // nobody: withdraw the stack, so the contact layer takes the whole claim back.
+        if (! diff(printable_claim[idx], stack.printed).empty())
+            accounts[idx].keeps = false;
+    }
+
+    // One merged output layer is one polygon set for every stack that planned that print_z, so withdrawing
+    // one of them clears what the others print in it as well: the whole group goes. Each of them is then
+    // settled against its own claim, which is why the restore never reuses another stack's account.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t a = 0; a < stacks.size(); ++ a) {
+            if (! accounts[a].keeps)
+                continue;
+            for (size_t b = 0; b < stacks.size(); ++ b)
+                if (! accounts[b].keeps && stacks[a].layer_group == stacks[b].layer_group) {
+                    accounts[a].keeps = false;
+                    changed           = true;
+                    break;
+                }
+        }
+    }
+
+    for (size_t idx = 0; idx < stacks.size(); ++ idx)
+        if (! accounts[idx].keeps && stacks[idx].replaces)
+            accounts[idx].contact_restore = std::move(printable_claim[idx]);
+    return accounts;
+}
+
 OrganicSlabInstallResult check_and_install_top_local_stack(
     std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
     OrganicOutputLayerMaterial material, const Polygons &source_material,
