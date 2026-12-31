@@ -109,6 +109,40 @@ struct OrganicSlabRequest
     double     min_layer_height { 0. };
 };
 
+// The object-layer band one support layer stands against: the grid entries whose material may be printed
+// at the same Z as the material of the stack, resolved by resolve_object_band().
+//
+// `first .. last` is inclusive. `closed` is true only when the grid holds the entry above `last`: that
+// entry bounds the band from the object side and proves the scan stopped on the band's upper Z criterion
+// instead of running into the end of the grid. An invalid band (`first < 0`, `last < first` or not closed)
+// is never a clearance: a caller must read it as "the band cannot be proven", not as "no object material".
+struct OrganicObjectBand
+{
+    LayerIndex first  { -1 };
+    LayerIndex last   { -1 };
+    bool       closed { false };
+
+    [[nodiscard]] bool valid() const { return first >= 0 && last >= first && closed; }
+};
+
+// Scan the object-layer band that may be printed together with material in the Z range
+// [z_bottom, z_top]: the same scan resolve_material_slab() has always run, without the slab's own checks,
+// so a band of output layers can name one [first, last] object range per layer.
+//
+//   - candidates are scanned from `first_candidate` upwards; entries that end at or below `z_bottom` print
+//     below the material and are skipped, so a caller may pass the band's lowest candidate for every layer
+//     and let the layer's own bottom pick the first member;
+//   - from the first entry that reaches above `z_bottom`, every entry is part of the band while its
+//     material starts below `z_top`. The comparison keeps the 2e-6 mm tolerance resolve_material_slab()
+//     uses for the owning bottom: it absorbs the micron flooring of a floored top and the Z round-off of
+//     the grid;
+//   - the band closes only when the grid holds the entry above its last member. An empty band or one that
+//     runs off the top of the grid is invalid, never an empty collision query.
+//
+// The grid is only read. No entry is added, moved or rewritten.
+[[nodiscard]] OrganicObjectBand resolve_object_band(
+    const TreeSupportLayerGrid &grid, LayerIndex first_candidate, double z_bottom, double z_top);
+
 // Resolve the physical slab. Never returns a "complete" slab for anything it cannot prove:
 //
 //   - the source layer must be a non-raft grid entry with an entry above it;
@@ -117,9 +151,9 @@ struct OrganicSlabRequest
 //     layer's own bottom (BottomBelowSourceSlab);
 //   - the shortest physical layer height must reach the profile minimum (PhysicalBelowMin);
 //   - the object-layer band must close inside the grid: every layer whose material starts below the
-//     owning layer's bottom is included, and an entry above the band has to exist in the grid.
-//     `owning_layer` is named only when that entry's bottom hits the owning bottom within tolerance,
-//     otherwise it stays -1.
+//     owning layer's bottom is included (resolve_object_band()), and an entry above the band has to exist
+//     in the grid. `owning_layer` is named only when that entry's bottom hits the owning bottom within
+//     tolerance, otherwise it stays -1.
 [[nodiscard]] OrganicSupportMaterialSlab resolve_material_slab(
     const TreeSupportLayerGrid &grid, const OrganicSlabRequest &request);
 

@@ -22,9 +22,54 @@ namespace {
 // thicker layer.
 constexpr double boundary_roundoff = TreeSupportLayerGrid::z_roundoff;
 
+// Tolerance of the object-layer band's upper criterion, mm: the owning bottom is `top + gap`, and `top`
+// is floored to the planner's Z resolution, so it can sit up to one step below the owning layer's real
+// bottom. Comparing the material starts with this tolerance covers that floor step and the Z round-off.
+// Naming the owning layer uses the same tolerance.
+constexpr double owning_tolerance = 2e-6;
+
 bool finite(const double value) { return std::isfinite(value); }
 
 } // namespace
+
+OrganicObjectBand resolve_object_band(const TreeSupportLayerGrid &grid, const LayerIndex first_candidate,
+                                      const double z_bottom, const double z_top)
+{
+    OrganicObjectBand band;
+    if (grid.empty() || ! finite(z_bottom) || ! finite(z_top))
+        return band;
+    if (first_candidate < 0 || size_t(first_candidate) >= grid.size())
+        return band;
+
+    // Entries that end at or below the material's bottom print below it: they are not part of the band
+    // and only skipped at the start, so the scan stays contiguous from the first entry that reaches above
+    // `z_bottom`.
+    LayerIndex first = first_candidate;
+    while (first < LayerIndex(grid.size()) && grid.z(first) <= z_bottom)
+        ++ first;
+    if (first >= LayerIndex(grid.size()))
+        return band;
+
+    // Every entry whose material starts below `z_top` is printed while the material prints. The scan
+    // stops on that criterion, so an entry above the band exists exactly when the grid did not end first.
+    LayerIndex last = first - 1;
+    for (LayerIndex layer = first; layer < LayerIndex(grid.size()); ++ layer) {
+        if (grid.obj_bottom_z(layer) >= z_top - owning_tolerance)
+            break;
+        last = layer;
+    }
+    if (last < first)
+        return band;
+    // The band has to close inside the grid: the entry above `last` bounds it on the object side. A band
+    // that ran into the end of the grid is refused rather than answered with a band that may be short.
+    if (size_t(last) + 1 >= grid.size())
+        return band;
+
+    band.first  = first;
+    band.last   = last;
+    band.closed = true;
+    return band;
+}
 
 OrganicSupportMaterialSlab resolve_material_slab(const TreeSupportLayerGrid &grid,
                                                  const OrganicSlabRequest &request)
@@ -86,38 +131,24 @@ OrganicSupportMaterialSlab resolve_material_slab(const TreeSupportLayerGrid &gri
     // The owning bottom is `top + gap`, and `top` is floored to the planner's Z resolution, so it can sit up
     // to one step below the owning layer's real bottom. Deriving the band from `idx_floor(owning_bottom)`
     // alone would then drop the entry directly above the slab, whose material is printed at the same Z as
-    // the lowest output layer - the exact under-selection this check exists to prevent. The scan compares
-    // the material starts instead, with a tolerance that covers that floor step and the Z round-off.
-    constexpr double owning_tolerance = 2e-6;
-    const LayerIndex first = source + 1;
-    LayerIndex       last  = first - 1;
-    for (LayerIndex layer = first; layer < LayerIndex(grid.size()); ++ layer) {
-        if (grid.obj_bottom_z(layer) >= slab.owning_bottom - owning_tolerance)
-            break;
-        last = layer;
-    }
-    if (last < first) {
-        // The source layer's own slab ends at the physical bottom, so the entry above it always qualifies;
-        // a grid that says otherwise is refused rather than answered with an empty band.
-        slab.refusal = OrganicSlabRefusal::OutsideGrid;
-        return slab;
-    }
-    // The band has to close inside the grid: the scan above only stopped early because it reached the
-    // owning bottom, so an entry above the band is missing only when the grid ended first. `owning_layer`
-    // is named below only when that entry's bottom really hits the owning bottom within tolerance; a grid
-    // that does not confirm it leaves the field at -1.
-    if (size_t(last) + 1 >= grid.size()) {
+    // the lowest output layer - the exact under-selection this check exists to prevent. resolve_object_band()
+    // compares the material starts instead, with the tolerance that covers that floor step and the Z
+    // round-off. A band that is empty or does not close inside the grid is refused the same way: the range
+    // cannot be closed, so it is not queried at all.
+    const OrganicObjectBand band = resolve_object_band(grid, source + 1, slab.physical_bottom,
+                                                       slab.owning_bottom);
+    if (! band.valid()) {
         slab.refusal = OrganicSlabRefusal::OutsideGrid;
         return slab;
     }
 
-    slab.first_object_layer = first;
-    slab.last_object_layer  = last;
+    slab.first_object_layer = band.first;
+    slab.last_object_layer  = band.last;
     // The band closes on the owning layer: its bottom is the owning bottom that was used as the upper
     // criterion. Only a grid that confirms that is allowed to name it, because the caller writes this index
     // into the object layer the stack supports.
-    if (std::abs(grid.bottom_z(last + 1) - slab.owning_bottom) <= owning_tolerance)
-        slab.owning_layer = last + 1;
+    if (std::abs(grid.bottom_z(band.last + 1) - slab.owning_bottom) <= owning_tolerance)
+        slab.owning_layer = band.last + 1;
     slab.refusal = OrganicSlabRefusal::None;
     return slab;
 }
