@@ -125,6 +125,24 @@ public:
     std::optional<std::pair<coord_t, std::reference_wrapper<const Polygons>>> get_collision_lower_bound_area(LayerIndex layer_id, coord_t max_radius) const;
 
     /*!
+     * \brief The area the material of the grid layers [first_object_layer, last_object_layer] has to avoid.
+     *
+     * Answers the question a support output layer asks, which the G-indexed queries above cannot: its
+     * material sits inside the Z band of those object layers, so it needs the full xy clearance from their
+     * raw outlines, not the graded clearance getCollision() folds in for the layers above a G layer top.
+     *
+     * Read only: it reads m_layer_outlines and adds the machine border and the support blockers the same way
+     * calculateCollision() does, but it neither reads nor writes m_collision_cache, and it never calls
+     * getCollision() - a band outside the precalculated range would come back as an empty collision area and
+     * read as "clear".
+     *
+     * \return nullopt when the band cannot be answered (no outlines, band outside the grid). An empty
+     *         polygon set is only ever returned when the band is really clear.
+     */
+    std::optional<Polygons> collision_for_material_slab(LayerIndex first_object_layer,
+        LayerIndex last_object_layer, bool min_xy_dist) const;
+
+    /*!
      * \brief Provides the areas that have to be avoided by the tree's branches
      * in order to reach the build plate.
      *

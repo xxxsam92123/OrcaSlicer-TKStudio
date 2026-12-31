@@ -56,11 +56,12 @@ using LayerIndex = int;
  * Every entry is a plain copy of an object layer: its Z and its height are never rewritten here. The
  * top contact of an overhang is *placed* on one of these layers, measured from that layer's bottom - the
  * Z its printed material starts at, not a mesh face inside its slab. When the requested gap ends between
- * two of them, the top contact area is finished by one additional thin support layer at the exact Z (see
- * ExactContactLayer in TreeSupport3D.cpp); that layer's height is the remainder it really prints, so its
- * Flow matches its material. No object layer and no grid entry moves, and `support_top_z_distance` is
- * honoured exactly unless the remainder cannot be a support layer of its own on this profile - it is below
- * the minimum layer height, or the support layer grouping would lift it onto the next object layer. Then the
+ * two of them, the top contact area is finished by one or more support layers of its own at the exact Z
+ * (see OrganicSupportOutputLayer.hpp); their heights are the material they really print, so their Flow
+ * matches it. No object layer and no grid entry moves, and `support_top_z_distance` is
+ * honoured exactly unless the remainder cannot be printed as support layers of its own on this profile - it
+ * is below the minimum layer height, cannot be split into layers below the maximum layer height, or the
+ * support layer grouping would lift it onto the next object layer. Then the
  * contact stays on the whole layer and the gap is wider, never narrower. See place_top_contact().
  */
 struct TreeSupportLayerGrid
@@ -273,8 +274,8 @@ struct TreeSupportLayerGrid
     // layer has one top, at the layer's print_z - so this returns the *highest
     // layer whose top is at or below* `layer_bottom_z - top_z_distance`, the same rule the layer
     // synchronised generators use (SupportMaterial.cpp, sync_gap_with_object_layer()). The caller finishes
-    // the remainder between that top and the requested Z with a support layer of exactly that height (see
-    // ExactContactLayer in TreeSupport3D.cpp), which makes the air gap exact without moving an object
+    // the remainder between that top and the requested Z with support layers of exactly that thickness (see
+    // OrganicSupportOutputLayer.hpp), which makes the air gap exact without moving an object
     // layer or rewriting a support layer's Z. When the remainder is below the profile's minimum layer
     // height it cannot be printed, the caller adds no layer, and the gap comes out at least the requested
     // distance and less than one layer wider - never narrower, so the support cannot fuse to the object. The
@@ -656,8 +657,8 @@ public:
         // generator places its contacts on is the one this settings object counts layers in. Nothing in
         // that grid is ever rewritten - the top contact area is *placed* on the highest whole layer that
         // keeps at least `support_top_z_distance` of air under the object layer's bottom; a remainder that
-        // can be printed finishes it in one additional thin support layer (ExactContactLayer in
-        // TreeSupport3D.cpp), and every object layer keeps its own Z and height.
+        // can be printed finishes it in support layers of its own (OrganicSupportOutputLayer), and every
+        // object layer keeps its own Z and height.
         layer_grid = mesh_group_settings.layer_grid;
         raft_layers.clear();
         for (size_t i = 0; i < layer_grid.raft_layers; ++ i)
@@ -1121,8 +1122,8 @@ inline void tree_supports_show_error(std::string_view message, bool critical)
 // Print Z of a grid support layer. Comes from the layer grid, which holds the real object layer Zs, so a
 // varying layer height resolves to the object's own Zs. The top contact area is placed on one of those
 // whole layers - the highest one that keeps the requested air gap - and never moved onto the gap Z here;
-// when the gap needs a fraction of a layer, the caller installs one separate thin contact layer at that Z
-// (ExactContactLayer in TreeSupport3D.cpp), which is not a grid layer and never goes through this.
+// when the gap needs a fraction of a layer, the caller installs the contact layers that Z needs at that Z
+// (OrganicSupportOutputLayer.hpp), which are not grid layers and never go through this.
 inline double layer_z(const TreeSupportSettings &config, const size_t layer_idx)
 {
     return config.layer_grid.z(LayerIndex(layer_idx));
@@ -1183,7 +1184,7 @@ inline SupportGeneratorLayer& layer_initialize(
     // The layer height is the object layer's own: the grid is the object's layer stack and no gap logic
     // writes into it. `support_top_z_distance` moves the top *contact area* down onto an earlier layer
     // (TreeSupportLayerGrid::place_top_contact()); when it leaves a printable remainder, that is finished
-    // by a separate ExactContactLayer, not by this grid layer. A gap remainder fed into this height would
+    // by a separate OrganicSupportOutputLayer, not by this grid layer. A gap remainder fed into this height would
     // reach Flow::with_height() and print a whole layer's material into it.
     layer_new.height = layer_new.print_z - layer_new.bottom_z;
     return layer_new;
