@@ -1152,6 +1152,22 @@ inline LayerIndex layer_idx_floor(const TreeSupportSettings &config, const doubl
     return config.layer_grid.idx_floor(z);
 }
 
+// Compatibility overloads for callers that still pass the slicing parameters. The layer grid is the
+// single source of truth for layer Zs (it holds the object's real, possibly varying, layer heights),
+// so these ignore the slicing parameters and delegate to the grid versions above; they must never
+// duplicate the equal-layer-height arithmetic of the old API.
+inline LayerIndex layer_idx_ceil(const SlicingParameters &slicing_params, const TreeSupportSettings &config, const double z)
+{
+    (void)slicing_params;
+    return layer_idx_ceil(config, z);
+}
+
+inline LayerIndex layer_idx_floor(const SlicingParameters &slicing_params, const TreeSupportSettings &config, const double z)
+{
+    (void)slicing_params;
+    return layer_idx_floor(config, z);
+}
+
 inline SupportGeneratorLayer& layer_initialize(
     SupportGeneratorLayer     &layer_new,
     const TreeSupportSettings &config, 
@@ -1192,6 +1208,31 @@ inline SupportGeneratorLayer& layer_allocate(
 {
     SupportGeneratorLayer &layer = layer_storage.allocate(layer_type);
     return layer_initialize(layer, config, layer_idx);
+}
+
+// Compatibility overloads for callers that still pass the slicing parameters: the grid layer Zs are
+// authoritative (the object's own Zs and heights are never rewritten), so the slicing parameters are
+// ignored and the call is forwarded to the grid versions above.
+inline SupportGeneratorLayer& layer_allocate_unguarded(
+    SupportGeneratorLayerStorage      &layer_storage,
+    SupporLayerType                    layer_type,
+    const SlicingParameters           &slicing_params,
+    const TreeSupportSettings         &config,
+    size_t                             layer_idx)
+{
+    (void)slicing_params;
+    return layer_allocate_unguarded(layer_storage, layer_type, config, layer_idx);
+}
+
+inline SupportGeneratorLayer& layer_allocate(
+    SupportGeneratorLayerStorage      &layer_storage,
+    SupporLayerType                    layer_type,
+    const SlicingParameters           &slicing_params,
+    const TreeSupportSettings         &config,
+    size_t                             layer_idx)
+{
+    (void)slicing_params;
+    return layer_allocate(layer_storage, layer_type, config, layer_idx);
 }
 
 // Adds top contact and interface areas to the support layers. add_roof() may be called from several threads,

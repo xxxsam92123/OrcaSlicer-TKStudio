@@ -4,6 +4,7 @@
 #include "DeviceCore/DevConfigUtil.h"
 #include "format.hpp"
 #include "libslic3r/Config.hpp"
+#include "libslic3r/MachineTopology.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/MaterialType.hpp"
@@ -831,6 +832,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     for (auto el : { "extra_perimeters_on_overhangs", "ensure_vertical_shell_thickness", "detect_thin_wall", "detect_overhang_wall",
         "seam_position", "staggered_inner_seams", "wall_sequence", "outer_wall_line_width" })
         toggle_field(el, have_perimeters, -1, wall_loops_reason);
+    toggle_line("first_layer_infill_first", config->opt_bool("is_infill_first"));
     for (auto el : { "inner_wall_speed", "outer_wall_speed", "small_perimeter_speed", "small_perimeter_threshold",
                      "inner_wall_volumetric_flow", "outer_wall_volumetric_flow" })
         toggle_field(el, have_perimeters, variant_index, wall_loops_reason);
@@ -988,9 +990,16 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     for (auto el : { "internal_solid_grid_cells_x", "internal_solid_grid_cells_y", "internal_solid_grid_angle_step" })
         toggle_line(el, internal_solid_grid);
 
-    const bool bridge_has_loops = is_centered_fill(config->opt_enum<InfillPattern>("bridge_pattern"));
-    toggle_line("bridge_fill_order", bridge_has_loops, -1, _L("Use the Contour Concentric or Spiral Inset external bridge pattern."));
-    toggle_line("bridge_global_fill", ! bridge_has_loops, -1, _L("Use the Rectilinear external bridge pattern."));
+    const InfillPattern bridge_pattern = config->opt_enum<InfillPattern>("bridge_pattern");
+    InfillPattern cantilever_pattern = config->opt_enum<InfillPattern>("cantilever_bridge_pattern");
+    if (bridge_pattern == ipAuto || cantilever_pattern == ipSame)
+        cantilever_pattern = bridge_pattern;
+    toggle_line("cantilever_bridge_pattern", bridge_pattern != ipAuto, -1, _L("Use an external bridge pattern other than Auto."));
+    toggle_line("bridge_fill_order", is_centered_fill(bridge_pattern) || is_centered_fill(cantilever_pattern), -1, _L("Use the Contour Concentric or Spiral Inset external bridge pattern."));
+    toggle_line("bridge_global_fill", bridge_pattern == ipAuto || bridge_pattern == ipRectilinear || cantilever_pattern == ipRectilinear, -1, _L("Use the Rectilinear or Auto external bridge pattern."));
+    auto can_be_wave = [](InfillPattern p) { return p == ipAuto || is_wave_pattern(p); };
+    toggle_line("wave_bridge_speed", can_be_wave(bridge_pattern) || can_be_wave(cantilever_pattern), variant_index, _L("Use the Auto, Wave or Wave Zig Zag pattern for external or cantilever bridges."));
+    toggle_line("thick_wave_bridges", can_be_wave(bridge_pattern) || can_be_wave(cantilever_pattern), -1, _L("Use the Auto, Wave or Wave Zig Zag pattern for external or cantilever bridges."));
 
     const wxString infill_or_shell_reason = _L("Use nonzero sparse infill density or top or bottom shell layers to edit this setting.");
     for (auto el : { "infill_direction", "sparse_infill_line_width", "gap_fill_target","filter_out_gap_fill","infill_wall_overlap",
@@ -1155,7 +1164,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     for (auto el : {"tree_support_branch_angle", "tree_support_branch_distance", "tree_support_branch_diameter", "tree_support_auto_brim", "tree_support_brim_width"})
         toggle_line(el, support_is_normal_tree, -1, _L("Enable tree supports and select a style other than Organic or Default to show this setting."));
     // settings specific to organic trees
-    for (auto el : {"tree_support_branch_angle_organic", "tree_support_branch_distance_organic", "tree_support_branch_diameter_organic", "tree_support_angle_slow", "tree_support_tip_diameter", "tree_support_top_rate", "tree_support_branch_diameter_angle"})
+    for (auto el : {"tree_support_branch_angle_organic", "tree_support_branch_distance_organic", "tree_support_branch_diameter_organic", "tree_support_angle_slow", "tree_support_tip_diameter", "tree_support_top_rate", "tree_support_branch_diameter_angle", "tree_support_channel_expansion", "tree_support_channel_expansion_max"})
         toggle_line(el, support_is_organic, -1, _L("Enable tree supports with the Organic or Default style to show this setting."));
     // ORCA: Independent support layer height is not compatible with organic tree supports. Their layer
     // grid is the object's own layers (raft included) and the top contact of an overhang is placed on
@@ -1166,6 +1175,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
 
     toggle_field("tree_support_brim_width", support_is_tree && !config->opt_bool("tree_support_auto_brim"), -1,
                  _L("Enable tree supports and turn off automatic brim width to edit the tree support brim width."));
+    toggle_field("tree_support_channel_expansion_max", support_is_organic && config->opt_bool("tree_support_channel_expansion"), -1,
+                 _L("Enable channel expansion to edit the channel expansion limit."));
     // tree support use max_bridge_length instead of bridge_no_support
     toggle_line("max_bridge_length", support_is_tree, -1, _L("Enable tree supports to show the maximum bridge length."));
     toggle_line("bridge_no_support", !support_is_tree, -1, _L("Tree supports use maximum bridge length instead of the bridge support setting."));
@@ -1294,6 +1305,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     const wxString cyclic_order_reason = _L("Select Cyclic tool change ordering to use this setting.");
     toggle_line("toolchange_cyclic_order", use_cyclic_ordering, -1, cyclic_order_reason);
     toggle_line("toolchange_cyclic_first_layer", use_cyclic_ordering, -1, cyclic_order_reason);
+    const std::vector<int> lane_toolheads = configured_lane_feeds(preset_bundle->printers.get_edited_preset().config);
+    const bool has_shared_toolhead = std::set<int>(lane_toolheads.begin(), lane_toolheads.end()).size() < lane_toolheads.size();
+    toggle_line("toolchange_cyclic_reduce_purge", use_cyclic_ordering && has_shared_toolhead, -1,
+                _L("Select Cyclic tool change ordering on a printer with a toolhead fed by several lanes to use this setting."));
 
     toggle_line("prime_volume",have_prime_tower && (!purge_in_primetower || !bSEMM), -1, _L("Enable the prime tower and either disable purging in the prime tower or disable single extruder multimaterial mode."));
     // Orca: the Type 1 tower takes the prime volume of each filament instead.
@@ -1311,7 +1326,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
 
     bool has_overhang_speed = config->opt_bool_nullable("enable_overhang_speed", variant_index);
     const wxString overhang_speed_reason = _L("Enable slowing down for overhangs to use this setting.");
-    for (auto el : {"overhang_0_4_speed", "overhang_1_4_speed", "overhang_2_4_speed", "overhang_3_4_speed", "overhang_4_4_speed"})
+    for (auto el : {"overhang_0_4_speed", "overhang_1_4_speed", "overhang_2_4_speed", "overhang_3_4_speed", "overhang_4_4_speed", "overhang_totally_speed"})
         toggle_line(el, has_overhang_speed, variant_index, overhang_speed_reason);
 
     toggle_line("slowdown_for_curled_perimeters", has_overhang_speed, variant_index, overhang_speed_reason);
@@ -1342,7 +1357,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
 
     bool have_arachne = config->opt_enum<PerimeterGeneratorType>("wall_generator") == PerimeterGeneratorType::Arachne;
     for (auto el : {"wall_transition_length", "wall_transition_filter_deviation", "wall_transition_angle", "min_feature_size", "min_length_factor",
-        "min_bead_width", "wall_distribution_count", "initial_layer_min_bead_width", "wall_maximum_resolution", "wall_maximum_deviation"})
+        "min_bead_width", "wall_distribution_count", "initial_layer_min_bead_width", "wall_maximum_resolution", "wall_maximum_deviation", "wall_sharp_inner_corners"})
         toggle_line(el, have_arachne, -1, _L("Select the Arachne wall generator to use this setting."));
     toggle_field("detect_thin_wall", !have_arachne, -1, _L("Thin wall detection is unavailable with the Arachne wall generator."));
 

@@ -17,9 +17,12 @@
 
 namespace libvgcode {
 
+// A custom G-code may be where the user swaps the filament by hand, so the color of the layer it is on is not
+// known. A pause print is only a hold: the G-code still names the filament printed after it, so the layer keeps
+// the filament colors it is sliced with.
 static bool is_colorprint_option(const PathVertex& v)
 {
-    return v.type == EMoveType::PausePrint || v.type == EMoveType::CustomGCode;
+    return v.type == EMoveType::CustomGCode;
 }
 
 static bool is_infill(const PathVertex& v)
@@ -72,10 +75,10 @@ void Layers::update(const PathVertex& vertex, uint32_t vertex_id)
     update_colorprint_options(vertex);
 }
 
-// A pause or custom G-code may be where the user swaps the filament by hand, so the color of the layer it is on is not
-// known. One with a tool change between the extrusions around it is part of that filament change (as ;PAUSE_PRINT in the
-// filament change G-code is), the colors after it are known and the layer keeps them. The processor stores such a pause
-// just before the next extrusion, so the tool change may come before or after it.
+// A custom G-code may be where the user swaps the filament by hand, so the color of the layer it is on is not
+// known. A custom G-code with a tool change between the extrusions around it belongs to that filament change, the
+// colors after it are known and the layer keeps them. The processor stores such a custom G-code just before the
+// next extrusion, so the tool change may come before or after it.
 void Layers::update_colorprint_options(const PathVertex& vertex)
 {
     if (vertex.type == EMoveType::ToolChange) {

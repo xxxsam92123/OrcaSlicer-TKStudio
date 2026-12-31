@@ -356,7 +356,8 @@ private:
     std::vector<PresetData>  names_and_types;
     //std::vector<std::pair<std::string, Preset::Type>>  names_and_types;
     // additional action buttons used in dialog
-    int m_buttons { ActionButtons::TRANSFER | ActionButtons::SAVE };
+    // Default only for the preset-switch constructor; the other constructors set m_buttons explicitly.
+    int m_buttons { ActionButtons::TRANSFER };
     // Set only by the preset-switch constructor; used to re-check a remembered Save choice.
     PresetCollection* m_dependent_presets { nullptr };
 

@@ -309,6 +309,8 @@ void ExtrusionLoop::split_at(const Point &point, bool prefer_non_overhang, const
     // are fresh paths, so the key is handed over explicitly and both halves keep it. A consumer
     // still refuses any half it cannot certify against the recorded native footprint.
     p1.bridge_source_key = p2.bridge_source_key = path.bridge_source_key;
+    // Both halves stay as overhanging as the path, which GCode marks before the seam splits the loop.
+    p1.overhang_degree = p2.overhang_degree = path.overhang_degree;
     path.polyline.split_at(p, &p1.polyline, &p2.polyline);
 
     if (this->paths.size() == 1) {

@@ -12,6 +12,7 @@
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include <cstddef>
+#include <cstdlib>
 #include "libslic3r/libslic3r.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -19,6 +20,7 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
@@ -34,6 +36,9 @@
 #include "libslic3r/Support/TreeSupport3D.hpp"
 #include "libslic3r/Support/TreeSupportContact.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Preset.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Polygon.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Support/TreeSupportCommon.hpp"
 #include "libslic3r/Support/SupportParameters.hpp"
@@ -64,9 +69,11 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "libslic3r/PrintBase.hpp"
+#include "libslic3r/Support/TreeModelVolumes.hpp"
 
 using namespace Slic3r::Test;
 using namespace Slic3r;
+using Catch::Matchers::WithinAbs;
 
 namespace {
 
@@ -446,6 +453,230 @@ std::optional<double> face_above(const TriangleMesh &mesh, const double x, const
             face = facet_z;
     }
     return face;
+}
+
+// A blind pocket like the one the feature targets: a 7 x 10 x 20 mm slot (x 14.5..21.5, y 9..19,
+// z 2..22) closed by walls and a roof, with its one overhang at the slot ceiling. Placed with its
+// origin at (20, 20) so the whole print sits in positive bed coordinates. Each part overlaps the
+// one it joins by 0.05 mm rather than touching it; a coplanar join slices ambiguously.
+TriangleMesh narrow_pocket_mesh()
+{
+    const float ox = 20.f, oy = 20.f;
+    TriangleMesh base      = make_cube(36, 28, 2);
+    TriangleMesh left      = make_cube(10.5, 28, 20.1); // x 4..14.5, z 1.95..22.05
+    TriangleMesh right     = make_cube(10.5, 28, 20.1); // x 21.5..32
+    TriangleMesh roof      = make_cube(28, 28, 3);      // x 4..32, z 22..25
+    TriangleMesh front_end = make_cube(7, 9, 20.1);     // x 14.5..21.5, y 0..9
+    TriangleMesh back_end  = make_cube(7, 9, 20.1);     // x 14.5..21.5, y 19..28
+    base.translate(ox, oy, 0.f);
+    left.translate(ox + 4.f, oy, 1.95f);
+    right.translate(ox + 21.5f, oy, 1.95f);
+    roof.translate(ox + 4.f, oy, 22.f);
+    front_end.translate(ox + 14.5f, oy, 1.95f);
+    back_end.translate(ox + 14.5f, oy + 19.f, 1.95f);
+    TriangleMesh mesh = base;
+    mesh.merge(left);
+    mesh.merge(right);
+    mesh.merge(roof);
+    mesh.merge(front_end);
+    mesh.merge(back_end);
+    return mesh;
+}
+
+// Organic tree support config matched to the pocket fixture. `expansion` -1 leaves the new keys
+// unset (defaults), 0 disables the expansion, 1 enables it.
+DynamicPrintConfig narrow_pocket_config(int expansion, double max_extra = 2.0)
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "printable_area",                    "0x0,120x0,120x100,0x100" },
+        { "enable_support",                    1 },
+        { "support_type",                      "tree(auto)" },
+        { "support_style",                     "organic" },
+        { "support_threshold_angle",           35 },
+        { "support_on_build_plate_only",       0 },
+        { "raft_layers",                       0 },
+        { "layer_height",                      0.2 },
+        { "initial_layer_print_height",        0.2 },
+        { "support_object_xy_distance",        0.2 },
+        { "support_top_z_distance",            0.2 },
+        { "support_bottom_z_distance",         0.2 },
+        { "support_line_width",                0.42 },
+        { "outer_wall_line_width",             0.42 },
+        { "tree_support_branch_diameter_organic", 4.0 },
+        { "tree_support_branch_diameter_angle",   8.0 },
+        { "tree_support_wall_count",           2 },
+    });
+    if (expansion >= 0)
+        config.set_deserialize_strict({
+            { "tree_support_channel_expansion",     expansion },
+            { "tree_support_channel_expansion_max", max_extra },
+        });
+    return config;
+}
+
+void slice_narrow_pocket(const TriangleMesh &mesh, int expansion, Slic3r::Print &print, double max_extra = 2.0)
+{
+    Slic3r::Model model;
+    Slic3r::Test::init_print(std::vector<TriangleMesh>{ mesh }, print, model, narrow_pocket_config(expansion, max_extra), nullptr, false);
+    print.process();
+}
+
+void slice_with_config(const TriangleMesh &mesh, const DynamicPrintConfig &config, Slic3r::Print &print)
+{
+    Slic3r::Model model;
+    Slic3r::Test::init_print(std::vector<TriangleMesh>{ mesh }, print, model, config, nullptr, false);
+    print.process();
+}
+
+// Two blind pockets side by side whose ceilings sit at different heights: the left pocket ceiling is
+// at z=22, the right one at z=12, so the left branch keeps growing through the right pocket's roof
+// band at mid height. Placed with origin (20, 20) like the single pocket fixture.
+TriangleMesh staggered_pockets_mesh()
+{
+    const float ox = 20.f, oy = 20.f;
+    TriangleMesh mesh = make_cube(65, 28, 2);
+    auto add_pocket = [&mesh](float dx, float depth) {
+        const float wall_h = depth + 0.1f; // walls reach 0.05 into the roof and base
+        TriangleMesh left      = make_cube(10.5f, 28, wall_h);
+        TriangleMesh right     = make_cube(10.5f, 28, wall_h);
+        TriangleMesh roof      = make_cube(28, 28, 3);
+        TriangleMesh front_end = make_cube(7, 9, wall_h);
+        TriangleMesh back_end  = make_cube(7, 9, wall_h);
+        const float z0 = 1.95f;
+        left.translate(dx + 4.f, 0.f, z0);
+        right.translate(dx + 21.5f, 0.f, z0);
+        roof.translate(dx + 4.f, 0.f, 2.f + depth);
+        front_end.translate(dx + 14.5f, 0.f, z0);
+        back_end.translate(dx + 14.5f, 19.f, z0);
+        mesh.merge(left);
+        mesh.merge(right);
+        mesh.merge(roof);
+        mesh.merge(front_end);
+        mesh.merge(back_end);
+    };
+    add_pocket(0.f, 20.f);   // pocket x 14.5..21.5, z 2..22
+    add_pocket(29.f, 10.f);  // pocket x 43.5..50.5, z 2..12
+    mesh.translate(ox, oy, 0.f);
+    return mesh;
+}
+
+double test_scaled_mm2() { return sqr(double(scale_(1.))); }
+
+Polygon scaled_rect(double x0, double y0, double x1, double y1)
+{
+    Polygon polygon;
+    polygon.points = { Point::new_scale(x0, y0), Point::new_scale(x1, y0),
+                       Point::new_scale(x1, y1), Point::new_scale(x0, y1) };
+    return polygon;
+}
+
+// One support layer's covered geometry and extrusion target points in model coordinates.
+struct SupportShape {
+    double   print_z;
+    double   area;
+    double   width_x;
+    double   min_x, max_x, min_y, max_y;
+    Polygons covered;
+    Points   points;
+};
+
+void translate_polygons(Polygons &polygons, const Point &shift)
+{
+    if (shift.x() == 0 && shift.y() == 0)
+        return;
+    for (Polygon &polygon : polygons)
+        for (Point &point : polygon.points)
+            point += shift;
+}
+
+void translate_points(Points &points, const Point &shift)
+{
+    if (shift.x() == 0 && shift.y() == 0)
+        return;
+    for (Point &point : points)
+        point += shift;
+}
+
+// Support sections of layers with z_lo <= print_z <= z_hi, ascending by print_z.
+std::vector<SupportShape> support_shapes(const Slic3r::Print &print, double z_lo, double z_hi)
+{
+    const PrintObject *object = print.objects().front();
+    const Point shift = object->instances().front().shift;
+    std::vector<SupportShape> shapes;
+    for (const SupportLayer *layer : object->support_layers()) {
+        if (layer->print_z < z_lo || layer->print_z > z_hi)
+            continue;
+        Polygons covered = layer->support_fills.polygons_covered_by_width(0.f);
+        Points points;
+        layer->support_fills.collect_points(points);
+        if (covered.empty() || points.empty())
+            continue;
+        translate_polygons(covered, shift);
+        translate_points(points, shift);
+        const ExPolygons merged = union_ex(covered);
+        const BoundingBox box   = get_extents(points);
+        shapes.push_back({ layer->print_z, area(merged) / test_scaled_mm2(),
+                           unscale<double>(box.max.x() - box.min.x()),
+                           unscale<double>(box.min.x()), unscale<double>(box.max.x()),
+                           unscale<double>(box.min.y()), unscale<double>(box.max.y()),
+                           std::move(covered), std::move(points) });
+    }
+    return shapes;
+}
+
+double median(std::vector<double> values)
+{
+    std::sort(values.begin(), values.end());
+    const size_t n = values.size();
+    return n % 2 == 1 ? values[n / 2] : 0.5 * (values[n / 2 - 1] + values[n / 2]);
+}
+
+std::vector<std::pair<double, Points>> interface_points_by_layer(const Slic3r::Print &print)
+{
+    const PrintObject *object = print.objects().front();
+    const Point shift = object->instances().front().shift;
+    std::vector<std::pair<double, Points>> layers;
+    for (const SupportLayer *layer : object->support_layers()) {
+        Points points;
+        const ExtrusionEntityCollection flat = layer->support_fills.flatten();
+        for (const ExtrusionEntity *entity : flat.entities) {
+            if (entity->role() == ExtrusionRole::erSupportMaterialInterface)
+                entity->collect_points(points);
+        }
+        if (points.empty())
+            continue;
+        for (Point &point : points)
+            point += shift;
+        layers.emplace_back(layer->print_z, std::move(points));
+    }
+    return layers;
+}
+
+std::vector<std::pair<double, double>> interface_length_by_layer(const Slic3r::Print &print)
+{
+    std::vector<std::pair<double, double>> layers;
+    for (const SupportLayer *layer : print.objects().front()->support_layers()) {
+        double length = 0.;
+        const ExtrusionEntityCollection flat = layer->support_fills.flatten();
+        for (const ExtrusionEntity *entity : flat.entities)
+            if (entity->role() == ExtrusionRole::erSupportMaterialInterface)
+                length += entity->length();
+        if (length > 0.)
+            layers.emplace_back(layer->print_z, unscale<double>(length));
+    }
+    return layers;
+}
+
+double support_extrusion_length(const Slic3r::Print &print)
+{
+    double length = 0.;
+    for (const SupportLayer *layer : print.objects().front()->support_layers()) {
+        const ExtrusionEntityCollection flat = layer->support_fills.flatten();
+        for (const ExtrusionEntity *entity : flat.entities)
+            length += entity->length();
+    }
+    return unscale<double>(length);
 }
 
 } // namespace
@@ -3557,6 +3788,20 @@ TEST_CASE("An exact contact layer inside another support layer's slab does not t
     CHECK(reduced_total == 0);
 }
 
+TEST_CASE("Collision areas of tree support stay in place when higher layers are calculated", "[TreeSupport][Regression]")
+{
+    Slic3r::Print print;
+    slice_with_tree_support(Slic3r::Test::cube(20), print, "organic"); // 100 layers
+    const std::vector<Vec2d> bed = { { 0., 0. }, { 200., 0. }, { 200., 200. }, { 0., 200. } };
+    const BuildVolume        build_volume{ bed, 200., {}, {} };
+    const TreeSupport3D::TreeModelVolumes volumes{ *print.objects().front(), build_volume, scaled<coord_t>(1.), scaled<coord_t>(0.5), 0 };
+
+    const Polygons *low = &volumes.getCollision(0, 10, true);
+    REQUIRE(! low->empty());
+    REQUIRE(! volumes.getCollision(0, 90, true).empty());
+    CHECK(&volumes.getCollision(0, 10, true) == low);
+}
+
 // Branches landing on the lower plate get the bottom gap and then every bottom interface layer asked for. The contact
 // search stops at the gap and interface height below each layer, so it must still reach the plate from the highest
 // interface layer, and the layers above must not get an interface.
@@ -3733,4 +3978,357 @@ TEST_CASE("Hybrid tree support first layer expansion stays on the bed", "[TreeSu
     // Without the expansion the support stops near the ledge's edge at 54 mm, so this shows the expansion ran.
     REQUIRE(max_x > 55.);
     CHECK(max_x <= bed_max_x);
+}
+
+// The narrow pocket fixture's walls in model coordinates (mesh shifted to 20, 20).
+namespace {
+constexpr double kPocketX0 = 34.5, kPocketX1 = 41.5; // 7 mm wide
+constexpr double kPocketY0 = 29.0, kPocketY1 = 39.0; // 10 mm long
+constexpr double kClearance = 0.2;
+constexpr double kHalfLineWidth = 0.21; // support line width 0.42
+} // namespace
+
+TEST_CASE("Channel expansion options default off and stay out of the G-code config block", "[TreeSupport]")
+{
+    const DynamicPrintConfig defaults = DynamicPrintConfig::full_print_config();
+    REQUIRE(defaults.has("tree_support_channel_expansion"));
+    REQUIRE(defaults.has("tree_support_channel_expansion_max"));
+    CHECK_FALSE(defaults.opt_bool("tree_support_channel_expansion"));
+    CHECK_THAT(defaults.opt_float("tree_support_channel_expansion_max"), WithinAbs(2.0, 1e-9));
+
+    const std::vector<std::string> &print_options = Preset::print_options();
+    CHECK(std::find(print_options.begin(), print_options.end(), "tree_support_channel_expansion") != print_options.end());
+    CHECK(std::find(print_options.begin(), print_options.end(), "tree_support_channel_expansion_max") != print_options.end());
+
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    const std::string gcode_default = Slic3r::Test::slice({ mesh }, narrow_pocket_config(-1));
+    const std::string gcode_off     = Slic3r::Test::slice({ mesh }, narrow_pocket_config(0));
+    REQUIRE(!gcode_default.empty());
+    CHECK(gcode_default.find("tree_support_channel_expansion") == std::string::npos);
+    CHECK(gcode_off == gcode_default);
+
+    const std::string gcode_on = Slic3r::Test::slice({ mesh }, narrow_pocket_config(1));
+    CHECK(gcode_on.find("; tree_support_channel_expansion = 1") != std::string::npos);
+    CHECK(gcode_on.find("; tree_support_channel_expansion_max = 2") != std::string::npos);
+}
+
+TEST_CASE("Channel expansion widens the trunk inside a narrow pocket", "[TreeSupport]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    Slic3r::Print off, on;
+    slice_narrow_pocket(mesh, 0, off);
+    slice_narrow_pocket(mesh, 1, on);
+
+    const std::vector<SupportShape> off_shapes = support_shapes(off, 6., 14.);
+    const std::vector<SupportShape> on_shapes  = support_shapes(on, 6., 14.);
+    REQUIRE(off_shapes.size() > 20);
+    REQUIRE(on_shapes.size() == off_shapes.size());
+
+    std::vector<double> off_widths, on_widths, ratios;
+    for (size_t i = 0; i < off_shapes.size(); ++i) {
+        CAPTURE(off_shapes[i].print_z);
+        CHECK_THAT(on_shapes[i].print_z, WithinAbs(off_shapes[i].print_z, 1e-6));
+        off_widths.push_back(off_shapes[i].width_x);
+        on_widths.push_back(on_shapes[i].width_x);
+        ratios.push_back(on_shapes[i].area / off_shapes[i].area);
+    }
+    const double off_median = median(off_widths);
+    const double on_median  = median(on_widths);
+    CAPTURE(off_median, on_median);
+    CHECK(off_median >= 4.3);
+    CHECK(off_median <= 5.2);
+    CHECK(on_median >= off_median + 0.4);
+    CHECK(on_median <= 6.6);
+    CHECK(median(ratios) >= 1.25);
+
+    const double max_extra = 2.0; // tree_support_channel_expansion_max in narrow_pocket_config()
+    for (size_t i = 0; i < off_shapes.size(); ++i) {
+        const SupportShape &shape = on_shapes[i];
+        CAPTURE(shape.print_z);
+        // The extrusion center line keeps at least half a line width plus the XY clearance to a wall.
+        CHECK(shape.min_x >= kPocketX0 + kClearance + kHalfLineWidth - 0.05);
+        CHECK(shape.max_x <= kPocketX1 - kClearance - kHalfLineWidth + 0.05);
+        CHECK(shape.min_y >= kPocketY0 + kClearance + kHalfLineWidth - 0.05);
+        CHECK(shape.max_y <= kPocketY1 - kClearance - kHalfLineWidth + 0.05);
+        // No new detached island: every component is solid support from the outer wall loop plus the
+        // inner wall loop of the two-wall trunk, and each component stays within the expansion cap
+        // of the baseline section.
+        const ExPolygons on_components = union_ex(shape.covered);
+        CHECK(on_components.size() <= 2);
+        const ExPolygons near_baseline = offset_ex(off_shapes[i].covered, float(scale_(max_extra + 0.5)), jtRound, 1.0);
+        for (const ExPolygon &component : on_components)
+            CHECK(!intersection_ex(ExPolygons{ component }, near_baseline).empty());
+    }
+}
+
+TEST_CASE("Expansion ramps in and obeys the per-layer slope limit", "[TreeSupport]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    Slic3r::Print off, on;
+    slice_narrow_pocket(mesh, 0, off);
+    slice_narrow_pocket(mesh, 1, on);
+
+    // Cover the pocket floor ramp and the stable trunk; the branch splits near the ceiling and
+    // those layers are covered by the contact test.
+    const std::vector<SupportShape> off_shapes = support_shapes(off, 2., 14.85);
+    const std::vector<SupportShape> on_shapes  = support_shapes(on, 2., 14.85);
+    REQUIRE(off_shapes.size() > 50);
+    REQUIRE(on_shapes.size() == off_shapes.size());
+    const double step    = 0.2; // layer height at 45 degrees
+    const double allowed = step + 0.05;
+    for (size_t i = 1; i < on_shapes.size(); ++i) {
+        const SupportShape &previous_on = on_shapes[i - 1];
+        const SupportShape &current_on  = on_shapes[i];
+        CAPTURE(previous_on.print_z, current_on.print_z);
+        // No missing support layers: consecutive sections are one layer height apart.
+        CHECK_THAT(current_on.print_z - previous_on.print_z, WithinAbs(0.2, 1e-6));
+        // The section ramps in from the floor: it grows every layer by at most one step per side
+        // (2 * 0.2 mm) and never shrinks.
+        CHECK(current_on.width_x - previous_on.width_x <= 2. * step + 0.05);
+        CHECK(current_on.width_x >= previous_on.width_x - 0.02);
+        if (current_on.print_z < 4.35 || current_on.print_z > 14.85)
+            continue;
+        // In the stable trunk, added support (everything beyond the baseline section) stays within
+        // one slope step of the previous layer's support. The baseline's own profile changes are
+        // allowed for.
+        const ExPolygons allowed_region = union_ex(union_ex(off_shapes[i].covered),
+            offset_ex(previous_on.covered, float(scale_(allowed)), jtRound, 1.0));
+        const ExPolygons outside        = diff_ex(current_on.covered, allowed_region);
+        CHECK_THAT(area(outside) / test_scaled_mm2(), WithinAbs(0., 0.1));
+    }
+    // The ramp actually happened: the first section is at baseline width and the trunk reached the
+    // expanded width a few layers above the pocket floor.
+    CHECK_THAT(on_shapes.front().width_x, WithinAbs(off_shapes.front().width_x, 0.2));
+    CHECK(on_shapes.front().width_x < 6.0);
+    CHECK(on_shapes.back().width_x >= off_shapes.back().width_x + 0.4);
+}
+
+TEST_CASE("Top and bottom contacts are unchanged by channel expansion", "[TreeSupport]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    Slic3r::Print off, on;
+    slice_narrow_pocket(mesh, 0, off);
+    slice_narrow_pocket(mesh, 1, on);
+
+    const std::vector<std::pair<double, Points>> off_layers = interface_points_by_layer(off);
+    const std::vector<std::pair<double, Points>> on_layers  = interface_points_by_layer(on);
+    REQUIRE(!off_layers.empty());
+    REQUIRE(on_layers.size() == off_layers.size());
+    for (size_t i = 0; i < off_layers.size(); ++i) {
+        CAPTURE(off_layers[i].first);
+        CHECK_THAT(on_layers[i].first, WithinAbs(off_layers[i].first, 1e-6));
+        REQUIRE(on_layers[i].second.size() == off_layers[i].second.size());
+        CHECK(first_difference(off_layers[i].second, on_layers[i].second) == off_layers[i].second.size());
+    }
+}
+
+TEST_CASE("Channel expansion keeps organic tree walls and bounded material growth", "[TreeSupport]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    Slic3r::Print off, on;
+    slice_narrow_pocket(mesh, 0, off);
+    slice_narrow_pocket(mesh, 1, on);
+
+    auto roles = [](const Slic3r::Print &print) {
+        std::vector<int> result;
+        for (const SupportLayer *layer : print.objects().front()->support_layers()) {
+            const ExtrusionEntityCollection flat = layer->support_fills.flatten();
+            for (const ExtrusionEntity *entity : flat.entities) {
+                const int role = int(entity->role());
+                if (std::find(result.begin(), result.end(), role) == result.end())
+                    result.push_back(role);
+            }
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    const std::vector<int> off_roles = roles(off);
+    const std::vector<int> on_roles  = roles(on);
+    CHECK(on_roles == off_roles);
+    // Organic support only emits support material walls and interface/contact paths, never infill.
+    CHECK(std::find(off_roles.begin(), off_roles.end(), int(ExtrusionRole::erSupportMaterial)) != off_roles.end());
+    for (const int role : on_roles)
+        CHECK((role == int(ExtrusionRole::erSupportMaterial) || role == int(ExtrusionRole::erSupportMaterialInterface)));
+
+    const double off_length = support_extrusion_length(off);
+    const double on_length  = support_extrusion_length(on);
+    CAPTURE(off_length, on_length);
+    REQUIRE(off_length > 0.);
+    // The trunk fills the 6.6 mm wide, 10 mm long free pocket up to the 2 mm cap on each side, so
+    // both wall loops get roughly twice as long; a detached or runaway fill would exceed that.
+    CHECK(on_length >= off_length * 1.2);
+    CHECK(on_length <= off_length * 2.5);
+}
+
+TEST_CASE("Changing either channel expansion option invalidates the support step", "[TreeSupport][Regression]")
+{
+    const std::string key = GENERATE("tree_support_channel_expansion", "tree_support_channel_expansion_max");
+    CAPTURE(key);
+    // init_print turns gcode_comments on in its own copy, so the re-applied config matches it there.
+    DynamicPrintConfig config = narrow_pocket_config(0);
+    config.set_deserialize_strict("gcode_comments", "1");
+    Slic3r::Print print;
+    Slic3r::Model model;
+    Slic3r::Test::init_print(std::vector<TriangleMesh>{ narrow_pocket_mesh() }, print, model, config);
+    print.process();
+    REQUIRE(print.objects().front()->is_step_done(posSupportMaterial));
+
+    // Applying the unchanged config keeps the finished support step.
+    print.apply(model, config);
+    CHECK(print.objects().front()->is_step_done(posSupportMaterial));
+
+    // Moving either option away from its current value reruns the support step.
+    if (key == "tree_support_channel_expansion")
+        config.set_deserialize_strict(key, "1");
+    else
+        config.set_deserialize_strict(key, "1.5");
+    print.apply(model, config);
+    CHECK_FALSE(print.objects().front()->is_step_done(posSupportMaterial));
+}
+
+TEST_CASE("A zero channel expansion cap leaves support unchanged while the config block still records both options", "[TreeSupport][Regression]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    Slic3r::Print off, capped;
+    slice_narrow_pocket(mesh, 0, off);
+    // The switch is on, but a per-side cap of 0 leaves no room to grow.
+    slice_narrow_pocket(mesh, 1, capped, 0.0);
+
+    const Points off_points    = support_points(off);
+    const Points capped_points = support_points(capped);
+    REQUIRE(off_points.size() > 1000);
+    REQUIRE(capped_points.size() == off_points.size());
+    CHECK(first_difference(off_points, capped_points) == off_points.size());
+    CHECK_THAT(support_extrusion_length(capped), WithinAbs(support_extrusion_length(off), 1e-6));
+
+    const std::string gcode = Slic3r::Test::gcode(capped);
+    CHECK(gcode.find("; tree_support_channel_expansion = 1") != std::string::npos);
+    CHECK(gcode.find("; tree_support_channel_expansion_max = 0") != std::string::npos);
+}
+
+TEST_CASE("Channel expansion keeps every interface layer identical and every layer within one slope step", "[TreeSupport][Regression]")
+{
+    const TriangleMesh mesh = narrow_pocket_mesh();
+    // Cover both the top contact roof band and the bottom contact band above the gap.
+    DynamicPrintConfig off_config = narrow_pocket_config(0);
+    DynamicPrintConfig on_config  = narrow_pocket_config(1);
+    off_config.set_deserialize_strict("support_interface_bottom_layers", "2");
+    on_config.set_deserialize_strict("support_interface_bottom_layers", "2");
+    Slic3r::Print off, on;
+    slice_with_config(mesh, off_config, off);
+    slice_with_config(mesh, on_config, on);
+
+    // Every Support interface extrusion length is identical layer by layer, on both the top and
+    // the bottom contact side.
+    const std::vector<std::pair<double, double>> off_interfaces = interface_length_by_layer(off);
+    const std::vector<std::pair<double, double>> on_interfaces  = interface_length_by_layer(on);
+    REQUIRE(off_interfaces.size() >= 5);
+    REQUIRE(on_interfaces.size() == off_interfaces.size());
+    for (size_t i = 0; i < off_interfaces.size(); ++i) {
+        CAPTURE(off_interfaces[i].first);
+        CHECK_THAT(on_interfaces[i].first, WithinAbs(off_interfaces[i].first, 1e-6));
+        CHECK(std::abs(on_interfaces[i].second - off_interfaces[i].second) <=
+              1e-6 * std::max(1., std::abs(off_interfaces[i].second)));
+    }
+
+    // All support layers of the pocket, through the roof band at its ceiling.
+    const std::vector<SupportShape> off_shapes = support_shapes(off, 0., 100.);
+    const std::vector<SupportShape> on_shapes  = support_shapes(on, 0., 100.);
+    REQUIRE(off_shapes.size() > 90);
+    REQUIRE(on_shapes.size() == off_shapes.size());
+    for (size_t i = 0; i < on_shapes.size(); ++i) {
+        CAPTURE(on_shapes[i].print_z);
+        CHECK_THAT(off_shapes[i].print_z, WithinAbs(on_shapes[i].print_z, 1e-6));
+    }
+
+    // Every layer's full geometry stays within one 45 degree slip step of the previous layer's
+    // printed support, on top of the baseline section of the current layer. Covers all layers
+    // including the roof band and the pocket floor ramp.
+    const double step    = 0.2;
+    const double allowed = step + 0.05;
+    for (size_t i = 1; i < on_shapes.size(); ++i) {
+        CAPTURE(on_shapes[i - 1].print_z, on_shapes[i].print_z);
+        CHECK_THAT(on_shapes[i].print_z - on_shapes[i - 1].print_z, WithinAbs(step, 1e-6));
+        const ExPolygons allowed_region = union_ex(union_ex(off_shapes[i].covered),
+            offset_ex(on_shapes[i - 1].covered, float(scale_(allowed)), jtRound, 1.0));
+        const ExPolygons outside        = diff_ex(on_shapes[i].covered, allowed_region);
+        CHECK_THAT(area(outside) / test_scaled_mm2(), WithinAbs(0., 0.1));
+    }
+
+    // The trunk still widened; only the interface regions were held back.
+    const std::vector<SupportShape> off_trunk = support_shapes(off, 6., 14.);
+    const std::vector<SupportShape> on_trunk  = support_shapes(on, 6., 14.);
+    REQUIRE(on_trunk.size() == off_trunk.size());
+    std::vector<double> ratios;
+    for (size_t i = 0; i < off_trunk.size(); ++i)
+        ratios.push_back(on_trunk[i].area / off_trunk[i].area);
+    CHECK(median(ratios) >= 1.25);
+}
+
+TEST_CASE("A mid-height roof band does not freeze another branch crossing that height", "[TreeSupport][Regression]")
+{
+    const TriangleMesh mesh = staggered_pockets_mesh();
+    DynamicPrintConfig off_config = narrow_pocket_config(0);
+    DynamicPrintConfig on_config  = narrow_pocket_config(1);
+    off_config.set_deserialize_strict("support_interface_bottom_layers", "2");
+    on_config.set_deserialize_strict("support_interface_bottom_layers", "2");
+    Slic3r::Print off, on;
+    slice_with_config(mesh, off_config, off);
+    slice_with_config(mesh, on_config, on);
+
+    const std::vector<std::pair<double, double>> off_interfaces = interface_length_by_layer(off);
+    const std::vector<std::pair<double, double>> on_interfaces  = interface_length_by_layer(on);
+    REQUIRE(!off_interfaces.empty());
+    REQUIRE(on_interfaces.size() == off_interfaces.size());
+    for (size_t i = 0; i < off_interfaces.size(); ++i) {
+        CAPTURE(off_interfaces[i].first);
+        CHECK_THAT(on_interfaces[i].first, WithinAbs(off_interfaces[i].first, 1e-6));
+        CHECK(std::abs(on_interfaces[i].second - off_interfaces[i].second) <=
+              1e-6 * std::max(1., std::abs(off_interfaces[i].second)));
+    }
+
+    // Left pocket branch only: the right pocket's roof band sits at mid height (z 11.4..11.8)
+    // while the left branch continues up to its own ceiling at z=22.
+    const double split_x = 52.5; // between the two pocket bodies in model coordinates
+    auto left_branch = [split_x](const Slic3r::Print &print, double z_lo, double z_hi) {
+        const Polygon clip_box = scaled_rect(0., 0., split_x, 100.);
+        std::vector<SupportShape> shapes;
+        for (SupportShape &shape : support_shapes(print, z_lo, z_hi)) {
+            const Polygons clipped = intersection(shape.covered, Polygons{ clip_box });
+            if (clipped.empty())
+                continue;
+            const BoundingBox box = get_extents(clipped);
+            shape.width_x = unscale<double>(box.max.x() - box.min.x());
+            shape.covered = clipped;
+            shapes.push_back(std::move(shape));
+        }
+        return shapes;
+    };
+    const std::vector<SupportShape> off_left = left_branch(off, 10., 14.);
+    const std::vector<SupportShape> on_left  = left_branch(on, 10., 14.);
+    REQUIRE(off_left.size() > 12);
+    REQUIRE(on_left.size() == off_left.size());
+
+    const double allowed = 0.2 + 0.05;
+    for (size_t i = 0; i < on_left.size(); ++i) {
+        CAPTURE(on_left[i].print_z);
+        CHECK_THAT(on_left[i].print_z, WithinAbs(off_left[i].print_z, 1e-6));
+        // The crossing branch stays widened through the other pocket's roof band, including the
+        // band layers themselves, instead of dropping back to the baseline section.
+        CHECK(on_left[i].width_x >= off_left[i].width_x + 0.4);
+        if (i > 0) {
+            CAPTURE(on_left[i - 1].print_z);
+            CHECK(on_left[i].width_x >= on_left[i - 1].width_x - 0.02);
+            const ExPolygons allowed_region = union_ex(union_ex(off_left[i].covered),
+                offset_ex(on_left[i - 1].covered, float(scale_(allowed)), jtRound, 1.0));
+            const ExPolygons outside        = diff_ex(on_left[i].covered, allowed_region);
+            CHECK_THAT(area(outside) / test_scaled_mm2(), WithinAbs(0., 0.1));
+        }
+    }
+    // Confirm the window really covers the right pocket's roof interface layers.
+    bool saw_mid_roof = false;
+    for (const auto &interface_layer : off_interfaces)
+        if (interface_layer.first > 11. && interface_layer.first < 12.5)
+            saw_mid_roof = true;
+    CHECK(saw_mid_roof);
 }

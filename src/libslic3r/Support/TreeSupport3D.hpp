@@ -10,6 +10,7 @@
 #define slic3r_TreeSupport_hpp
 
 #include "libslic3r/Polygon.hpp"
+#include "libslic3r/ExPolygon.hpp"
 #include "SupportLayer.hpp"
 #include "TreeModelVolumes.hpp"
 #include "TreeSupportCommon.hpp"
@@ -325,6 +326,74 @@ using SupportElements = std::deque<SupportElement>;
     return support_element_collision_radius(settings, elem.state);
 }
 
+/// @brief Split polygons into connected components and keep only the components that contain axis_pos.
+/// @param polygons Polygons in scaled coordinates, e.g. a clipped branch slice (contours and holes).
+/// @param axis_pos Branch axis position in the same scaled coordinates.
+/// @return The kept components, or polygons unchanged when no component contains axis_pos (fallback:
+///         the axis may fall outside the slice, e.g. on thin branches whose mid-layer section is offset
+///         from the node on top of the layer) or when all components contain it.
+Polygons keep_components_containing_point(const Polygons &polygons, const Point &axis_pos);
+
+/// @brief Merge the slope limited growth with the layer sections, drop growth disconnected from
+///        any section and fill voids that the growth itself bridges, but only where the void is
+///        inside the 45 degree allowance of the previous layer's printed support.
+/// @param total        Union of @param base and @param growth (may contain enclosed voids).
+/// @param base         Layer sections; one vertex per component probes the components to keep.
+/// @param growth       Added growth candidates that survived the slope limit.
+/// @param free_space   Free space of the layer; a void reaching outside of it is a model obstacle.
+/// @param non_fillable Protected interface regions / contacts where voids must stay open.
+/// @param allowed      Offset(previous layer's printed support, max_step) clipped to this layer's
+///                     growth neighborhood; a void is filled only when it lies completely inside.
+/// @param added_out    Added geometry that is printed and that the next layer may ramp from.
+/// @return The merged sections. Never drops a component of @param base.
+ExPolygons merge_added_growth(const ExPolygons &total,
+                              const ExPolygons &base,
+                              const ExPolygons &growth,
+                              const Polygons   &free_space,
+                              const Polygons   &non_fillable,
+                              const Polygons   &allowed,
+                              ExPolygons       &added_out);
+
+/// @brief Close narrow bays of a layer that actually grew, without changing the protected regions.
+/// @param base              Smoothed layer sections of a grown layer (before subtracting contacts).
+/// @param non_fillable      Protected regions and contact polygons where closing must not add area.
+/// @param allowed           Optional 45 degree allowance from the previous layer's printed support;
+///                          when not empty the closing additions are clipped to it.
+/// @param closing_distance  Closing radius (0.5 * support line width), scaled coordinates.
+/// @return base plus the part of closing(base) that lies outside @param non_fillable (and inside
+///         @param allowed when given). The baseline is always kept (never smaller than base).
+Polygons close_grown_sections(const Polygons &base,
+                              const Polygons &non_fillable,
+                              const Polygons &allowed,
+                              float           closing_distance);
+
+/// @brief Expand branch sections inside the free space of their layer, capped by max_extra.
+/// @param slices Branch sections of one layer in scaled coordinates (already clipped to the clearance).
+/// @param free_space Areas the support may occupy on this layer (model + clearance already removed),
+///                   scaled coordinates. Disconnected components are treated in isolation.
+/// @param wall_band The part of free_space within max_extra of a forbidden boundary; growth is only
+///                  kept where it touches a wall so an open cavity is not filled with a halo.
+/// @param max_extra Maximum distance a new point may be from the original sections, scaled coordinates.
+/// @return Slices plus the allowed growth. Never smaller than the input slices; if nothing grows, the
+///         input sections are returned unchanged.
+Polygons expand_slices_in_free_space(const Polygons &slices,
+                                     const Polygons &free_space,
+                                     const Polygons &wall_band,
+                                     coord_t        max_extra);
+
+/// @brief Limit the growth of a layer to one printable slope step above the previous support layer.
+/// @param current_slices   This layer's baseline sections without any growth.
+/// @param expanded         Desired sections (current_slices plus growth) from expand_slices_in_free_space().
+/// @param previous_support Previous layer's effective support geometry (contacts removed).
+/// @param max_step         Maximum horizontal growth per layer, scaled coordinates (e.g. layer_height
+///                         at 45 degrees).
+/// @return current_slices plus the part of the added growth within max_step of previous_support. The
+///         baseline sections are kept as-is; if nothing may be added, current_slices is returned unchanged.
+Polygons limit_added_growth(const Polygons &current_slices,
+                            const Polygons &expanded,
+                            const Polygons &previous_support,
+                            coord_t        max_step);
+
 // Organic specific: Smooth branches and produce one cummulative mesh to be sliced.
 void organic_draw_branches(
     PrintObject                     &print_object,
@@ -340,6 +409,12 @@ void organic_draw_branches(
     // Output:
     SupportGeneratorLayersPtr       &intermediate_layers,
     SupportGeneratorLayerStorage    &layer_storage,
+
+    // Top / bottom interface protection halos for channel expansion, scaled coordinates.
+    // Growth is kept out of offset(contact, halo) so interface layers stay identical when the
+    // expansion is enabled.
+    coord_t                          interface_halo_top,
+    coord_t                          interface_halo_bottom,
 
     std::function<void()> throw_on_cancel);
 
