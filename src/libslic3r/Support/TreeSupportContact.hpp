@@ -72,10 +72,12 @@ struct OverhangFacetZIndex
  * synchronised support engines measure their gap against. `contact_layer` is the highest whole layer
  * whose top keeps at least `top_z_distance` of air under that boundary, and `contact_top_z` is where the
  * support material may really end: the layer bottom minus the requested distance. The two differ by less
- * than one layer height; the caller adds a support layer of exactly that remainder on top of
- * `contact_layer` (its `height` is the remainder and its extrusions are built with that height), so the
- * printed air gap is the requested one rather than the next whole object layer. The object layers,
- * their Zs and heights are untouched, and so is the layer's material start: it stays at the layer bottom.
+ * than one layer height; the caller adds output layers that reach exactly that remainder on top of
+ * `contact_layer` - one thin layer whose `height` is the remainder and whose extrusions are built with
+ * that height, or, when the remainder alone is too thin to print, a replacement stack that spans the
+ * contact layer's slab (see OrganicSupportOutputLayer in OrganicSupportOutputLayer.hpp) - so the printed
+ * air gap is the requested one rather than the next whole object layer. The object layers, their Zs and
+ * heights are untouched, and so is the layer's material start: it stays at the layer bottom.
  *
  * A down facing face over the area is still searched for and reported on the contact (`face_z`); it does not
  * place anything. It may sit anywhere inside the layer's slab - and up to half
@@ -102,8 +104,10 @@ struct OverhangContact
     std::optional<double> face_z;
     // Z the support material of this overhang may reach: the object layer's bottom minus
     // `top_z_distance`, i.e. the exact air gap, and never below the top of `contact_layer`. When it lands
-    // between two grid layers the caller finishes the contact with a thin layer of its own on top of
-    // `contact_layer` (see OrganicSupportOutputLayer in OrganicSupportOutputLayer.hpp); when it lands on a grid layer top it
+    // between two grid layers the caller finishes the contact with output layers of its own: one or more
+    // thin layers on top of `contact_layer`, or - when the remainder alone is too thin to print - a
+    // replacement stack that starts one grid layer lower and spans `contact_layer`'s slab (see
+    // OrganicSupportOutputLayer in OrganicSupportOutputLayer.hpp); when it lands on a grid layer top it
     // changes nothing. `contact_layer` itself and every object layer keep their Z and height either way.
     double                contact_top_z { 0. };
 };

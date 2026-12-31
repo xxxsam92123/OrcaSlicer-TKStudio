@@ -8,7 +8,7 @@
 //
 //     given the material slab [physical_bottom, top] and the owning object layer bottom, which object
 //     layers can have material printed while this slab prints, and what area must the slab avoid with the
-//     full configured xy clearance?
+//     clearance the organic generator itself keeps (the minimum / overhang xy clearance, xy_min_distance)?
 //
 // Everything here is read only and takes its geometry as arguments: no TreeModelVolumes cache is read or
 // written, and no G index is invented. A query that cannot be answered exactly (band outside the outlines,
@@ -66,8 +66,13 @@ enum class OrganicSlabRefusal
 struct OrganicSupportMaterialSlab
 {
     LayerIndex source_layer_below { -1 };
-    // The object layers whose material can be printed while this slab prints. Inclusive, first is always
-    // `source_layer_below + 1`; the owning overhang layer itself is never part of the band.
+    // The object layers whose material can be printed while this slab prints - every grid layer whose
+    // material starts below `owning_bottom`. Inclusive, first is always `source_layer_below + 1` (its slab
+    // starts at the physical bottom); the owning overhang layer itself starts at `owning_bottom` and is
+    // never part of the band. The band is a conservative superset of the layers printed at the same Z as
+    // the slab: with a gap of more than one layer it also holds object layers that lie above the support
+    // top and below the owning layer. Clipping it to `top` would change what is checked and is left for
+    // later work.
     LayerIndex first_object_layer { -1 };
     LayerIndex last_object_layer  { -1 };
     double     physical_bottom { 0. };
@@ -111,7 +116,9 @@ struct OrganicSlabRequest
 //     layer's own bottom (BottomBelowSourceSlab);
 //   - the shortest physical layer height must reach the profile minimum (PhysicalBelowMin);
 //   - the object-layer band must close inside the grid: every layer whose material starts below the
-//     owning layer's bottom is included, and an entry above the band has to prove that.
+//     owning layer's bottom is included, and an entry above the band has to exist in the grid.
+//     `owning_layer` is named only when that entry's bottom hits the owning bottom within tolerance,
+//     otherwise it stays -1.
 [[nodiscard]] OrganicSupportMaterialSlab resolve_material_slab(
     const TreeSupportLayerGrid &grid, const OrganicSlabRequest &request);
 
@@ -133,9 +140,18 @@ struct OrganicSlabOutlines
 // band, or a band reaching past the outlines. An empty result therefore always means "proven clear", which
 // is the only meaning a caller may trust.
 //
-// The clearance is the full xy distance and the raw outline of each layer, not the graded clearance
-// getCollision() folds in for the layers above a G layer top: support material inside the band is at the
-// same Z as the object, not diagonally below it.
+// `radius + xy_distance` is the clearance the caller passes, and the two parts come from different places:
+//   - radius: TreeModelVolumes::collision_for_material_slab() passes ceilRadius(0, flag), the radius
+//     rounding every collision query shares: 0 under the minimum flag, m_current_min_xy_dist_delta
+//     (config.xy_distance minus xy_min_distance) under the configured one;
+//   - xy_distance: the offset applied to the outline being processed. For the current mesh it is
+//     m_current_min_xy_dist (= xy_min_distance) under either flag - the configured flag puts the delta
+//     into the radius, so the two sum to config.xy_distance there. Each other mesh uses its own
+//     support_xy_distance (plus that radius).
+// The clearance is the one the query selects. What differs from getCollision() is the outlines, not the
+// clearance: the raw outlines of every layer of the band (each offset once, by the same radius +
+// xy_distance) instead of the graded clearance getCollision() folds in for the layers above a G layer top.
+// Support material inside the band is at the same Z as the object, not diagonally below it.
 [[nodiscard]] std::optional<Polygons> collision_for_material_slab(
     const OrganicSlabOutlines &outlines, LayerIndex first_object_layer, LayerIndex last_object_layer,
     coord_t radius, coord_t xy_distance);
@@ -157,8 +173,8 @@ enum class OrganicSlabVerdict
 {
     // The planner produced no stack, so there was nothing to check.
     NotPlanned,
-    // The material is inside the source layer it stands on, and fully clear of the object band and of the
-    // other support material printed there.
+    // The material is inside the source layer it stands on, and clear of the object band with that
+    // clearance, and of the other support material printed there.
     Safe,
     // The slab or the collision area could not be resolved. Nothing may be printed.
     Unprovable,

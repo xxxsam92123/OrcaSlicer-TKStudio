@@ -235,7 +235,10 @@ TopLocalOutputLayerResult add_top_local_output_layers(
         if (exact != layers.end()) {
             if (std::abs(exact->second.bottom_z - layer.bottom_z) > TreeSupportLayerGrid::z_roundoff ||
                 std::abs(exact->second.height - layer.height) > TreeSupportLayerGrid::z_roundoff ||
-                exact->second.mapping.source_layer_below != source_below)
+                exact->second.mapping.source_layer_below != source_below ||
+                exact->second.mapping.material_layer != layer.mapping.material_layer ||
+                exact->second.mapping.plan_size != layer.mapping.plan_size ||
+                exact->second.mapping.plan_index != layer.mapping.plan_index)
                 return TopLocalOutputLayerResult::Conflicted;
             polygons_to_use.emplace_back(union_(exact->second.polygons, material.polygons));
             continue;
@@ -268,6 +271,16 @@ std::vector<OrganicPostTrimAccount> check_top_local_post_trim(
     const std::vector<OrganicPostTrimStack> &stacks, const Polygons &bed_area)
 {
     std::vector<OrganicPostTrimAccount> accounts(stacks.size());
+    // An empty bed_area means "no printable area", never "no limit": nothing of a claim is printable, so
+    // nothing may be handed back either. Fail closed for every stack, replacement or additive. Only
+    // keeping the claim empty would let a stack survive where its caller forgot to clip to the bed.
+    if (bed_area.empty()) {
+        for (size_t idx = 0; idx < stacks.size(); ++ idx) {
+            accounts[idx].keeps = false;
+            accounts[idx].contact_restore.clear(); // printable_claim stays empty
+        }
+        return accounts;
+    }
     // The material the contact layer of each stack can take back: the whole claim, inside the printable area
     // and outside the mask that layer's own trims apply. Handing back exactly this - and nothing the stack
     // did not claim - keeps the ledger exact in both directions: the contact layer never grows past what it
@@ -285,7 +298,7 @@ std::vector<OrganicPostTrimAccount> check_top_local_post_trim(
         if (! stack.replaces)
             continue;
         Polygons claim = stack.claimed;
-        if (! claim.empty() && ! bed_area.empty())
+        if (! claim.empty())
             claim = intersection(claim, bed_area);
         // The trim's own operation, so a part on the boundary of an excluded area is decided exactly as the
         // trim decided it, and never handed back into that area.

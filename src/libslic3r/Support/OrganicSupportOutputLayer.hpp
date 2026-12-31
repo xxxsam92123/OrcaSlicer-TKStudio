@@ -54,10 +54,13 @@ struct OrganicOutputLayerMapping
     // object layer directly above the slab, not the object layer the overhang belongs to.
     LayerIndex object_layer_below { -1 };
     LayerIndex object_layer_above { -1 };
-    // The source slab the output layer stands on: [source_bottom_z, source_next_top_z] in the grid frame.
-    // A finishing stack has the requested gap Z strictly inside it, which is why it is needed at all. A
-    // replacement stack continues above that top - it spans the contact layer's slab too - but the slab it
-    // stands on is still this one.
+    // The source slab the output layer stands on: [source_bottom_z, source_next_top_z] in the grid frame,
+    // the Z span of the grid entry `source_layer_below`. A finishing stack stands on that entry's top
+    // (`source_next_top_z`) and reaches the requested gap Z above it: its material starts at the source
+    // layer's top and ends inside the slab of the object layer above. A replacement stack stands on the
+    // grid top one entry lower, which is the contact layer's own bottom (`source_next_top_z`): it spans the
+    // contact layer's slab from there - that layer's material is what it prints, see `material_layer` -
+    // and ends at the requested Z above the contact layer's top.
     double     source_bottom_z    { 0. };
     double     source_next_top_z  { 0. };
     // G of the grid entry that holds the material this stack prints. A finishing stack stands on that entry,
@@ -141,10 +144,11 @@ enum class OrganicTopLocalPlacement
     // The stack stands on a grid top and finishes the part of the gap above it. Nothing already planned is
     // touched: this is the plain case and the shape the feature has always had.
     FinishGap,
-    // The gap above the contact layer is thinner than the profile can print. The stack instead starts on the
-    // grid top below the contact layer and claims that layer's material: the contact layer gives the
-    // footprint up and the stack prints it, plus the material it adds, at its own Zs. The printed gap is the
-    // requested one and never narrower, and the same material is never printed twice.
+    // The gap above the contact layer is thinner than the profile can print. The stack instead starts at
+    // the contact layer's bottom - the top of the grid layer below it - and claims that layer's material:
+    // the contact layer gives the footprint up and the stack prints it, plus the material it adds, at its
+    // own Zs. The printed gap is the requested one and never narrower, and the same material is never
+    // printed twice.
     ReplaceContactSlab,
 };
 
@@ -156,6 +160,9 @@ enum class OrganicTopLocalPlacement
 // `ceil(remainder / max_height)`, the one with the fewest and thickest layers and therefore the one that
 // fits `min_height` whenever any split does. More, thinner layers would only be printable when the
 // minimum allowed it, and would add Z moves for nothing.
+//
+// Every height bound is checked with EPSILON (0.1 micron) of tolerance: the bounds are sums of doubles,
+// and at print resolution the slack has no practical effect.
 //
 // The plan never lowers `min_layer_height`, never raises the support top above the requested Z, never
 // writes `grid` and never touches an object layer.
@@ -224,6 +231,16 @@ struct OrganicTopLocalPlan
 //
 // The caller must check the result against the object material of the band it now spans - one object layer
 // more than a finishing plan would - before installing it; the plan alone proves nothing about collisions.
+//
+// Precondition on the support profile: the replacement stack's lowest layer is carried by the support
+// material of the object layer below the contact layer. That material is a whole interface layer of the
+// contact face only when `support_interface_top_layers >= 2`: generate_interface_layers() prints
+// `support_interface_top_layers - 1` top interface layers in organic mode, so only then is the layer below
+// the contact layer an interface layer. With `support_interface_top_layers <= 1` the carrier is usually
+// only the branch section, the stack's material is clipped at the intersection with it and
+// check_top_local_post_trim() finds diff(printable_claim, printed) non-empty: the whole stack is withdrawn
+// and the gap widens. That is safe and reported as a withdrawal warning, but the exact gap is not printed
+// there. The check is not relaxed for it.
 [[nodiscard]] OrganicTopLocalPlan plan_top_local_layers_replacing_contact(
     const TreeSupportLayerGrid &grid, LayerIndex contact_layer, double contact_top_z,
     double min_height, double max_height);
@@ -336,12 +353,19 @@ struct OrganicPostTrimAccount
 // Check the installed stacks against the trims. `bed_area` is the printable area - material outside it is
 // printed by no layer, so it is neither lost nor duplicated.
 //
+// `bed_area` contract: an empty bed_area means "no printable area", not "no limit", and fails closed -
+// every stack is reported with keeps == false and an empty contact_restore, replacement or additive,
+// whatever its proof flags say. Nothing of a claim is printable, so nothing is handed back either.
+//
 // A stack is withdrawn when it cannot prove the layer below carries it, when another installed stack prints
 // into the same space, or when a replacement prints less than the contact layer could - whether or not it
 // replaces anything. With it goes every stack that shares an output layer, because clearing one merged layer
 // clears what the others print in it. Each withdrawn stack still settles its own claim: a replacement hands
 // the whole printable claim back to its contact layer, an additive stack hands back nothing (it borrowed
-// nothing) and only leaves a wider gap.
+// nothing) and only leaves a wider gap. A replacement stack also depends on the profile's
+// `support_interface_top_layers >= 2` (see plan_top_local_layers_replacing_contact()): with fewer interface
+// layers its carrier under the contact layer is usually only the branch section, so this check withdraws
+// it.
 [[nodiscard]] std::vector<OrganicPostTrimAccount> check_top_local_post_trim(
     const std::vector<OrganicPostTrimStack> &stacks, const Polygons &bed_area);
 

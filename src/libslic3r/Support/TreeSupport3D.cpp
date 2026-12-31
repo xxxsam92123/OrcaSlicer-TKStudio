@@ -59,6 +59,7 @@
 #include <numeric>
 #include <iterator>
 #include <optional>
+#include <sstream>
 #include <stdio.h>
 #include <string>
 #include <string_view>
@@ -103,6 +104,15 @@ namespace TreeSupport3D
 using LineInformation = std::vector<std::pair<Point, LineStatus>>;
 using LineInformations = std::vector<LineInformation>;
 using namespace std::literals;
+
+// The warning channel of the top-local report. The production log line is unchanged; the printf gives
+// tests a stable, greppable channel. Its "Warning:" prefix keeps it out of the error count: the
+// diagnostic count only counts "Error: ", which is tree_supports_show_error()'s channel.
+void tree_supports_show_warning(std::string_view message)
+{
+    BOOST_LOG_TRIVIAL(warning) << message;
+    printf("Warning: %.*s\n", int(message.size()), message.data());
+}
 
 static inline void validate_range(const Point &pt)
 {
@@ -1542,6 +1552,11 @@ static void generate_initial_areas(
     // aggregates them over the whole mesh group and logs one warning.
     size_t                          &refused_exact_contacts,
     double                          &first_refused_contact_z,
+    // Number of this mesh's top contact areas that the off switch keeps from being finished at the exact
+    // gap although a plan would have been installed there, and the first such Z. Also aggregated by the
+    // caller: only the switch being off makes the gap wider there.
+    size_t                          &suppressed_exact_contacts,
+    double                          &first_suppressed_contact_z,
     std::function<void()>            throw_on_cancel)
 {
     using                           AvoidanceType = TreeModelVolumes::AvoidanceType;
@@ -1757,27 +1772,33 @@ static void generate_initial_areas(
     });
 
     const SlicingParameters &slicing_params = print_object.slicing_parameters();
+    // The one candidate plan for a roof's exact gap, shared by the installed and the off path so the trial
+    // the off path runs cannot drift from what would have been installed. A refused finishing plan is
+    // retried as a replacement - the only other way to the requested Z - and only an Added replacement
+    // takes over.
+    const auto plan_for_roof = [&config, &slicing_params](const RichInterfacePlacer::PendingRoof &roof) {
+        OrganicTopLocalPlan plan = plan_top_local_layers(config.layer_grid, LayerIndex(roof.layer_idx),
+            roof.contact_top_z, slicing_params.min_layer_height, slicing_params.max_suport_layer_height);
+        if (plan.result == TopLocalOutputLayerResult::Refused) {
+            // The gap above the contact layer is thinner than this profile can print. The only other way to
+            // the requested Z is to start one grid layer lower and replace the contact layer's own slab: the
+            // material then spans a whole layer height plus that remainder, which is printable. A plan is
+            // only a candidate here - the installation still has to prove the wider Z band clear and take
+            // the material over from the contact layer.
+            OrganicTopLocalPlan replacement = plan_top_local_layers_replacing_contact(
+                config.layer_grid, LayerIndex(roof.layer_idx), roof.contact_top_z,
+                slicing_params.min_layer_height, slicing_params.max_suport_layer_height);
+            if (replacement.result == TopLocalOutputLayerResult::Added)
+                plan = std::move(replacement);
+        }
+        return plan;
+    };
     for (RichInterfacePlacer::Placement &placement : placements) {
-        for (RichInterfacePlacer::PendingRoof &roof : placement.roofs)
-            // With independent_support_layer_height off, organic may not print a support layer of its
-            // own: the contact stays on the whole object layer, so the air gap is wider than requested,
-            // never narrower. Nothing is planned and nothing is reported in that case.
-            if (independent_output_layers && roof.dtt_roof == 0 && roof.contact_top_z > 0.) {
-                OrganicTopLocalPlan plan = plan_top_local_layers(config.layer_grid, LayerIndex(roof.layer_idx),
-                    roof.contact_top_z, slicing_params.min_layer_height,
-                    slicing_params.max_suport_layer_height);
-                if (plan.result == TopLocalOutputLayerResult::Refused) {
-                    // The gap above the contact layer is thinner than this profile can print. The only other
-                    // way to the requested Z is to start one grid layer lower and replace the contact layer's
-                    // own slab: the material then spans a whole layer height plus that remainder, which is
-                    // printable. A plan is only a candidate here - the installation still has to prove the
-                    // wider Z band clear and take the material over from the contact layer.
-                    OrganicTopLocalPlan replacement = plan_top_local_layers_replacing_contact(
-                        config.layer_grid, LayerIndex(roof.layer_idx), roof.contact_top_z,
-                        slicing_params.min_layer_height, slicing_params.max_suport_layer_height);
-                    if (replacement.result == TopLocalOutputLayerResult::Added)
-                        plan = std::move(replacement);
-                }
+        for (RichInterfacePlacer::PendingRoof &roof : placement.roofs) {
+            if (roof.dtt_roof != 0 || roof.contact_top_z <= 0.)
+                continue;
+            OrganicTopLocalPlan plan = plan_for_roof(roof);
+            if (independent_output_layers) {
                 if (plan.result == TopLocalOutputLayerResult::Added) {
                     // The polygons of this roof are only a candidate material: the stack may print only
                     // the part its source contact layer really ends up holding, which is not known until
@@ -1790,7 +1811,19 @@ static void generate_initial_areas(
                     if (refused_exact_contacts ++ == 0)
                         first_refused_contact_z = roof.contact_top_z;
                 }
+            } else if (plan.result == TopLocalOutputLayerResult::Added) {
+                // With independent_support_layer_height off, organic may not print a support layer of its
+                // own: the contact stays on the whole object layer, so the air gap is wider than requested,
+                // never narrower. Nothing is installed. The trial above only tells whether the switch is
+                // what widens this gap: a plan that would have been Added means it is, so count it and let
+                // the caller report it once for the mesh group. A replacement also needs
+                // support_interface_top_layers >= 2 (see plan_top_local_layers_replacing_contact()); with
+                // fewer interface layers its carrier is only the branch section, and the post-trim account
+                // withdraws the stack - safe, and reported as a withdrawal.
+                if (suppressed_exact_contacts ++ == 0)
+                    first_suppressed_contact_z = roof.contact_top_z;
             }
+        }
         rich_interface_placer.commit(std::move(placement));
     }
 
@@ -3869,8 +3902,10 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
         // the support may reach under it. The contact stays on an existing support layer - the highest one
         // whose top stays at least support_top_z_distance below the overhang - so every object layer and
         // every support layer keep the object's Z and height; when the requested gap ends between two of
-        // those layers, the top contact area is finished by one thin layer at the exact Z (see
-        // OrganicSupportOutputLayer). `config` refers to the copy owned by grouped_meshes.
+        // those layers, the top contact area is finished by the output layers the plan adds at the exact Z:
+        // one or more thin layers on top of the contact layer, or a replacement stack that starts one grid
+        // layer lower and spans the contact layer's slab (see OrganicSupportOutputLayer.hpp).
+        // `config` refers to the copy owned by grouped_meshes.
         std::vector<LayerIndex> overhang_top_layer(overhangs.size(), -1);
         std::vector<double>     overhang_contact_top_z(overhangs.size(), 0.);
         {
@@ -4010,18 +4045,24 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             // ### Place tips of the support tree
             // One warning per mesh group, not one per mesh: a group can hold several objects and every
             // overhang area of every one of them can hit the same unprintable remainder.
-            size_t exact_gap_refused       = 0;
-            double first_refused_contact_z = 0.;
+            size_t exact_gap_refused          = 0;
+            double first_refused_contact_z    = 0.;
+            size_t suppressed_exact_contacts   = 0;
+            double first_suppressed_contact_z = 0.;
             for (size_t mesh_idx : processing.second)
                 generate_initial_areas(*print.get_object(mesh_idx), volumes, config,
                     support_params.independent_layer_height, overhangs, overhang_top_layer,
                     overhang_contact_top_z, move_bounds, interface_placer, planned_output_stacks,
-                    exact_gap_refused, first_refused_contact_z, throw_on_cancel);
-            if (exact_gap_refused > 0)
+                    exact_gap_refused, first_refused_contact_z,
+                    suppressed_exact_contacts, first_suppressed_contact_z, throw_on_cancel);
+            if (exact_gap_refused > 0) {
                 // Honest report instead of a silent degradation: the requested gap cannot be printed on this
                 // profile, the support really ends one whole layer lower rather than a layer being faked.
-                BOOST_LOG_TRIVIAL(warning)
-                    << "Organic support: support_top_z_distance " << processing.first.settings.support_top_z_distance_mm
+                // A finishing refusal was retried as a replacement before it was counted, so a replacement
+                // refusal (LayerOnGridTop: a planned boundary would land on the object layer's own top) is
+                // counted here too, as is a contact layer outside the grid or on a raft.
+                std::ostringstream warning;
+                warning << "Organic support: support_top_z_distance " << processing.first.settings.support_top_z_distance_mm
                     << " mm cannot be printed exactly under " << exact_gap_refused
                     << " overhang area(s) of this group (the first one ends at Z " << first_refused_contact_z
                     << "). A remainder above the contact layer that is thinner than the profile's minimum "
@@ -4031,8 +4072,24 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     << "layer height ("
                     << print.get_object(processing.second.front())->slicing_parameters().max_suport_layer_height
                     << " mm), or that would be grouped with the next object layer by the support layer "
-                    << "grouping tolerance, cannot be printed as support layers of its own, so those areas "
+                    << "grouping tolerance, cannot be printed as support layers of its own; a replacement "
+                    << "starting one layer lower has already been tried for it, and a boundary that would "
+                    << "land on the object layer's top (LayerOnGridTop) refuses it as well, so those areas "
                     << "end on the whole layer below and their air gap is wider than requested, never narrower.";
+                tree_supports_show_warning(warning.str());
+            }
+            if (suppressed_exact_contacts > 0) {
+                // The off switch is what widens these gaps, whether the profile stores it off or a prime
+                // tower cleared it in normalize_fdm_2(). Reported, never silent: the requested gap is not
+                // printed there, and the user cannot see from the GUI why.
+                std::ostringstream warning;
+                warning << "Organic support: " << suppressed_exact_contacts
+                    << " overhang area(s) of this group (the first one ends at Z " << first_suppressed_contact_z
+                    << ") would be planned as support layers of their own to finish the exact gap, but "
+                    << "independent support layer height is off, so every support layer stays on the object "
+                    << "grid. The printed gap is wider than requested, never narrower.";
+                tree_supports_show_warning(warning.str());
+            }
             auto t_gen = std::chrono::high_resolution_clock::now();
 
 
@@ -4076,16 +4133,25 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             // the layer is clipped to it here.
             //
             // The check is the conservative one: the stack's physical Z band decides which object layers can
-            // be printed while it prints, and their raw outlines are offset by the full xy clearance. The
-            // grid's own collision volumes cannot answer that - their clearance is graded against a G layer
-            // top and a band outside the precalculated range comes back empty - so the raw outlines are
-            // queried through TreeModelVolumes::collision_for_material_slab(). Material the check cannot
-            // prove free is never printed: the stack is clipped to the free area, and refused as a whole
-            // when nothing is left.
+            // be printed while it prints, and their raw outlines are offset by the minimum xy clearance
+            // (xy_min_distance) - the same flag (min_xy_dist) every organic collision query in this file
+            // passes. It is deliberately not xy_distance: the material this check guards is the contact roof
+            // generated against getCollision(getRadius(0), contact_layer, true), i.e. at
+            // min_radius + xy_min_distance from the object, and the branch material printed at the same Z is
+            // clipped at getCollision(0, layer, true); demanding the full xy_distance would reject the
+            // generator's own material wherever xy_distance > min_radius + xy_min_distance. The grid's own
+            // collision volumes cannot answer that - their clearance is graded against a G layer top and a
+            // band outside the precalculated range comes back empty - so the raw outlines are queried
+            // through TreeModelVolumes::collision_for_material_slab(). Material the check cannot prove free
+            // is never printed: the stack is clipped to the free area, and refused as a whole when nothing
+            // is left.
             const double output_gap         = processing.first.settings.support_top_z_distance_mm;
             const double output_min_height  =
                 print.get_object(processing.second.front())->slicing_parameters().min_layer_height;
-            const bool   output_min_xy_dist = config.xy_distance > config.xy_min_distance;
+            // Same flag as the collision queries above (min_xy_dist in generate_initial_areas()): false
+            // only when xy_distance equals the derived xy_min_distance, so ceilRadius(0, flag) is 0 either
+            // way and the two settings cannot disagree. It is passed on, never hard-coded.
+            const bool   use_min_xy_distance = config.xy_distance > config.xy_min_distance;
 
             // Support material already committed to the print, with the Z band it really prints in. The
             // stacks are checked against it because the downstream overlap modulation only thins top
@@ -4176,7 +4242,7 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 std::optional<Polygons> object_collision;
                 if (slab.complete())
                     object_collision = volumes.collision_for_material_slab(slab.first_object_layer,
-                        slab.last_object_layer, output_min_xy_dist);
+                        slab.last_object_layer, use_min_xy_distance);
                 Polygons other_support = slab.complete() ?
                     overlapping_support_material(slab_support_layers, slab.physical_bottom, highest.print_z) :
                     Polygons();
@@ -4257,9 +4323,9 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
             const size_t output_not_installed = output_no_material + output_conflicted + output_refused +
                 output_unprovable + output_collision + output_support_overlap + output_not_covered +
                 output_replacement_trimmed;
-            if (output_not_installed > 0)
-                BOOST_LOG_TRIVIAL(warning)
-                    << "Organic support: " << output_not_installed
+            if (output_not_installed > 0) {
+                std::ostringstream warning;
+                warning << "Organic support: " << output_not_installed
                     << " top-local support layer stack(s) were not installed (first at Z " << first_output_refusal_z
                     << "): " << output_no_material << " had no material on the contact layer they stand on, "
                     << output_conflicted << " conflicted with an installed layer at the same or a nearly equal Z, "
@@ -4272,12 +4338,16 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                     << output_replacement_trimmed << " would have replaced a contact layer only partly (that "
                     << "layer keeps its whole top instead). Those areas keep the whole contact layer below, so "
                     << "their air gap is wider than requested, never narrower.";
-            if (output_trimmed > 0)
-                BOOST_LOG_TRIVIAL(warning)
-                    << "Organic support: " << output_trimmed
+                tree_supports_show_warning(warning.str());
+            }
+            if (output_trimmed > 0) {
+                std::ostringstream warning;
+                warning << "Organic support: " << output_trimmed
                     << " top-local support layer stack(s) were clipped to the area their Z band leaves free "
                     << "(first at Z " << first_output_trimmed_z << "). The layers keep their Z and the air gap "
                     << "can only widen; the clipped part is covered by the contact layer below.";
+                tree_supports_show_warning(warning.str());
+            }
 
             // Install the top-local output layers that finish an exact air gap. They are top contacts, so
             // they join the list the toolpath stage reads; sorting keeps the print_z order that stage walks
@@ -4568,8 +4638,9 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                         input.contact_excluded = union_(input.contact_excluded);
                 }
             }
-            // An empty bed polygon means "no printable area", not "no limit": passing it as a one-element set
-            // would make every claim look printable and every stack look safe.
+            // An empty bed polygon means "no printable area", not "no limit". It is passed on as an empty
+            // bed_area, which check_top_local_post_trim() fails closed on: every stack keeps = false and no
+            // contact layer gets anything handed back.
             const std::vector<OrganicPostTrimAccount> accounts = check_top_local_post_trim(post_trim,
                 volumes.m_bed_area.points.empty() ? Polygons() : Polygons{ volumes.m_bed_area });
 
@@ -4598,17 +4669,20 @@ static void generate_support_areas(Print &print, TreeSupport* tree_support, cons
                 if (stack.source != nullptr && ! accounts[idx].contact_restore.empty())
                     stack.source->polygons = union_(stack.source->polygons, accounts[idx].contact_restore);
             }
-            if (const size_t withdrawn = withdrawn_replaced + withdrawn_additive; withdrawn > 0)
-                BOOST_LOG_TRIVIAL(warning)
-                    << "Organic support: " << withdrawn
+            if (const size_t withdrawn = withdrawn_replaced + withdrawn_additive; withdrawn > 0) {
+                std::ostringstream warning;
+                warning << "Organic support: " << withdrawn
                     << " top-local support layer stack(s) were withdrawn because the exclusion volumes, the "
-                    << "bed area or the belt floor cut them where they did not cut the layer their material "
-                    << "came from, because another installed stack prints into the same space, or because "
-                    << "nothing provably carried them (first at Z " << first_withdrawn_z
+                    << "bed area (an empty bed area means no printable area) or the belt floor cut them where "
+                    << "they did not cut the layer their material came from, because another installed stack "
+                    << "prints into the same space, or because nothing provably carried them (first at Z "
+                    << first_withdrawn_z
                     << "): " << withdrawn_replaced << " replaced a contact layer and hand their whole claim "
                     << "back to it, " << withdrawn_additive << " only added material and print nothing, so "
                     << "the air gap is wider there. Every printable part of a replaced claim is printed once, "
                     << "by the contact layer that takes it back.";
+                tree_supports_show_warning(warning.str());
+            }
             if (top_local_replaced > withdrawn_replaced)
                 BOOST_LOG_TRIVIAL(info)
                     << "Organic support: " << (top_local_replaced - withdrawn_replaced)

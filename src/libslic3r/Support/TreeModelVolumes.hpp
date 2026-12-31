@@ -128,8 +128,19 @@ public:
      * \brief The area the material of the grid layers [first_object_layer, last_object_layer] has to avoid.
      *
      * Answers the question a support output layer asks, which the G-indexed queries above cannot: its
-     * material sits inside the Z band of those object layers, so it needs the full xy clearance from their
-     * raw outlines, not the graded clearance getCollision() folds in for the layers above a G layer top.
+     * material sits inside the Z band of those object layers. The raw outlines of the whole band are
+     * offset once, by the clearance the flag selects - the same switch getCollision() takes:
+     *   use_min_xy_distance == true  -> minimum clearance: radius 0, and the current mesh's outlines are
+     *                                   offset by m_current_min_xy_dist (xy_min_distance);
+     *   use_min_xy_distance == false -> the configured clearance: ceilRadius(0, false) is
+     *                                   m_current_min_xy_dist_delta (config.xy_distance minus
+     *                                   xy_min_distance), which with the current mesh's m_current_min_xy_dist
+     *                                   adds up to config.xy_distance. Every other mesh adds its own
+     *                                   support_xy_distance to that same radius.
+     * What differs from getCollision() is only that the whole band's raw outlines are used, with no graded
+     * clearance folded in for the layers above a G layer top. Production passes the organic min_xy_dist
+     * flag (config.xy_distance > config.xy_min_distance), so the clearance is the one the generator itself
+     * keeps - the minimum / overhang clearance (see OrganicSupportSlab.hpp).
      *
      * Read only: it reads m_layer_outlines and adds the machine border and the support blockers the same way
      * calculateCollision() does, but it neither reads nor writes m_collision_cache, and it never calls
@@ -140,7 +151,7 @@ public:
      *         polygon set is only ever returned when the band is really clear.
      */
     std::optional<Polygons> collision_for_material_slab(LayerIndex first_object_layer,
-        LayerIndex last_object_layer, bool min_xy_dist) const;
+        LayerIndex last_object_layer, bool use_min_xy_distance) const;
 
     /*!
      * \brief Provides the areas that have to be avoided by the tree's branches

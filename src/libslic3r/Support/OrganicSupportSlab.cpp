@@ -74,6 +74,8 @@ OrganicSupportMaterialSlab resolve_material_slab(const TreeSupportLayerGrid &gri
     // The object layers whose material can be printed while this slab prints: the entry above the source
     // layer (its slab starts at the physical bottom) and every entry up to the last one whose material
     // starts below the owning layer's bottom. The owning layer itself starts at that bottom and stays out.
+    // This is the conservative superset described on OrganicSupportMaterialSlab: entries above the support
+    // top and below the owning layer are included as well.
     //
     // The owning bottom is `top + gap`, and `top` is floored to the planner's Z resolution, so it can sit up
     // to one step below the owning layer's real bottom. Deriving the band from `idx_floor(owning_bottom)`
@@ -94,11 +96,11 @@ OrganicSupportMaterialSlab resolve_material_slab(const TreeSupportLayerGrid &gri
         slab.refusal = OrganicSlabRefusal::OutsideGrid;
         return slab;
     }
-    // The band has to close inside the grid, and it has to close on the owning layer: whatever entry comes
-    // after it must start at or above the owning bottom, otherwise a layer that should have been included
-    // was left out and the query would silently cover less than the slab prints beside.
-    if (size_t(last) + 1 >= grid.size() ||
-        grid.obj_bottom_z(last + 1) < slab.owning_bottom - owning_tolerance) {
+    // The band has to close inside the grid: the scan above only stopped early because it reached the
+    // owning bottom, so an entry above the band is missing only when the grid ended first. `owning_layer`
+    // is named below only when that entry's bottom really hits the owning bottom within tolerance; a grid
+    // that does not confirm it leaves the field at -1.
+    if (size_t(last) + 1 >= grid.size()) {
         slab.refusal = OrganicSlabRefusal::OutsideGrid;
         return slab;
     }
@@ -108,8 +110,7 @@ OrganicSupportMaterialSlab resolve_material_slab(const TreeSupportLayerGrid &gri
     // The band closes on the owning layer: its bottom is the owning bottom that was used as the upper
     // criterion. Only a grid that confirms that is allowed to name it, because the caller writes this index
     // into the object layer the stack supports.
-    if (size_t(last) + 1 < grid.size() &&
-        std::abs(grid.bottom_z(last + 1) - slab.owning_bottom) <= owning_tolerance)
+    if (std::abs(grid.bottom_z(last + 1) - slab.owning_bottom) <= owning_tolerance)
         slab.owning_layer = last + 1;
     slab.refusal = OrganicSlabRefusal::None;
     return slab;

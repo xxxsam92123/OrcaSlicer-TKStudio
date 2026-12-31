@@ -25,6 +25,7 @@
 #include <utility>
 #include <deque>
 #include <optional>
+#include <string_view>
 #include <vector>
 #include <functional>
 
@@ -417,6 +418,12 @@ void organic_draw_branches(
     coord_t                          interface_halo_bottom,
 
     std::function<void()> throw_on_cancel);
+
+// The warning channel of the top-local report. The message goes to the production log through
+// BOOST_LOG_TRIVIAL(warning), and to stdout as "Warning: <message>" so tests can capture it. The
+// "Warning: " prefix keeps it apart from tree_supports_show_error(), whose "Error: " lines are the ones
+// the diagnostic count sees.
+void tree_supports_show_warning(std::string_view message);
 
 } // namespace TreeSupport3D
 

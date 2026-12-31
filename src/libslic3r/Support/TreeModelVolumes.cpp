@@ -399,14 +399,16 @@ std::optional<std::pair<coord_t, std::reference_wrapper<const Polygons>>> TreeMo
 }
 
 std::optional<Polygons> TreeModelVolumes::collision_for_material_slab(const LayerIndex first_object_layer,
-    const LayerIndex last_object_layer, const bool min_xy_dist) const
+    const LayerIndex last_object_layer, const bool use_min_xy_distance) const
 {
     if (first_object_layer < 0 || last_object_layer < first_object_layer)
         return std::nullopt;
     // The material itself has to be clear, not a branch centre: adding a branch radius would shrink the
-    // answer by a distance the output layer does not occupy. ceilRadius(0, ...) still selects the full
-    // configured xy clearance, which is what the raw outlines have to be offset by.
-    const coord_t radius = this->ceilRadius(0, min_xy_dist);
+    // answer by a distance the output layer does not occupy. ceilRadius(0, true) is 0 (minimum clearance);
+    // ceilRadius(0, false) is m_current_min_xy_dist_delta, which with the current outline's
+    // m_current_min_xy_dist adds up to config.xy_distance. The caller selects; production passes the
+    // organic min_xy_dist flag.
+    const coord_t radius = this->ceilRadius(0, use_min_xy_distance);
     Polygons      collisions;
     bool          answered = false;
     for (size_t outline_idx = 0; outline_idx < m_layer_outlines.size(); ++ outline_idx) {
