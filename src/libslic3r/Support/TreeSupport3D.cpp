@@ -5206,6 +5206,7 @@ void organic_draw_branches(
         }
     }
 
+    const SlicingParameters &slicing_params = print_object.slicing_parameters();
     MeshSlicingParams mesh_slicing_params;
     mesh_slicing_params.mode = MeshSlicingParams::SlicingMode::Positive;
 
