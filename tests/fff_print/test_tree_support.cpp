@@ -777,6 +777,28 @@ double support_extrusion_length(const Slic3r::Print &print)
     return unscale<double>(length);
 }
 
+// The grid build_layer_grid() produces for a list of layer heights: one entry per layer, the first
+// `raft` entries standing for raft layers, which own no object layer. The top-interface band planner
+// tests build their grids by hand so that every band fence and every boundary can be placed exactly.
+TreeSupport3D::TreeSupportLayerGrid make_top_band_grid(const std::vector<double> &heights, const size_t raft = 0)
+{
+    TreeSupport3D::TreeSupportLayerGrid grid;
+    double                            bottom = 0.;
+    for (size_t i = 0; i < heights.size(); ++ i) {
+        TreeSupport3D::TreeSupportLayerGrid::Entry entry;
+        entry.bottom_z      = bottom;
+        entry.obj_bottom_z  = bottom;
+        entry.print_z       = bottom + heights[i];
+        entry.height        = heights[i];
+        entry.obj_layer_idx = i < raft ? Slic3r::TreeSupport3D::LayerIndex(-1)
+                                       : Slic3r::TreeSupport3D::LayerIndex(i - raft);
+        bottom              = entry.print_z;
+        grid.entries.emplace_back(entry);
+    }
+    grid.raft_layers = raft;
+    return grid;
+}
+
 } // namespace
 
 TEST_CASE("Tree support is generated for an overhang and not for a plain cube", "[TreeSupport]")
@@ -7584,5 +7606,539 @@ TEST_CASE("Support layers that finish a thick layer's gap keep the minimum xy cl
         const double overlap = area(intersection(printed, obstacle));
         INFO("area inside the clearance " << overlap << " of " << area(printed));
         CHECK(overlap <= 1e-4 * area(printed));
+    }
+}
+
+// The graded top-interface band on its own, without a slice: a band of source slabs is re-split into N
+// output layers on the planner's Z arithmetic. The default rule (A2) is arithmetic from the bottom up
+// with the step capped at kGradedStepCap, the internal boundaries floored to the micron and the top
+// boundary the floored request itself. Every layer maps back to the band and to the source slabs its Z
+// range overlaps; the grid is only read.
+TEST_CASE("A graded top-interface band falls from its bottom layer to its top layer by the step cap",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // Entries 0..9 of a fixed 0.2 mm grid: entry 3 is [0.6, 0.8]. A band of three source slabs
+    // (entries 1..3) stands on grid.z(0) = 0.2 and finishes a 0.12 mm gap under a 1.0 mm overhang
+    // bottom: A = 0.2, T = 0.88, D = 0.68.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28, OrganicBandHeightMode::Graded);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    CHECK(plan.refusal == TopLocalRefusalReason::None);
+    REQUIRE(plan.layers.size() == 3);
+    CHECK(plan.contact_layer == 3);
+    CHECK(plan.band_slabs == 3);
+    CHECK(plan.out_layers == 3);
+    CHECK_THAT(plan.band_bottom_z, WithinAbs(0.2, 1e-9));
+    CHECK_THAT(plan.band_top_z, WithinAbs(0.88, 1e-9));
+    CHECK_THAT(plan.step, WithinAbs(kGradedStepCap, 1e-12));
+
+    // The A2 sequence of the 0.2 mm / gap 0.12 / N=3 case: 0.246666 / 0.226667 / 0.206667.
+    const double expected_heights[3] = { 0.246666, 0.226667, 0.206667 };
+    const double expected_tops[3]    = { 0.446666, 0.673333, 0.88 };
+    double       height_sum = 0.;
+    for (size_t i = 0; i < 3; ++ i) {
+        const OrganicSupportOutputLayer &layer = plan.layers[i];
+        INFO("layer " << i);
+        CHECK_THAT(layer.height, WithinAbs(expected_heights[i], 2e-6));
+        CHECK_THAT(layer.print_z, WithinAbs(expected_tops[i], i == 2 ? 1e-9 : 2e-6));
+        CHECK_THAT(layer.bottom_z, WithinAbs(i == 0 ? 0.2 : expected_tops[i - 1], 2e-6));
+        CHECK_THAT(layer.print_z - layer.bottom_z, WithinAbs(layer.height, 1e-9));
+        // The single 0.08 mm layer of the old plan is gone: even the top layer is over 0.2 mm high.
+        CHECK(std::abs(layer.height - 0.08) > 1e-3);
+        height_sum += layer.height;
+        // G and O: the band fence below and above, and the band fields on every layer.
+        CHECK(layer.mapping.source_layer_below == 0);
+        CHECK(layer.mapping.source_layer_above == 4);
+        CHECK(layer.mapping.object_layer_below == 0);
+        CHECK(layer.mapping.object_layer_above == 4);
+        CHECK_THAT(layer.mapping.source_bottom_z, WithinAbs(0.2, 1e-9));
+        CHECK_THAT(layer.mapping.source_next_top_z, WithinAbs(1.0, 1e-9));
+        CHECK(layer.mapping.material_layer == -1);
+        CHECK(layer.mapping.plan_index == i);
+        CHECK(layer.mapping.band_index == i);
+        CHECK(layer.mapping.plan_size == 3);
+        CHECK(layer.mapping.band_size == 3);
+        CHECK(layer.mapping.band_slabs == 3);
+    }
+    // Sum of the heights is the band depth exactly, and the top is the floored request.
+    CHECK_THAT(height_sum, WithinAbs(plan.band_top_z - plan.band_bottom_z, 1e-9));
+    CHECK_THAT(height_sum, WithinAbs(0.68, 1e-9));
+    CHECK_THAT(plan.layers.back().print_z, WithinAbs(plan.band_top_z, 1e-12));
+    CHECK_THAT(plan.layers.front().bottom_z, WithinAbs(plan.band_bottom_z, 1e-12));
+
+    // Each layer names the source slabs its Z range overlaps: layer 0 straddles slabs 1 and 2, layer 1
+    // straddles 2 and 3, the top layer lies inside slab 3.
+    CHECK(plan.layers[0].mapping.material_first == 1);
+    CHECK(plan.layers[0].mapping.material_last == 2);
+    CHECK(plan.layers[1].mapping.material_first == 2);
+    CHECK(plan.layers[1].mapping.material_last == 3);
+    CHECK(plan.layers[2].mapping.material_first == 3);
+    CHECK(plan.layers[2].mapping.material_last == 3);
+
+    // The heights fall from the bottom up (A2) and stay within the profile's bounds.
+    for (size_t i = 0; i < 3; ++ i) {
+        INFO("layer " << i);
+        CHECK(plan.layers[i].height >= 0.08 - 1e-9);
+        CHECK(plan.layers[i].height <= 0.28 + 1e-9);
+        if (i > 0)
+            CHECK(plan.layers[i].height <= plan.layers[i - 1].height + kGradedGuard);
+    }
+    // The grid itself is untouched: 10 entries, same tops.
+    REQUIRE(grid.size() == 10);
+    CHECK_THAT(grid.z(3), WithinAbs(0.8, 1e-12));
+}
+
+// A1 (Saturate): the arithmetic rule with the widest step the bounds allow, instead of the cap. The
+// guard keeps the bottom strictly under max_layer_height and the top strictly over min_layer_height.
+TEST_CASE("A saturated top-interface band uses the widest step its height bounds allow",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28, OrganicBandHeightMode::Saturate);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    // Full range: 0.279999 / 0.226666 / 0.173335.
+    const double expected[3] = { 0.279999, 0.226666, 0.173335 };
+    for (size_t i = 0; i < 3; ++ i) {
+        INFO("layer " << i);
+        CHECK_THAT(plan.layers[i].height, WithinAbs(expected[i], 2e-6));
+        // No tolerance in the bounds assertions: the guard already moved the ideal heights inside.
+        CHECK(plan.layers[i].height < 0.28);
+        CHECK(plan.layers[i].height > 0.08);
+    }
+    // Saturate is not capped: its step is the range limit, above kGradedStepCap.
+    CHECK(plan.step > kGradedStepCap);
+    double height_sum = 0.;
+    for (const OrganicSupportOutputLayer &layer : plan.layers)
+        height_sum += layer.height;
+    CHECK_THAT(height_sum, WithinAbs(plan.band_top_z - plan.band_bottom_z, 1e-9));
+}
+
+// Degenerate case of the graded rule: the mean sits on a height bound, so the widest legal gradient is
+// empty and the plan is the equal split.
+TEST_CASE("A top-interface band degenerates to an equal split when its mean sits on a height bound",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // 0.1 mm grid: entry 7 is [0.7, 0.8]. Three source slabs (5..7) stand on 0.5 and end at 0.86, so
+    // D = 0.36 = 3 * 0.12 on both a 0.12 maximum and a 0.12 minimum.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.1));
+    REQUIRE(grid.size() == 10);
+    CHECK_THAT(grid.z(7), WithinAbs(0.8, 1e-12));
+
+    SECTION("D = N * max_height") {
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.86, 0.08, 0.12, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.band_top_z - plan.band_bottom_z, WithinAbs(3. * 0.12, 1e-9));
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.12, 1e-9));
+    }
+    SECTION("D = N * min_height") {
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.86, 0.12, 0.15, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.band_top_z - plan.band_bottom_z, WithinAbs(3. * 0.12, 1e-9));
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.12, 1e-9));
+    }
+}
+
+// The feasibility domain is the same for every shape: a split exists exactly when N * min <= D <=
+// N * max. Below the minimum the mean is already too thin; above the maximum it is too thick.
+TEST_CASE("A top-interface band refuses a band that no split of its layers can fill",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // 0.1 mm grid, entries 5..7 are the band on 0.5, the requested top 0.89 leaves D = 0.39.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.1));
+    REQUIRE_THAT(grid.z(7) - grid.z(4), WithinAbs(0.3, 1e-12));
+
+    SECTION("a band thinner than N * min_layer_height is refused") {
+        // 3 * 0.14 = 0.42 > 0.39: splitting only makes pieces thinner.
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.89, 0.14, 0.28, OrganicBandHeightMode::Graded);
+        CHECK(3. * 0.14 > 0.39);
+        CHECK(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == TopLocalRefusalReason::BelowMinHeight);
+        CHECK(plan.layers.empty());
+    }
+    SECTION("a band thicker than N * max_layer_height is refused") {
+        // 3 * 0.12 = 0.36 < 0.39.
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.89, 0.08, 0.12, OrganicBandHeightMode::Graded);
+        CHECK(3. * 0.12 < 0.39);
+        CHECK(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == TopLocalRefusalReason::InfeasibleSplit);
+        CHECK(plan.layers.empty());
+    }
+}
+
+// Micron flooring applies to the internal boundaries only: the equal split of 0.68 mm into three
+// layers lands on 0.226666 / 0.226667 / 0.226667. The last layer is one micron taller than the first,
+// which is why the monotonicity rule carries kGradedGuard instead of demanding a strict fall.
+TEST_CASE("A top-interface band floors its internal boundaries to the micron and keeps the top exact",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28, OrganicBandHeightMode::Equal);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+    const double expected[3] = { 0.226666, 0.226667, 0.226667 };
+    for (size_t i = 0; i < 3; ++ i) {
+        INFO("layer " << i);
+        CHECK_THAT(plan.layers[i].height, WithinAbs(expected[i], 1e-9));
+    }
+    // Strict monotonicity does not hold, but the guard does: the rise is one micron.
+    CHECK(plan.layers[1].height > plan.layers[0].height);
+    CHECK(plan.layers[1].height - plan.layers[0].height <= kGradedGuard);
+    CHECK(plan.layers[0].height >= plan.layers[1].height - kGradedGuard);
+    // The two internal boundaries are floored; the top is the floored request itself, bit for bit.
+    CHECK_THAT(plan.layers[0].print_z, WithinAbs(0.426666, 1e-9));
+    CHECK_THAT(plan.layers[1].print_z, WithinAbs(0.653333, 1e-9));
+    CHECK_THAT(plan.layers[2].print_z, WithinAbs(plan.band_top_z, 1e-12));
+    double height_sum = 0.;
+    for (const OrganicSupportOutputLayer &layer : plan.layers)
+        height_sum += layer.height;
+    CHECK_THAT(height_sum, WithinAbs(0.68, 1e-9));
+}
+
+// A boundary that lands on a grid layer top would be folded into the layer printed there by the
+// downstream support layer grouping, moving the boundary and breaking the planned heights. The plan is
+// refused and never nudged off the top.
+TEST_CASE("A top-interface band refuses a boundary that lands on a grid layer top",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // A 0.2 mm grid whose seventh entry is only 0.1 mm thick and whose eighth is 0.3 mm: the band covers
+    // entries 5..7 (1.0 .. 1.5) and a top at 1.6 leaves D = 0.6. An equal split puts the internal
+    // boundaries at 1.2 and 1.4, both grid layer tops (entries 5 and 6).
+    const TreeSupportLayerGrid grid = make_top_band_grid({ 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.1, 0.3 });
+    REQUIRE(grid.size() == 9);
+    CHECK_THAT(grid.z(4), WithinAbs(1.0, 1e-12));
+    CHECK_THAT(grid.z(5), WithinAbs(1.2, 1e-12));
+    CHECK_THAT(grid.z(7), WithinAbs(1.5, 1e-12));
+
+    const OrganicInterfaceBandPlan refused =
+        plan_top_interface_band(grid, 7, 3, 3, 1.6, 0.08, 0.28, OrganicBandHeightMode::Equal);
+    CHECK(refused.result == TopLocalOutputLayerResult::Refused);
+    CHECK(refused.refusal == TopLocalRefusalReason::BoundaryOnGridTop);
+    CHECK(refused.layers.empty());
+
+    // The same grid with a top at 1.65 puts the boundaries at 1.216666 and 1.433333, clear of every
+    // grid top: accepted, so the refusal is about the boundary and not the grid shape.
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 7, 3, 3, 1.65, 0.08, 0.28, OrganicBandHeightMode::Equal);
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    for (const OrganicSupportOutputLayer &layer : plan.layers) {
+        CHECK_THAT(layer.height, WithinAbs(0.65 / 3., kGradedGuard));
+        CHECK(layer.height > 0.08);
+        CHECK(layer.height < 0.28);
+    }
+}
+
+// No maximum height means the whole band is split equally; the minimum is still enforced.
+TEST_CASE("A top-interface band with no maximum height falls back to an equal split",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // Entries 5..7 of a 0.2 mm grid stand on 1.0; a top at 1.75 leaves D = 0.75, an equal 0.25 each.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    for (const double no_max : { 0., -1. }) {
+        INFO("max_height " << no_max);
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, no_max, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.25, 1e-9));
+    }
+    // No maximum does not switch the minimum off: 3 * 0.3 = 0.9 > 0.75.
+    const OrganicInterfaceBandPlan too_thin =
+        plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.3, 0., OrganicBandHeightMode::Graded);
+    CHECK(too_thin.result == TopLocalOutputLayerResult::Refused);
+    CHECK(too_thin.refusal == TopLocalRefusalReason::BelowMinHeight);
+    CHECK(too_thin.layers.empty());
+}
+
+// A variable layer height grid: the band fences and grid tops come from the real grid, not from a
+// nominal layer height, and the internal boundaries must still clear every unequal grid top.
+TEST_CASE("A top-interface band plans a variable layer height grid on its own grid tops",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // 0.20 / 0.24 alternating grid. Entry 7 is a 0.24 mm slab [1.52, 1.76]; the band covers entries
+    // 5..7 and stands on grid.z(4) = 1.08. The next grid top is 1.96, so a 0.12 gap asks for 1.84.
+    const TreeSupportLayerGrid grid = make_top_band_grid({ 0.2, 0.24, 0.2, 0.24, 0.2, 0.24, 0.2, 0.24, 0.2, 0.24 });
+    REQUIRE(grid.size() == 10);
+    REQUIRE_THAT(grid.h(7), WithinAbs(0.24, 1e-12));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 7, 3, 3, 1.84, 0.08, 0.28, OrganicBandHeightMode::Graded);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    // The fences and the top come from the grid and the floored request.
+    CHECK_THAT(plan.band_bottom_z, WithinAbs(grid.z(7 - 3), 1e-12));
+    CHECK_THAT(plan.band_bottom_z, WithinAbs(1.08, 1e-9));
+    CHECK_THAT(plan.band_top_z, WithinAbs(std::floor(1.84 * 1e6) / 1e6, 1e-12));
+    CHECK_THAT(plan.band_top_z, WithinAbs(1.84, 1e-9));
+    CHECK_THAT(plan.band_top_z - plan.band_bottom_z, WithinAbs(0.76, 1e-9));
+    for (size_t i = 0; i < plan.layers.size(); ++ i) {
+        const OrganicSupportOutputLayer &layer = plan.layers[i];
+        INFO("layer " << i << " bottom " << layer.bottom_z << " top " << layer.print_z
+                      << " height " << layer.height);
+        CHECK(layer.height >= 0.08 - 1e-9);
+        CHECK(layer.height <= 0.28 + 1e-9);
+        if (i > 0)
+            CHECK(layer.height <= plan.layers[i - 1].height + kGradedGuard);
+        // No internal boundary lands within EPSILON of any grid top.
+        if (i + 1 < plan.layers.size())
+            for (size_t g = 0; g < grid.size(); ++ g)
+                CHECK(std::abs(layer.print_z - grid.z(LayerIndex(g))) > EPSILON);
+    }
+    CHECK_THAT(plan.layers[0].height, WithinAbs(0.273333, 2e-6));
+    CHECK_THAT(plan.layers[1].height, WithinAbs(0.253333, 2e-6));
+    CHECK_THAT(plan.layers[2].height, WithinAbs(0.233334, 2e-6));
+    CHECK(plan.step > 0.);
+}
+
+// The A2 column of the rule table (§2.2): 0.2 mm uniform grid with A = 1.0 (grid.z(4)), min 0.08,
+// max 0.28, D = 0.2 * (N + 1) - gap, step cap kGradedStepCap. The table heights are exact-decimal
+// values; the planner floors its internal boundaries to the micron, so a height may differ from the
+// table by one micron - inside kGradedGuard and the 2e-6 comparison tolerance of the A2 sequence.
+TEST_CASE("Every row of the graded top-interface band table lands on the documented heights",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    struct Row
+    {
+        double              gap;
+        size_t              layers;
+        std::vector<double> heights;
+    };
+    const std::vector<Row> rows = {
+        { 0.12, 2, { 0.25, 0.23 } },
+        { 0.12, 3, { 0.246666, 0.226667, 0.206667 } },
+        { 0.12, 4, { 0.25, 0.23, 0.21, 0.19 } },
+        { 0.12, 5, { 0.256, 0.236, 0.216, 0.196, 0.176 } },
+        { 0.15, 2, { 0.235, 0.215 } },
+        { 0.15, 3, { 0.236666, 0.216667, 0.196667 } },
+        { 0.15, 4, { 0.2425, 0.222499, 0.202501, 0.1825 } },
+        { 0.15, 5, { 0.25, 0.23, 0.21, 0.19, 0.17 } },
+        { 0.10, 2, { 0.26, 0.24 } },
+        { 0.10, 3, { 0.253333, 0.233333, 0.213334 } },
+        { 0.10, 4, { 0.255, 0.235, 0.215, 0.195 } },
+        { 0.10, 5, { 0.26, 0.24, 0.22, 0.20, 0.18 } },
+        { 0.05, 2, { 0.279999, 0.270001 } },
+        { 0.05, 3, { 0.27, 0.25, 0.23 } },
+        { 0.05, 4, { 0.2675, 0.2475, 0.2275, 0.2075 } },
+        { 0.05, 5, { 0.27, 0.25, 0.23, 0.21, 0.19 } },
+    };
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(12, 0.2));
+    for (const Row &row : rows) {
+        INFO("gap " << row.gap << " N " << row.layers);
+        REQUIRE(row.heights.size() == row.layers);
+        // A = grid.z(4) = 1.0 and the owning layer is the grid top above it, so contact_top_z is that
+        // top minus the gap: the band depth D is 0.2 * (N + 1) - gap.
+        const LayerIndex c = LayerIndex(4 + row.layers);
+        const double contact_top_z = 1.0 + 0.2 * double(row.layers + 1) - row.gap;
+        REQUIRE(contact_top_z + EPSILON < grid.z(c + 1));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, c, row.layers, row.layers, contact_top_z, 0.08, 0.28,
+                                    OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == row.layers);
+        CHECK_THAT(plan.band_bottom_z, WithinAbs(1.0, 1e-9));
+        CHECK_THAT(plan.band_top_z, WithinAbs(contact_top_z, 1e-6));
+        double height_sum = 0.;
+        for (size_t i = 0; i < row.layers; ++ i) {
+            const OrganicSupportOutputLayer &layer = plan.layers[i];
+            INFO("layer " << i << " height " << layer.height);
+            CHECK_THAT(layer.height, WithinAbs(row.heights[i], 2e-6));
+            // The guard keeps every height strictly inside the bounds.
+            CHECK(layer.height > 0.08);
+            CHECK(layer.height < 0.28);
+            // Non-increasing within the guard, and contiguous.
+            if (i > 0) {
+                CHECK(layer.height <= plan.layers[i - 1].height + kGradedGuard);
+                CHECK_THAT(layer.bottom_z, WithinAbs(plan.layers[i - 1].print_z, 1e-12));
+            }
+            height_sum += layer.height;
+        }
+        // The heights telescope to D and the top boundary is T itself.
+        CHECK_THAT(height_sum, WithinAbs(plan.band_top_z - plan.band_bottom_z, 1e-9));
+        CHECK_THAT(height_sum, WithinAbs(0.2 * double(row.layers + 1) - row.gap, 2e-6));
+        CHECK_THAT(plan.layers.back().print_z, WithinAbs(plan.band_top_z, 1e-12));
+        CHECK_THAT(plan.layers.front().bottom_z, WithinAbs(plan.band_bottom_z, 1e-12));
+        // A2 is capped. The gap 0.05, N=2 row is the one range-limited case (mean too close to max).
+        CHECK(plan.step > 0.);
+        CHECK(plan.step <= kGradedStepCap + 1e-12);
+    }
+}
+
+// The five degenerate cases of the graded rule all end on the same equal split (`step == 0`). They are
+// the contract that keeps the graded sequence from inventing a gradient where none can be told apart
+// from the micron floor or from a bound.
+TEST_CASE("A top-interface band degenerates to an equal split in all five documented cases",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    SECTION("mode Equal") {
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, 0.28, OrganicBandHeightMode::Equal);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.25, 1e-9));
+    }
+    SECTION("N == 1") {
+        // A maximum larger than the depth leaves the range free, so only the single layer (which has
+        // no neighbour to differ from) degenerates the rule.
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 1, 1.7, 0.08, 0.8, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 1);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        CHECK_THAT(plan.layers.front().height, WithinAbs(0.7, 1e-9));
+        CHECK_THAT(plan.layers.front().bottom_z, WithinAbs(1.0, 1e-9));
+        CHECK_THAT(plan.layers.front().print_z, WithinAbs(1.7, 1e-9));
+    }
+    SECTION("the mean sits on min_height or max_height") {
+        // 0.1 mm grid, D = 0.36 with N = 3: the mean 0.12 is max (max = 0.12) or min (min = 0.12).
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.1));
+        const double bounds[2][2] = { { 0.08, 0.12 }, { 0.12, 0.15 } };
+        for (const auto &bound : bounds) {
+            INFO("min " << bound[0] << " max " << bound[1]);
+            const OrganicInterfaceBandPlan plan =
+                plan_top_interface_band(grid, 7, 3, 3, 0.86, bound[0], bound[1], OrganicBandHeightMode::Graded);
+            REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+            REQUIRE(plan.layers.size() == 3);
+            CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+            for (const OrganicSupportOutputLayer &layer : plan.layers)
+                CHECK_THAT(layer.height, WithinAbs(0.12, 1e-9));
+        }
+    }
+    SECTION("max_height is not positive") {
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        for (const double max_height : { 0., -0.1, 0.5 * EPSILON }) {
+            INFO("max_height " << max_height);
+            const OrganicInterfaceBandPlan plan =
+                plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, max_height, OrganicBandHeightMode::Graded);
+            REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+            REQUIRE(plan.layers.size() == 3);
+            CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+            for (const OrganicSupportOutputLayer &layer : plan.layers)
+                CHECK_THAT(layer.height, WithinAbs(0.25, 1e-9));
+        }
+    }
+    SECTION("the gradient is finer than the guard") {
+        // N = 2 with a mean 1.5 micron below max_height: s_max = 2 * 1.5e-6 - 2e-6 = 1e-6, which is
+        // positive but below kGradedGuard, so the rule drops it and splits equally.
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 2, 2, 1.759997, 0.08, 0.28, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 2);
+        const double mean = (plan.band_top_z - plan.band_bottom_z) / 2.;
+        CHECK(0.28 - mean > 0.);
+        CHECK(2. * (0.28 - mean) - kGradedGuard < kGradedGuard);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        CHECK_THAT(plan.layers[0].height, WithinAbs(0.279998, 1e-9));
+        CHECK_THAT(plan.layers[1].height, WithinAbs(0.279999, 1e-9));
+    }
+}
+
+// A refused (or unneeded) band never installs half a stack: the planner emits no layer at all, and
+// every refusal carries its own reason.
+TEST_CASE("A refused top-interface band plan yields no layers", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const auto check_refused = [](const OrganicInterfaceBandPlan &plan, const TopLocalRefusalReason reason) {
+        CHECK(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == reason);
+        CHECK(plan.layers.empty());
+    };
+
+    SECTION("an index outside the grid") {
+        check_refused(plan_top_interface_band(grid, -1, 2, 2, 0.9, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+        // The topmost entry has no entry above it to bound the band top and name in the mapping.
+        check_refused(plan_top_interface_band(grid, 9, 2, 2, 2.1, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+        // The band would reach below the grid.
+        check_refused(plan_top_interface_band(grid, 1, 2, 2, 0.5, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+        // An empty band covers no source slab.
+        check_refused(plan_top_interface_band(grid, 7, 0, 3, 1.75, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+    }
+    SECTION("a raft layer inside the band") {
+        // The first two entries are raft layers; a band reaching the raft fence is refused.
+        const TreeSupportLayerGrid raft_grid = make_top_band_grid(std::vector<double>(10, 0.2), 2);
+        check_refused(plan_top_interface_band(raft_grid, 4, 3, 3, 1.0, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NotAnObjectLayer);
+    }
+    SECTION("the requested top already ends on the contact layer or crosses the next grid top") {
+        // Contact layer 3 spans [0.6, 0.8]; a top within EPSILON of 0.8 needs no band layer.
+        const OrganicInterfaceBandPlan on_top =
+            plan_top_interface_band(grid, 3, 3, 3, 0.8 + 0.5 * EPSILON, 0.08, 0.28, OrganicBandHeightMode::Graded);
+        CHECK(on_top.result == TopLocalOutputLayerResult::None);
+        CHECK(on_top.refusal == TopLocalRefusalReason::OnGridTop);
+        CHECK(on_top.layers.empty());
+        // A top at or within EPSILON of the next grid top 1.0 would be grouped there and lifted.
+        check_refused(plan_top_interface_band(grid, 3, 3, 3, 1.0 - 0.5 * EPSILON, 0.08, 0.28,
+                                               OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::CrossesNextGridTop);
+        check_refused(plan_top_interface_band(grid, 3, 3, 3, 1.05, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::CrossesNextGridTop);
+    }
+    SECTION("a non-finite input") {
+        const double nan  = std::numeric_limits<double>::quiet_NaN();
+        const double inf  = std::numeric_limits<double>::infinity();
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, nan, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, 1.75, inf, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, nan, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+        // Unlike the single-layer planner, +infinity is not read as "no maximum": it is non-finite.
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, inf, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+    }
+    SECTION("no output layers requested") {
+        check_refused(plan_top_interface_band(grid, 7, 3, 0, 1.75, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::InfeasibleSplit);
     }
 }

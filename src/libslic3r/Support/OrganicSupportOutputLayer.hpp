@@ -42,12 +42,15 @@ namespace TreeSupport3D {
 struct OrganicOutputLayerMapping
 {
     // G of the grid entry whose top the lowest layer of the plan stands on. Its print_z is that layer's
-    // bottom_z, so the plan is supported by that object layer instead of overhanging it.
+    // bottom_z, so the plan is supported by that object layer instead of overhanging it. On a band layer
+    // this is the band's lower fence `contact_layer - band_slabs`.
     LayerIndex source_layer_below { -1 };
-    // G of the grid entry directly above the finished slab - always `source_layer_below + 1`. This is the
-    // upper bound of the slab, NOT necessarily the object layer that owns the overhang: when
-    // `support_top_z_distance` spans more than one layer height, the overhang sits several entries further
-    // up the grid. Consumers must not read this as the overhang's owning layer.
+    // G of the grid entry above the finished material: always `source_layer_below + 1` on a single-slab
+    // plan, and the band's upper fence `contact_layer + 1` on a band layer (the band covers the source
+    // slabs `source_layer_below + 1 .. source_layer_above - 1`). This is the upper bound of the material,
+    // NOT necessarily the object layer that owns the overhang: when `support_top_z_distance` spans more
+    // than one layer height, the overhang sits several entries further up the grid. Consumers must not
+    // read this as the overhang's owning layer.
     LayerIndex source_layer_above { -1 };
     // O of the two entries above (TreeSupportLayerGrid::Entry::obj_layer_idx). Both are -1 on a raft layer;
     // a contact never stands on the raft contact as a top-local output layer, so a raft slab is never a
@@ -55,8 +58,9 @@ struct OrganicOutputLayerMapping
     // object layer directly above the slab, not the object layer the overhang belongs to.
     LayerIndex object_layer_below { -1 };
     LayerIndex object_layer_above { -1 };
-    // The source slab the output layer stands on: [source_bottom_z, source_next_top_z] in the grid frame,
-    // the Z span of the grid entry `source_layer_below`. A finishing stack stands on that entry's top
+    // The Z fence of the plan in the grid frame: [source_bottom_z, source_next_top_z] =
+    // [grid.z(source_layer_below), grid.z(source_layer_above)]. On a band layer it spans the whole band
+    // from its bottom fence to the grid top above the band. A finishing stack stands on that entry's top
     // (`source_next_top_z`) and reaches the requested gap Z above it: its material starts at the source
     // layer's top and ends inside the slab of the object layer above. A replacement stack stands on the
     // grid top one entry lower, which is the contact layer's own bottom (`source_next_top_z`): it spans the
@@ -69,7 +73,8 @@ struct OrganicOutputLayerMapping
     // contact of `source_layer_below + 1`, whose own material is deducted from that layer after the exclusion
     // volumes have trimmed it and after the support layers are grouped, but before the bed area and the belt
     // floor trim it (see generate_support_areas() in TreeSupport3D.cpp). Read it instead of guessing the
-    // contact layer from a print_z.
+    // contact layer from a print_z. A band layer spans several source slabs and leaves this -1: use
+    // `material_first` / `material_last` instead.
     LayerIndex material_layer { -1 };
     // A slab may need more than one output layer: material thicker than the support profile's maximum
     // layer height has to be split. `plan_index` is this layer's position in that plan, counted up from
@@ -78,6 +83,21 @@ struct OrganicOutputLayerMapping
     // bottom_z is an output-layer top and not a grid Z.
     size_t     plan_index { 0 };
     size_t     plan_size  { 1 };
+    // Graded top-interface band (plan_top_interface_band()): a single-layer plan is not a band and
+    // leaves `band_slabs` 0, `band_index` 0 and `band_size` 1. On a band layer:
+    //   `band_slabs`      M, the number of source slabs the band covers
+    //                     (`source_layer_below + 1 .. source_layer_above - 1`);
+    //   `band_index`      the layer's position in the band, counted up from the bottom;
+    //   `band_size`       N, the number of output layers of the band;
+    //   `material_first`, `material_last`  the lowest and highest source slab (G) whose Z span overlaps
+    //                     this layer's Z range. A band layer may straddle several source slabs; a layer
+    //                     whose Z range lies entirely above the highest source slab overlaps none and
+    //                     leaves both at -1, which an installer must read as "no material", not guess.
+    size_t     band_slabs     { 0 };
+    size_t     band_index     { 0 };
+    size_t     band_size      { 1 };
+    LayerIndex material_first { -1 };
+    LayerIndex material_last  { -1 };
 };
 
 // A support layer that prints between two object layers. `height` is the material thickness it really
@@ -124,8 +144,9 @@ enum class TopLocalRefusalReason
     // layer would reach into the object layer above, or be grouped with the layer printed at that top and
     // lifted by the support layer grouping, which narrows the gap.
     CrossesNextGridTop,
-    // Refused: the slab stands on a raft layer (`obj_layer_idx < 0`). The raft-to-object gap belongs to
-    // the raft contact, and a raft layer owns no object layer to map an output layer onto.
+    // Refused: the slab stands on a raft layer (`obj_layer_idx < 0`), or a graded band contains one
+    // anywhere between its lower fence and its contact layer. The raft-to-object gap belongs to the raft
+    // contact, and a raft layer owns no object layer to map an output layer onto.
     NotAnObjectLayer,
     // Refused: the material to print is thinner than `min_layer_height`. Splitting can only make the
     // pieces thinner, so no plan exists; ending the support higher would narrow the gap, which a refusal
@@ -137,6 +158,19 @@ enum class TopLocalRefusalReason
     // printed by the object, and the support layer grouping would fold the two together, so there is no
     // self-consistent Z to print at.
     LayerOnGridTop,
+    // Refused: an internal boundary of a graded band lands within EPSILON of a grid layer top. That Z is a
+    // print_z of the object (or of a support layer printed on the grid), and the support layer grouping
+    // would fold the two together, so the boundary's height could not be trusted. The boundary is never
+    // nudged off the top: the plan is refused and the gap stays wider.
+    BoundaryOnGridTop,
+    // Refused: the band heights stopped being non-increasing beyond kGradedGuard. The chosen step and the
+    // micron flooring make this unreachable; it is a defensive assertion, and a plan that failed it would
+    // not be the graded shape it promises, so it is refused rather than re-sorted.
+    NotMonotone,
+    // Refused: an input (contact_top_z, min_height or max_height) is not finite. A NaN compares false
+    // against every bound and would slip through the feasibility checks; infinity is not a printable
+    // height. plan_top_interface_band() therefore requires finite arguments.
+    NonFinite,
 };
 
 // Where the material of a top-local stack comes from.
@@ -245,6 +279,117 @@ struct OrganicTopLocalPlan
 [[nodiscard]] OrganicTopLocalPlan plan_top_local_layers_replacing_contact(
     const TreeSupportLayerGrid &grid, LayerIndex contact_layer, double contact_top_z,
     double min_height, double max_height);
+
+// How plan_top_interface_band() chooses the heights of a top-interface band when more than one split of
+// its material is legal.
+enum class OrganicBandHeightMode
+{
+    // Every layer is D / N high: the equal split, the shape the single-layer planner produces.
+    Equal,
+    // A2: arithmetic heights, non-increasing from the bottom up, with the step capped at kGradedStepCap.
+    Graded,
+    // A1: arithmetic heights, non-increasing from the bottom up, using the widest step the height bounds
+    // allow. The bottom layer reaches (almost) max_height and the top one (almost) min_height.
+    Saturate,
+};
+
+// Largest height difference between two adjacent layers of a Graded band, mm per layer: the bottom
+// layer is at most this much thicker than the one above it. The graded rule's chosen default; it keeps
+// the Flow change from layer to layer gentle instead of jumping to the full range.
+inline constexpr double kGradedStepCap = 0.02;
+
+// Guard of the graded heights, mm: two micron cells, the resolution floor_micron() rounds to. It is
+// subtracted from the widest legal gradient so that micron flooring cannot push a height over
+// max_height or under min_height, and it is the tolerance of the monotonicity check (an equal split may
+// differ by one micron between adjacent layers after flooring).
+inline constexpr double kGradedGuard = 2e-6;
+
+// The Z plan of a top-interface band: the support layers that print the material of the source slabs
+// `contact_layer - band_slabs + 1 .. contact_layer` between the grid top below them and the requested
+// top Z. Like OrganicTopLocalPlan it decides boundaries, heights, the G/O mapping and the P order only;
+// the polygons are the caller's.
+//
+// `band_slabs` (M) is the number of source slabs the band covers and `out_layers` (N) the number of
+// output layers. The graded rules are designed for N == M - a band does not add interface layers - but
+// the arithmetic only needs N >= 1. The band spans [band_bottom_z, band_top_z] with
+// band_bottom_z = grid.z(contact_layer - M) and band_top_z = floor_micron(contact_top_z).
+//
+// The plan is legal exactly when N * min_height <= D <= N * max_height, D = band_top_z - band_bottom_z,
+// with a non-positive maximum meaning "no maximum". Inside that domain the ideal heights are:
+//   Equal    - D / N;
+//   Graded   - arithmetic, non-increasing bottom to top, step min(s_max, kGradedStepCap);
+//   Saturate - arithmetic, non-increasing bottom to top, step s_max;
+// where s_max = max(0, (2 * min(max_height - D / N, D / N - min_height) - kGradedGuard) / (N - 1)).
+// A step below kGradedGuard degenerates to 0, as do N == 1, a mean on either bound and a non-positive
+// maximum: the plan is then the equal split.
+//
+// Only the internal boundaries are floored to the micron; the top boundary is band_top_z itself, so the
+// heights sum to D exactly and the requested gap is never narrowed. The plan is accepted only if every
+// height is printable, no internal boundary lands within EPSILON of any grid layer top (the downstream
+// support layer grouping would fold the two together) and the heights stay non-increasing within
+// kGradedGuard. A refusal yields no layers, never a repaired number: the caller falls back to the
+// single-layer plans, which leave the gap wider and never narrower.
+//
+// The grid is read only: G and O are recorded in the mapping, no entry is added, moved or rewritten,
+// and no object layer is touched.
+struct OrganicInterfaceBandPlan
+{
+    TopLocalOutputLayerResult result  { TopLocalOutputLayerResult::None };
+    TopLocalRefusalReason     refusal { TopLocalRefusalReason::None };
+    // G of the contact layer: the topmost source slab of the band.
+    LayerIndex                contact_layer { -1 };
+    // M: number of source slabs the band covers (contact_layer - band_slabs + 1 .. contact_layer).
+    size_t                    band_slabs { 0 };
+    // N: number of output layers of the plan.
+    size_t                    out_layers { 0 };
+    // The band's Z fence: band_bottom_z = grid.z(contact_layer - band_slabs), band_top_z =
+    // floor_micron(contact_top_z).
+    double                    band_bottom_z { 0. };
+    double                    band_top_z { 0. };
+    // The ideal height decrement between adjacent layers, mm. 0. means the plan is an equal split: mode
+    // Equal and every degenerate case of the graded rule end here, so `step > 0` is the "graded" flag.
+    double                    step { 0. };
+    // P order: ascending print_z, contiguous, bottom-up. Empty unless `result == Added`.
+    std::vector<OrganicSupportOutputLayer> layers;
+};
+
+// Plan the output layers of a top-interface band: the source slabs `contact_layer - band_slabs + 1 ..
+// contact_layer` (M = band_slabs slabs) are re-split into `out_layers` (N) support layers that fill the
+// band from `A = grid.z(contact_layer - band_slabs)` up to `T = floor_micron(contact_top_z)`.
+//
+// Contract:
+//   - `contact_layer` and the band fences must lie in the grid: `contact_layer - band_slabs >= 0` and
+//     `contact_layer + 1 < grid.size()`, and every entry `contact_layer - band_slabs .. contact_layer`
+//     must be an object layer. A raft layer anywhere in the band (the fence below it included) is
+//     Refused as NotAnObjectLayer; an index outside the grid is Refused as OutsideGrid; `out_layers == 0`
+//     is Refused as InfeasibleSplit.
+//   - with `T = floor_micron(contact_top_z)`, `T > grid.z(contact_layer) + EPSILON` is required: otherwise
+//     the requested gap already ends on the contact layer's top and the result is None (OnGridTop) with
+//     no layers. A `T` at or within EPSILON below `grid.z(contact_layer + 1)` is Refused as
+//     CrossesNextGridTop, exactly as plan_top_local_layers() refuses it: the grouping would lift the
+//     band onto that top and narrow the gap.
+//   - any non-finite input is Refused as NonFinite. Unlike plan_top_local_layers(), this planner does not
+//     read +infinity as "no maximum": pass a non-positive maximum for that.
+//   - `D = T - A`, `mean = D / N`. A split exists exactly when `N * min_height <= D <= N * max_height`
+//     (no upper bound when `max_height <= EPSILON`). Below the minimum is Refused as BelowMinHeight, above
+//     the maximum as InfeasibleSplit; gradient and equal split share the domain.
+//   - the ideal heights follow `mode` and the degenerate cases documented on OrganicInterfaceBandPlan:
+//     `mode == Equal`, `N == 1`, `mean` on either bound, `max_height <= EPSILON` or a step below
+//     kGradedGuard all produce the equal split `D / N` and `step == 0`.
+//   - internal boundaries `b[i] = floor_micron(A + sum_{j <= i} h[j])` for `i = 1 .. N-1`; `b[N] = T`
+//     exactly. So `sum(height) == D` and the top layer ends on `T`, never a micron above it.
+//   - every layer is accepted fail-closed in order: `height <= EPSILON` or over `max_height + EPSILON`
+//     is Refused as InfeasibleSplit, `height < min_height - EPSILON` as BelowMinHeight, an internal
+//     boundary within EPSILON of any grid top as BoundaryOnGridTop, and `height > previous + kGradedGuard`
+//     as NotMonotone. Nothing is rounded into shape: a refused plan yields no layers.
+//   - each layer's mapping names the band (`band_slabs`, `band_index`, `band_size`), keeps
+//     `source_layer_below = contact_layer - band_slabs` and `source_layer_above = contact_layer + 1`,
+//     carries `plan_index`/`plan_size` and the source-slab range `material_first .. material_last` its
+//     Z range overlaps (both -1 for a layer entirely above the highest source slab).
+//   - the grid is only read: no entry is added, moved or rewritten and no object layer is touched.
+[[nodiscard]] OrganicInterfaceBandPlan plan_top_interface_band(
+    const TreeSupportLayerGrid &grid, LayerIndex contact_layer, size_t band_slabs, size_t out_layers,
+    double contact_top_z, double min_height, double max_height, OrganicBandHeightMode mode);
 
 // The real material one output-layer stack prints, traced back to the support layer it stands on.
 //

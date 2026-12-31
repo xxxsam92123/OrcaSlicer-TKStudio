@@ -185,6 +185,152 @@ OrganicTopLocalPlan plan_top_local_layers_replacing_contact(
                       OrganicTopLocalPlacement::ReplaceContactSlab);
 }
 
+OrganicInterfaceBandPlan plan_top_interface_band(
+    const TreeSupportLayerGrid &grid, const LayerIndex contact_layer, const size_t band_slabs,
+    const size_t out_layers, const double contact_top_z, const double min_height,
+    const double max_height, const OrganicBandHeightMode mode)
+{
+    OrganicInterfaceBandPlan plan;
+    plan.contact_layer = contact_layer;
+    plan.band_slabs     = band_slabs;
+    plan.out_layers     = out_layers;
+    // A refusal never leaves a partial plan behind: the sequence is validated completely before any
+    // layer is emitted.
+    const auto refuse = [&plan](const TopLocalRefusalReason reason) {
+        plan.result  = TopLocalOutputLayerResult::Refused;
+        plan.refusal = reason;
+        return plan;
+    };
+
+    // A NaN compares false against every bound and would slip through the checks below; an infinite
+    // height is not a printable height. Reject both before any arithmetic.
+    if (! std::isfinite(contact_top_z) || ! std::isfinite(min_height) || ! std::isfinite(max_height))
+        return refuse(TopLocalRefusalReason::NonFinite);
+    // The band needs the entry above the contact layer (to bound its top and to name in the mapping) and
+    // the fence below its lowest source slab, both inside the grid.
+    if (contact_layer < 0 || size_t(contact_layer) + 1 >= grid.size() || band_slabs == 0 ||
+        band_slabs > size_t(contact_layer))
+        return refuse(TopLocalRefusalReason::OutsideGrid);
+    if (out_layers == 0)
+        return refuse(TopLocalRefusalReason::InfeasibleSplit);
+
+    const LayerIndex bottom_entry = contact_layer - LayerIndex(band_slabs);
+    // Every entry from the lower fence through the contact layer must be an object layer: a raft layer
+    // owns no object layer to map a band layer onto, and its own top belongs to the raft contact.
+    for (LayerIndex g = bottom_entry; g <= contact_layer; ++ g)
+        if (size_t(g) < grid.raft_layers || grid.entries[size_t(g)].obj_layer_idx < 0)
+            return refuse(TopLocalRefusalReason::NotAnObjectLayer);
+
+    const double band_top_z = floor_micron(contact_top_z);
+    if (band_top_z <= grid.z(contact_layer) + EPSILON) {
+        // The request already ends on the contact layer's top: no output layer is needed, as in
+        // plan_top_local_layers().
+        plan.refusal = TopLocalRefusalReason::OnGridTop;
+        return plan;
+    }
+    if (band_top_z + EPSILON >= grid.z(contact_layer + 1))
+        return refuse(TopLocalRefusalReason::CrossesNextGridTop);
+
+    const double band_bottom_z = grid.z(bottom_entry);
+    plan.band_bottom_z = band_bottom_z;
+    plan.band_top_z    = band_top_z;
+    const double depth = band_top_z - band_bottom_z;
+    const double mean  = depth / double(out_layers);
+
+    // A split of any shape exists exactly when the mean sits inside [min_height, max_height]; the graded
+    // and the equal rule share that domain and differ only in the shape inside it.
+    if (depth < double(out_layers) * min_height - EPSILON)
+        return refuse(TopLocalRefusalReason::BelowMinHeight);
+    if (max_height > EPSILON && depth > double(out_layers) * max_height + EPSILON)
+        return refuse(TopLocalRefusalReason::InfeasibleSplit);
+
+    // Ideal heights, bottom up. `step` stays 0 whenever the plan is an equal split: mode Equal, one
+    // layer, no maximum, a mean sitting on either bound, or a gradient finer than the micron guard.
+    std::vector<double> ideal(out_layers, mean);
+    double              step = 0.;
+    if (mode != OrganicBandHeightMode::Equal && out_layers > 1 && max_height > EPSILON) {
+        const double s_max = std::max(0., (2. * std::min(max_height - mean, mean - min_height) -
+                                           kGradedGuard) / double(out_layers - 1));
+        step = mode == OrganicBandHeightMode::Saturate ? s_max : std::min(s_max, kGradedStepCap);
+        if (step < kGradedGuard)
+            step = 0.;
+        if (step > 0.)
+            for (size_t i = 0; i < out_layers; ++ i)
+                ideal[i] = mean + step * (double(out_layers - 1) / 2. - double(i));
+    }
+
+    // Internal boundaries are floored to the micron; the top boundary is the floored request itself, so
+    // the heights telescope to exactly `depth` and the requested gap is never narrowed. `boundaries[N]`
+    // is `band_top_z`, never a floored sum that could land a micron above it.
+    std::vector<double> boundaries(out_layers + 1);
+    boundaries[0] = band_bottom_z;
+    double accumulated = 0.;
+    for (size_t i = 1; i < out_layers; ++ i) {
+        accumulated += ideal[i - 1];
+        boundaries[i] = floor_micron(band_bottom_z + accumulated);
+    }
+    boundaries[out_layers] = band_top_z;
+
+    // Per-layer acceptance, fail-closed. A failed layer refuses the whole band; nothing is clamped or
+    // nudged into shape.
+    std::vector<double> heights(out_layers);
+    for (size_t i = 1; i <= out_layers; ++ i) {
+        const double height = boundaries[i] - boundaries[i - 1];
+        heights[i - 1] = height;
+        // Indistinguishable from zero: the downstream layer grouping would fold it into its neighbour.
+        if (height <= EPSILON)
+            return refuse(TopLocalRefusalReason::InfeasibleSplit);
+        if (height < min_height - EPSILON)
+            return refuse(TopLocalRefusalReason::BelowMinHeight);
+        if (max_height > EPSILON && height > max_height + EPSILON)
+            return refuse(TopLocalRefusalReason::InfeasibleSplit);
+        // An internal boundary at a grid top would be grouped with the layer printed there and lifted
+        // off the boundary this plan promised. The top boundary is already bounded by the grid checks.
+        if (i < out_layers)
+            for (size_t g = 0; g < grid.size(); ++ g)
+                if (std::abs(boundaries[i] - grid.z(LayerIndex(g))) <= EPSILON)
+                    return refuse(TopLocalRefusalReason::BoundaryOnGridTop);
+        if (i > 1 && height > heights[i - 2] + kGradedGuard)
+            return refuse(TopLocalRefusalReason::NotMonotone);
+    }
+
+    // Everything passed: emit the layers. Every mapping field is derived from the grid and the band
+    // fence; the source-slab range is the Z overlap of this layer with the source slabs of the band.
+    plan.layers.reserve(out_layers);
+    for (size_t i = 1; i <= out_layers; ++ i) {
+        OrganicSupportOutputLayer layer;
+        layer.bottom_z = boundaries[i - 1];
+        layer.print_z  = boundaries[i];
+        layer.height   = heights[i - 1];
+        OrganicOutputLayerMapping &mapping = layer.mapping;
+        mapping.source_layer_below = bottom_entry;
+        mapping.source_layer_above = contact_layer + 1;
+        mapping.object_layer_below = grid.entries[size_t(bottom_entry)].obj_layer_idx;
+        mapping.object_layer_above = grid.entries[size_t(contact_layer) + 1].obj_layer_idx;
+        mapping.source_bottom_z    = band_bottom_z;
+        mapping.source_next_top_z  = grid.z(contact_layer + 1);
+        mapping.plan_index         = i - 1;
+        mapping.plan_size          = out_layers;
+        mapping.band_slabs         = band_slabs;
+        mapping.band_index         = i - 1;
+        mapping.band_size          = out_layers;
+        LayerIndex material_first = -1;
+        LayerIndex material_last  = -1;
+        for (LayerIndex g = bottom_entry + 1; g <= contact_layer; ++ g)
+            if (grid.bottom_z(g) < layer.print_z && layer.bottom_z < grid.z(g)) {
+                if (material_first < 0)
+                    material_first = g;
+                material_last = g;
+            }
+        mapping.material_first = material_first;
+        mapping.material_last  = material_last;
+        plan.layers.emplace_back(std::move(layer));
+    }
+    plan.step   = step;
+    plan.result = TopLocalOutputLayerResult::Added;
+    return plan;
+}
+
 Polygons top_local_output_material(const Polygons &contact_area, const Polygons &source_layer)
 {
     // A stack may print only material its source layer really holds. Clipping only ever shrinks the
