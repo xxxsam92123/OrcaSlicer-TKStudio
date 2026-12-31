@@ -1766,7 +1766,7 @@ TEST_CASE("An organic top gap keeps the object's layers and only its top interfa
             std::abs(layer->print_z - expected.top) < 1e-9;
         if (band_layer) {
             ++ finishing_layers;
-            REQUIRE(band_index >= 0 && size_t(band_index) < expected.band_heights.size());
+            REQUIRE((band_index >= 0 && size_t(band_index) < expected.band_heights.size()));
             CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(expected.band_heights[size_t(band_index)], 1e-6));
             CHECK(layer->height >= po.slicing_parameters().min_layer_height - EPSILON);
             CHECK(layer->height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
