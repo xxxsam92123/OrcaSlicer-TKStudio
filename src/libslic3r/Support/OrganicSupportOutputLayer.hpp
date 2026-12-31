@@ -15,6 +15,7 @@
 #include "libslic3r/Polygon.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <optional>
 #include <vector>
@@ -481,6 +482,12 @@ struct OrganicPostTrimStack
     bool     clear_of_others { true };
     // The stack replaces its contact layer's material, so that layer gave the claim up.
     bool     replaces { false };
+
+    // A top-interface band (check_and_install_top_interface_band()) is accounted for as one stack per
+    // source slab: `claimed` is that slab's claim_k, `printed` the band material its claim is compared
+    // against, `contact_excluded` the source layer's own trim mask, `replaces` true, and every slab of
+    // the band carries the band's `layer_group`. The band's layers stand on each other, so sharing the
+    // group withdraws the whole band at once, and each source layer still takes back only its own claim.
 };
 
 // What the post-trim account decided for one installed stack.
@@ -538,6 +545,124 @@ struct OrganicPostTrimAccount
     OrganicOutputLayerMaterial material, const Polygons &source_material,
     const OrganicSupportMaterialSlab &slab, const std::optional<Polygons> &object_collision,
     const Polygons &other_support, bool replaces_source_material = false);
+
+// One source layer of a top-interface band: the grid entry the band prints its material from, and what
+// that layer still holds for this band. The band installer takes the source layers explicitly for the
+// same reason the single-slab installer takes `source_material` explicitly: the ledger, not this unit,
+// decides what is still unclaimed. The caller lists the band's source slabs in ascending G,
+// `source_layer_below + 1 .. contact_layer`, one entry per slab.
+struct OrganicBandSourceSlab
+{
+    // G of the source slab: the band's k-th source slab, `source_layer_below + 1 + k`. A layer that is not
+    // one (or a raft entry) makes the band unprovable.
+    LayerIndex      grid_layer { -1 };
+    // The source layer's own polygon set, as the caller's `other_support` entries point at it, or null.
+    // When it is set, the installer drops the matching entries from `other_support`: a band's own source
+    // layers are what the band prints from, never a conflict with itself. A caller that already leaves
+    // them out of `other_support` passes null.
+    const Polygons *layer_polygons { nullptr };
+    // What the source layer still holds: `unclaimed(source_k)`, its final polygons minus everything
+    // earlier stacks claimed from it. Empty when nothing is left for this band.
+    Polygons        unclaimed;
+};
+
+// The material a top-interface band claims from one source layer. `material` is inside
+// `unclaimed(source_k)` and therefore inside `source_k`; the caller removes exactly this from the source
+// layer, the same way it removes a replacement stack's claim. Claims of different source slabs name
+// different layers and are booked separately; a layer's printed material is split over the source slabs
+// its Z range overlaps, so no part of it is claimed twice.
+struct OrganicBandClaim
+{
+    LayerIndex grid_layer { -1 }; // G of the source slab the claim is booked on
+    Polygons   material;          // claim_k
+};
+
+// Answers the object collision area of the object-layer band [first_object_layer, last_object_layer],
+// exactly as TreeModelVolumes::collision_for_material_slab() does: nullopt when the band cannot be
+// answered (no outlines, band outside the outlines...), an empty result only when the band is proven
+// clear. The band installer asks once per band layer, for that layer's own object-layer band.
+using OrganicSlabCollisionQuery =
+    std::function<std::optional<Polygons>(LayerIndex first_object_layer, LayerIndex last_object_layer)>;
+
+// What checking and installing one planned top-interface band produced.
+//
+// The band is installed all or nothing: it is one overhang held by one contact face, so a band that
+// cannot print every one of its layers whole would hold the overhang at two different tops. Nothing is
+// inserted into the output-layer map unless `install == Added`; `layers_polygons` and `claims` are only
+// filled then.
+struct OrganicBandInstallResult
+{
+    // Added: every layer of the band is installed. None: the plan asked for no layers (the gap already
+    // ends on a grid top). Refused: a layer failed its conservative check, or the plan's band mapping is
+    // not self-consistent. NoMaterial: a layer has no material to print - its mapping names no source
+    // slab, the contact face is empty, or nothing is left of the source slabs it overlaps. Conflicted: a
+    // layer would share its print_z with an installed layer that prints a different plan (bottom_z,
+    // height or mapping), or lies within EPSILON of one. The last two come from the same validation the
+    // single-slab installer uses, so a band and a single-slab stack see the same rules.
+    TopLocalOutputLayerResult install { TopLocalOutputLayerResult::Refused };
+    // Why the band as a whole was refused: NotPlanned when the plan was not Added, Safe when every layer
+    // passed its check (`install` then says Added, Conflicted, or Refused for an inconsistent plan),
+    // otherwise the verdict of the first layer that failed. ReplacementTrimmed marks the band's top
+    // layer - its contact face - being clipped: like a replacement stack the band is fail-closed at the
+    // face, because the clipped part would keep printing at another Z under the same overhang.
+    OrganicSlabVerdict verdict { OrganicSlabVerdict::Unprovable };
+    // Per layer, in the plan's order (ascending print_z): what that layer's check decided. Layers the
+    // check never reached stay Unprovable: nothing was proven for them. Empty only when the plan was
+    // not Added or its band mapping was not self-consistent.
+    std::vector<OrganicSlabVerdict> verdicts;
+    // Per layer: the fraction of that layer's candidate material the conservative clearance removed.
+    std::vector<double> removed_fraction;
+    // Added only: the material each layer prints (P_i), in the plan's order.
+    std::vector<Polygons> layers_polygons;
+    // Added only: the material claimed from each source slab, in the order of `sources` (ascending G).
+    std::vector<OrganicBandClaim> claims;
+};
+
+// Gate one planned top-interface band behind the conservative checks and install all of its layers:
+//
+//   1. the plan must be a self-consistent band: `plan.layers` holds `plan.out_layers` layers whose
+//      mapping names the same band (source_layer_below = contact_layer - band_slabs, source_layer_above =
+//      contact_layer + 1, band_slabs, band_index = i, band_size = N), `sources` lists exactly the band's
+//      source slabs in ascending G and every one of them is an object layer of the grid;
+//   2. the base material is the contact face: `contact_area` clipped to what the topmost source slab
+//      still holds (top_local_output_material()). An empty face is NoMaterial - never an empty layer;
+//   3. per layer i, bottom up:
+//        - its mapping names the source slabs it prints from (`material_first .. material_last`). Both
+//          -1 means its Z range lies above every source slab: no material, NoMaterial, whole band refused;
+//        - the candidate is the contact face clipped to the union of those slabs' unclaimed material;
+//        - the object band is resolve_object_band(grid, source_layer_below + 1, layer.bottom_z,
+//          layer.print_z + gap): the same scan and tolerance a slab uses, with the owning-bottom
+//          criterion at this layer's top. A band that is empty or does not close, and a collision area
+//          that cannot be answered, is Unprovable and refuses the whole band;
+//        - the other support material is `other_support` restricted to the layer's Z range. The band's
+//          own source layers are not obstacles: the material they still hold is what the band prints
+//          from, and the part the band claims is deducted from them once the band is installed. An entry
+//          of `other_support` that is one of the source layers (matched by `layer_polygons`) is dropped
+//          here; a caller that already leaves them out passes null there. The source layers' unclaimed
+//          remainder is not added as an obstacle either: it is `unclaimed(source_k) - claim_k`, and
+//          every claim already contains `P_i ∩ unclaimed(source_k)`, so it is disjoint from every
+//          layer's printed material by construction. Adding the unclaimed material itself would clip
+//          each candidate to nothing, because the candidate is inside it.
+//        - filter_output_material() clips the candidate to the proven free area. A layer that is not
+//          Safe refuses the whole band. The top layer is the contact face: any clipping of it
+//          (`removed_fraction > 0`) refuses the whole band as ReplacementTrimmed, because the part left
+//          behind would keep printing at another Z. Below it clipping only ever removes material;
+//   4. claims: for every source slab k, `claim_k` is the union over the layers whose Z range overlaps k
+//      of `P_i ∩ unclaimed(source_k)`. Each claim is inside its source slab and inside the unclaimed
+//      remainder, and together the layers print each claimed part once;
+//   5. installation goes through the same validation and merge rules as a single-slab stack
+//      (add_top_local_output_layers()): a print_z already installed is legal only for the same plan
+//      (boundaries, thickness, mapping including the band fields), which merges the polygons; a print_z
+//      within EPSILON of an installed one, or an installed layer of a different plan, is Conflicted and
+//      nothing is installed.
+//
+// Everything is read only until step 5. The grid is never written and no object layer is touched.
+[[nodiscard]] OrganicBandInstallResult check_and_install_top_interface_band(
+    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicInterfaceBandPlan &plan,
+    const TreeSupportLayerGrid &grid, const Polygons &contact_area,
+    const std::vector<OrganicBandSourceSlab> &sources, double gap,
+    const OrganicSlabCollisionQuery &collision_query,
+    const std::vector<OrganicSupportLayerRange> &other_support);
 
 } // namespace TreeSupport3D
 } // namespace Slic3r
