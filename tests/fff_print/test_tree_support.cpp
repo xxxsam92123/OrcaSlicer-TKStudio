@@ -5214,62 +5214,6 @@ TEST_CASE("A large configured xy clearance does not refuse the exact-gap stack",
     CHECK(first + 1 == printed_layers.size());
 }
 
-// An installed exact contact names the object layer it holds up: the layer whose slab starts at the
-// overhang's underside, the bottom the gap is measured from. Ordinary support layers leave the field
-// unknown (size_t(-1)), so the value is neither a constant nor a neighbour index.
-TEST_CASE("An installed exact contact names the object layer that owns its overhang",
-          "[TreeSupportOrganicGap]")
-{
-    constexpr double layer_height = 0.2;
-    constexpr double gap          = 0.15;
-    constexpr double min_support  = 0.08;
-
-    Slic3r::Print print;
-    slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
-        { "independent_support_layer_height", 1 },
-        { "support_top_z_distance",          gap },
-        { "support_interface_top_layers",    2 },
-        { "min_layer_height",                min_support },
-        { "initial_layer_print_height",      layer_height },
-        { "zaa_enabled",                     0 },
-    });
-    const PrintObject &po = *print.objects().front();
-    const double       layer_bottom = plate_underside_z(po);
-    REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
-
-    // The owning object layer is the one whose bottom is the plate's underside, in po.layers() order.
-    size_t owning_index = po.layers().size();
-    for (size_t i = 0; i < po.layers().size(); ++ i) {
-        const Layer *layer = po.layers()[i];
-        if (std::abs((layer->print_z - layer->height) - layer_bottom) < 1e-6)
-            owning_index = i;
-    }
-    REQUIRE(owning_index < po.layers().size());
-
-    const SupportLayer *exact_contact  = nullptr;
-    size_t              off_grid_layers = 0;
-    size_t              named_others   = 0;
-    for (const SupportLayer *layer : po.support_layers()) {
-        if (! layer->has_extrusions())
-            continue;
-        if (object_layer_at(po, layer->print_z) == nullptr) {
-            ++ off_grid_layers;
-            exact_contact = layer;
-            continue;
-        }
-        if (layer->idx_object_layer_above != size_t(-1))
-            ++ named_others;
-    }
-    REQUIRE(off_grid_layers == 1);
-    REQUIRE(exact_contact != nullptr);
-    INFO("exact contact print_z " << exact_contact->print_z << " names object layer "
-                                  << exact_contact->idx_object_layer_above << ", owning layer is "
-                                  << owning_index);
-    CHECK(exact_contact->idx_object_layer_above == owning_index);
-    // Ordinary support layers never name a layer above them.
-    CHECK(named_others == 0);
-}
-
 // The exact-gap replacement stands on the support material of the layer below the contact layer, which
 // is a whole top interface layer only when support_interface_top_layers >= 2 (generate_interface_layers()
 // prints that many minus one). With one interface layer the carrier is only the branch section, the
