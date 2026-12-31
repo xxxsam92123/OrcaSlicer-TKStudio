@@ -2791,7 +2791,14 @@ std::string slice_belt_two_tier(Slic3r::Print &print, const TriangleMesh &mesh, 
 
 TEST_CASE("A belt print keeps the organic top gap it asked for", "[TreeSupportOrganicGap][belt]")
 {
-    const TriangleMesh mesh = two_tier_mesh();
+    // Move the part 40 mm further along the bed Y. The belt rotation is applied to the centered mesh
+    // while the printable bed polygon is not rotated, so at the default placement the rotated slicing
+    // frame of the part reaches y = -31 mm while the bed polygon starts at y = -15 mm: the leading
+    // overhang strip (and the graded band planned for it) sits outside the printable area and the
+    // existing bed intersection clips it away. Placing the part further back keeps the whole rotated
+    // footprint inside the bed polygon so the band can print and the gap is finished exactly.
+    TriangleMesh mesh = two_tier_mesh();
+    mesh.translate(0.f, 40.f, 0.f);
     constexpr double  gap   = 0.25;
 
 
