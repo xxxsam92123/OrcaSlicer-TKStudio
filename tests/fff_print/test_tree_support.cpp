@@ -1766,7 +1766,8 @@ TEST_CASE("An organic top gap keeps the object's layers and only its top interfa
             std::abs(layer->print_z - expected.top) < 1e-9;
         if (band_layer) {
             ++ finishing_layers;
-            REQUIRE((band_index >= 0 && size_t(band_index) < expected.band_heights.size()));
+            REQUIRE(band_index >= 0);
+            REQUIRE(size_t(band_index) < expected.band_heights.size());
             CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(expected.band_heights[size_t(band_index)], 1e-6));
             CHECK(layer->height >= po.slicing_parameters().min_layer_height - EPSILON);
             CHECK(layer->height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
@@ -8669,4 +8670,528 @@ TEST_CASE("A refused graded top-interface band reports its first Z in the warnin
     const auto stacks = off_grid_band_stacks(po);
     REQUIRE(stacks.size() == 1);
     CHECK(stacks.front().size() == 1); // single-layer fallback, no band installed
+}
+
+// -----------------------------------------------------------------------------------------------------
+// The installation side of a graded top-interface band: the self-consistency checks, the per-layer
+// clipping, the claims booked on each source slab and the conflict/merge rules of the shared output
+// layer map. These cases build the grid, the plan, the source slabs and the collision answer by hand:
+// no slice is needed to pin what the installer accepts and refuses.
+// -----------------------------------------------------------------------------------------------------
+namespace {
+
+using Slic3r::TreeSupport3D::LayerIndex;
+using Slic3r::TreeSupport3D::OrganicBandSourceSlab;
+using Slic3r::TreeSupport3D::OrganicSlabCollisionQuery;
+using Slic3r::TreeSupport3D::TreeSupportLayerGrid;
+
+// The ten-entry 0.2 mm grid the band installer tests share: entries 1..3 are the three source slabs of
+// the band whose contact layer is 3 (top 0.8) and whose requested top is 0.88 (a 0.12 mm gap under a
+// 1.0 mm overhang bottom). A = grid.z(0) = 0.2, D = 0.68, N = 3 -> heights 0.246666 / 0.226667 /
+// 0.206667.
+TreeSupportLayerGrid band_install_grid() { return make_top_band_grid(std::vector<double>(10, 0.2)); }
+
+Slic3r::TreeSupport3D::OrganicInterfaceBandPlan band_install_plan(const TreeSupportLayerGrid &grid)
+{
+    return Slic3r::TreeSupport3D::plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28,
+                                                          Slic3r::TreeSupport3D::OrganicBandHeightMode::Graded);
+}
+
+// One source entry per band slab, ascending from `first_layer`, each carrying its own unclaimed material.
+// `layer_polygons` stays null so `other_support` ranges pass through untouched.
+std::vector<OrganicBandSourceSlab> band_install_sources(const LayerIndex first_layer,
+                                                        const std::vector<Slic3r::Polygons> &unclaimed)
+{
+    std::vector<OrganicBandSourceSlab> sources;
+    for (size_t k = 0; k < unclaimed.size(); ++ k) {
+        OrganicBandSourceSlab source;
+        source.grid_layer = first_layer + LayerIndex(k);
+        source.unclaimed  = unclaimed[k];
+        sources.push_back(std::move(source));
+    }
+    return sources;
+}
+
+// A collision query that proves every object-layer band clear unless the test clips it.
+std::optional<Slic3r::Polygons> band_install_clear_collision(const LayerIndex, const LayerIndex)
+{
+    return Slic3r::Polygons();
+}
+
+} // namespace
+
+// B1: the top layer is the contact face. Any clipping of it would leave part of the face printing at
+// another Z under the same overhang, so the whole band is refused and no claim is booked.
+TEST_CASE("A clipped top band layer refuses the whole band and books no claim", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    // Only the top layer's object-layer band [3, 4] is clipped, by a 1 % strip of the contact face.
+    const OrganicSlabCollisionQuery query = [](const LayerIndex, const LayerIndex last)
+        -> std::optional<Polygons> { return last >= 4 ? slab_rect(0., 0., 0.1, 10.) : Polygons(); };
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, query, {});
+    CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Refused);
+    CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::ReplacementTrimmed);
+    CHECK(layers.empty());
+    CHECK(result.layers_polygons.empty());
+    CHECK(result.claims.empty());
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    REQUIRE(result.removed_fraction.size() == 3);
+    CHECK_THAT(result.removed_fraction[0], WithinAbs(0., 1e-12));
+    CHECK_THAT(result.removed_fraction[1], WithinAbs(0., 1e-12));
+    CHECK(result.removed_fraction[2] > 0.);
+    CHECK_THAT(result.removed_fraction[2], WithinAbs(0.01, 1e-6));
+}
+
+// B2: clipping a lower band layer only removes material from that layer. The top face is not clipped,
+// so the band installs, and each claim follows what the layers really print from its source slab.
+TEST_CASE("A clipped lower band layer is only shrunk and the top layer is left whole", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const double   full_area = area(full);
+    const auto     ratio = [full_area](const Polygons &polygons) { return area(polygons) / full_area; };
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    // Only the bottom layer's object-layer band [1, 2] is clipped: a 10 % strip of the contact face.
+    const OrganicSlabCollisionQuery query = [](const LayerIndex, const LayerIndex last)
+        -> std::optional<Polygons> { return last == 2 ? slab_rect(0., 0., 1., 10.) : Polygons(); };
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, query, {});
+    REQUIRE(result.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::Safe);
+    REQUIRE(result.layers_polygons.size() == 3);
+    REQUIRE(result.claims.size() == 3);
+    REQUIRE(layers.size() == 3);
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK_THAT(result.removed_fraction[0], WithinAbs(0.1, 1e-6));
+    CHECK_THAT(result.removed_fraction[1], WithinAbs(0., 1e-12));
+    CHECK_THAT(result.removed_fraction[2], WithinAbs(0., 1e-12));
+
+    // The clipped layer only shrinks; the other two keep the whole contact face.
+    CHECK_THAT(ratio(result.layers_polygons[0]), WithinAbs(0.9, 1e-6));
+    CHECK_THAT(ratio(result.layers_polygons[1]), WithinAbs(1.0, 1e-6));
+    CHECK_THAT(ratio(result.layers_polygons[2]), WithinAbs(1.0, 1e-6));
+    for (const Polygons &layer_polygons : result.layers_polygons)
+        CHECK(diff(layer_polygons, full).empty());
+    for (size_t i = 0; i < 3; ++ i)
+        CHECK_THAT(ratio(layers.at(plan.layers[i].print_z).polygons),
+                   WithinAbs(ratio(result.layers_polygons[i]), 1e-12));
+
+    // Claims: slab 1 is printed only by the clipped layer; slabs 2 and 3 are also printed whole by an
+    // unclipped layer, so the clipping does not reduce them. Every claim stays inside its own source
+    // slab's unclaimed material.
+    CHECK(result.claims[0].grid_layer == 1);
+    CHECK(result.claims[1].grid_layer == 2);
+    CHECK(result.claims[2].grid_layer == 3);
+    CHECK_THAT(ratio(result.claims[0].material), WithinAbs(0.9, 1e-6));
+    CHECK_THAT(ratio(result.claims[1].material), WithinAbs(1.0, 1e-6));
+    CHECK_THAT(ratio(result.claims[2].material), WithinAbs(1.0, 1e-6));
+    for (size_t k = 0; k < 3; ++ k)
+        CHECK(diff(result.claims[k].material, sources[k].unclaimed).empty());
+}
+
+// B3: committed support material in a band layer's own Z band is an obstacle: the layer has nothing
+// left to print, so the whole band is refused with SupportOverlap and nothing is installed or claimed.
+TEST_CASE("Support material printed in a band layer's Z band refuses the whole band", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+    // An already committed support layer prints over the bottom band layer's Z range [0.2, 0.446666].
+    const Polygons blocker = full;
+    const std::vector<TreeSupport3D::OrganicSupportLayerRange> other_support = { { 0.2, 0.5, &blocker } };
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, other_support);
+    CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Refused);
+    CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::SupportOverlap);
+    CHECK(layers.empty());
+    CHECK(result.layers_polygons.empty());
+    CHECK(result.claims.empty());
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::SupportOverlap);
+    CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Unprovable);
+    CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::Unprovable);
+}
+
+// B4: two overhangs share the same source slabs. The caller books the first band's claims and hands the
+// next band only the unclaimed remainder; even when the two contact faces overlap, the second band can
+// only print and claim what the first left, so no material is claimed twice.
+TEST_CASE("Two bands sharing source slabs chain their claims through the unclaimed ledger", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full       = slab_rect(0., 0., 10., 10.);
+    const Polygons first_face = slab_rect(0., 0., 4., 10.);
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult first =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, first_face, band_install_sources(LayerIndex(1), { full, full, full }),
+            0.12, &band_install_clear_collision, {});
+    REQUIRE(first.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(first.claims.size() == 3);
+    for (size_t k = 0; k < 3; ++ k) {
+        CHECK(first.claims[k].grid_layer == LayerIndex(1 + int(k)));
+        CHECK_THAT(area(first.claims[k].material), WithinAbs(area(first_face), 1e-6));
+    }
+    REQUIRE(layers.size() == 3);
+
+    // What the caller still holds per source slab after booking the first band's claims.
+    std::vector<Polygons> unclaimed;
+    for (size_t k = 0; k < 3; ++ k)
+        unclaimed.push_back(diff(full, first.claims[k].material));
+
+    // The second overhang's contact face overlaps the first one's [0, 4]: [2, 8] ∩ [0, 4] = [2, 4].
+    const Polygons second_face = slab_rect(2., 0., 8., 10.);
+    const TreeSupport3D::OrganicBandInstallResult second =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, second_face, band_install_sources(LayerIndex(1), unclaimed),
+            0.12, &band_install_clear_collision, {});
+    REQUIRE(second.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(second.claims.size() == 3);
+    // The same plan merges into the same three output layers; the material is the union.
+    REQUIRE(layers.size() == 3);
+    const Polygons expected_second = slab_rect(4., 0., 8., 10.);
+    for (size_t k = 0; k < 3; ++ k) {
+        INFO("source slab index " << k);
+        CHECK(second.claims[k].grid_layer == LayerIndex(1 + int(k)));
+        CHECK_THAT(area(second.claims[k].material), WithinAbs(area(expected_second), 1e-6));
+        CHECK(diff(second.claims[k].material, unclaimed[k]).empty());
+        CHECK(intersection(second.claims[k].material, first.claims[k].material).empty());
+        CHECK_THAT(area(union_(first.claims[k].material, second.claims[k].material)),
+                   WithinAbs(area(first_face) + area(expected_second), 1e-6));
+    }
+    for (size_t i = 0; i < 3; ++ i) {
+        const TreeSupport3D::OrganicSupportOutputLayer &installed = layers.at(plan.layers[i].print_z);
+        CHECK_THAT(area(installed.polygons), WithinAbs(area(slab_rect(0., 0., 8., 10.)), 1e-6));
+        CHECK(diff(installed.polygons, slab_rect(0., 0., 8., 10.)).empty());
+    }
+}
+
+// B5: the band shares the output-layer map with every other stack. A print_z already installed with
+// another plan - an exact key or one within the downstream grouping tolerance - refuses the whole band
+// as Conflicted and leaves the map untouched.
+TEST_CASE("A band layer that conflicts with an installed layer at its print_z installs nothing", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    TreeSupport3D::OrganicSupportOutputLayer existing;
+    existing.polygons = slab_rect(0., 0., 5., 5.);
+    existing.bottom_z = 0.3;
+    existing.print_z  = plan.layers[0].print_z; // same print_z as the band's bottom layer
+    existing.height   = existing.print_z - existing.bottom_z;
+
+    SECTION("an installed layer at the exact same print_z with another plan") {
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        layers.emplace(existing.print_z, existing);
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Conflicted);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.layers_polygons.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(layers.size() == 1);
+        CHECK(layers.find(plan.layers[1].print_z) == layers.end());
+        CHECK(layers.find(plan.layers[2].print_z) == layers.end());
+        CHECK_THAT(area(layers.at(existing.print_z).polygons), WithinAbs(area(existing.polygons), 1e-9));
+    }
+    SECTION("an installed layer within EPSILON of a planned print_z") {
+        TreeSupport3D::OrganicSupportOutputLayer near = existing;
+        near.print_z += 0.5 * EPSILON;
+        near.bottom_z += 0.5 * EPSILON;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        layers.emplace(near.print_z, near);
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Conflicted);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.claims.empty());
+        REQUIRE(layers.size() == 1);
+        CHECK(layers.find(plan.layers[1].print_z) == layers.end());
+        CHECK(layers.find(plan.layers[2].print_z) == layers.end());
+    }
+}
+
+// B9: when the output layer count differs from the source slab count, a layer boundary can cut a source
+// slab in two. Both layers name that slab in `material_first .. material_last`, but the claim of the slab
+// is the union of their parts, never double their area.
+TEST_CASE("A band layer boundary that cuts a source slab claims that slab once", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    // M = 2 source slabs (entries 2 and 3), N = 3 output layers: the first boundary lands at 0.58 inside
+    // slab 2 [0.4, 0.6], the second at 0.74 inside slab 3 [0.6, 0.8].
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const TreeSupport3D::OrganicInterfaceBandPlan plan =
+        TreeSupport3D::plan_top_interface_band(grid, 3, 2, 3, 0.88, 0.08, 0.28,
+                                               TreeSupport3D::OrganicBandHeightMode::Graded);
+    REQUIRE(plan.result == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    CHECK_THAT(plan.layers[0].print_z, WithinAbs(0.58, 1e-6));
+    CHECK_THAT(plan.layers[1].print_z, WithinAbs(0.74, 1e-6));
+    CHECK(grid.bottom_z(2) < plan.layers[0].print_z);
+    CHECK(plan.layers[0].print_z < grid.z(2));
+    CHECK(grid.bottom_z(3) < plan.layers[1].print_z);
+    CHECK(plan.layers[1].print_z < grid.z(3));
+    // Every layer names the source slabs its Z range overlaps; the cut slab belongs to two layers.
+    CHECK(plan.layers[0].mapping.material_first == 2);
+    CHECK(plan.layers[0].mapping.material_last == 2);
+    CHECK(plan.layers[1].mapping.material_first == 2);
+    CHECK(plan.layers[1].mapping.material_last == 3);
+    CHECK(plan.layers[2].mapping.material_first == 3);
+    CHECK(plan.layers[2].mapping.material_last == 3);
+
+    // The two source slabs hold overlapping footprints, so each layer's candidate is bounded by the slabs
+    // it names, not by the whole band.
+    const Polygons full   = slab_rect(0., 0., 10., 10.);
+    const Polygons slab_2 = slab_rect(0., 0., 7., 10.);
+    const Polygons slab_3 = slab_rect(3., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(2), { slab_2, slab_3 });
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+    REQUIRE(result.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(result.layers_polygons.size() == 3);
+    REQUIRE(result.claims.size() == 2);
+    CHECK(result.claims[0].grid_layer == 2);
+    CHECK(result.claims[1].grid_layer == 3);
+
+    // Layer 0 (inside slab 2 alone) prints slab 2 ∩ face = [3, 7]; layers 1 and 2 print the face [3, 10].
+    CHECK_THAT(area(result.layers_polygons[0]), WithinAbs(area(slab_rect(3., 0., 7., 10.)), 1e-6));
+    CHECK_THAT(area(result.layers_polygons[1]), WithinAbs(area(slab_rect(3., 0., 10., 10.)), 1e-6));
+    CHECK_THAT(area(result.layers_polygons[2]), WithinAbs(area(slab_rect(3., 0., 10., 10.)), 1e-6));
+
+    // claim_2 is the union of what layers 0 and 1 take from slab 2 - both [3, 7] - so the slab is claimed
+    // once: [3, 7] equals the area of one such part, not twice it.
+    CHECK_THAT(area(result.claims[0].material), WithinAbs(area(slab_rect(3., 0., 7., 10.)), 1e-6));
+    CHECK(diff(result.claims[0].material, slab_2).empty());
+    // claim_3 is what layers 1 and 2 take from slab 3: [3, 10], inside slab 3.
+    CHECK_THAT(area(result.claims[1].material), WithinAbs(area(slab_rect(3., 0., 10., 10.)), 1e-6));
+    CHECK(diff(result.claims[1].material, slab_3).empty());
+    // Neither claim exceeds the unclaimed material of its own source slab.
+    CHECK(diff(result.claims[0].material, sources[0].unclaimed).empty());
+    CHECK(diff(result.claims[1].material, sources[1].unclaimed).empty());
+}
+
+// The planner may legally emit a layer whose Z range lies above every source slab (`material_first =
+// material_last = -1`). The installer refuses the whole band as NoMaterial for it: an installed band
+// layer always names a source slab, so a plan that asks to print material out of nowhere is rejected
+// instead of being repaired.
+TEST_CASE("A band layer that covers no source slab is refused as no material", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid grid = band_install_grid();
+    TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    SECTION("the top layer names no source slab") {
+        plan.layers[2].mapping.material_first = -1;
+        plan.layers[2].mapping.material_last  = -1;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::NoMaterial);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(layers.empty());
+        CHECK(result.layers_polygons.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(result.verdicts.size() == 3);
+        CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+    }
+    SECTION("a lower layer names no source slab") {
+        plan.layers[0].mapping.material_first = -1;
+        plan.layers[0].mapping.material_last  = -1;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::NoMaterial);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(layers.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(result.verdicts.size() == 3);
+        CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Unprovable);
+    }
+    SECTION("material_last points past the contact layer") {
+        plan.layers[1].mapping.material_last = plan.contact_layer + 1;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::NoMaterial);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(layers.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(result.verdicts.size() == 3);
+        CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+    }
+}
+
+// The object-layer band of one output layer, scanned directly: leading candidates that end at or below
+// the layer's movable bottom are skipped, every entry whose material starts below the upper criterion is
+// included with the owning tolerance, and a band that is empty, runs off the grid or cannot be closed is
+// invalid rather than an empty collision answer.
+TEST_CASE("An object-layer band skips entries ending at its bottom and closes above its last layer",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+
+    SECTION("leading candidates ending at or below the lower Z are skipped") {
+        // z_bottom is exactly grid.z(1) = 0.4: entry 1 ends there and is skipped, the band starts at 2.
+        const TreeSupport3D::OrganicObjectBand band =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(0), 0.4, 0.9);
+        REQUIRE(band.valid());
+        CHECK(band.first == 2);
+        CHECK(band.last == 4);
+        CHECK(band.closed);
+        // Starting at the band's own fence gives the same band, and a slightly lower bottom pulls entry 1 in.
+        const TreeSupport3D::OrganicObjectBand from_fence =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.9);
+        CHECK(from_fence.first == 2);
+        CHECK(from_fence.last == 4);
+        const TreeSupport3D::OrganicObjectBand lower =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.399, 0.9);
+        REQUIRE(lower.valid());
+        CHECK(lower.first == 1);
+        CHECK(lower.last == 4);
+    }
+    SECTION("the owning tolerance covers the upper Z") {
+        // 0.6 + 1e-6 is within owning_tolerance (2e-6) of entry 3's bottom: entry 3 does not join.
+        const TreeSupport3D::OrganicObjectBand inside =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.6 + 1e-6);
+        REQUIRE(inside.valid());
+        CHECK(inside.first == 2);
+        CHECK(inside.last == 2);
+        // 0.6 + 5e-6 is beyond the tolerance, so entry 3 joins the band.
+        const TreeSupport3D::OrganicObjectBand beyond =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.6 + 5e-6);
+        REQUIRE(beyond.valid());
+        CHECK(beyond.last == 3);
+    }
+    SECTION("a band that is empty, off the grid or not closed is invalid") {
+        // Nothing starts below a top equal to the bottom: no band.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.4).valid());
+        // A band running off the top of the grid has no entry above it to close on.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 100.).valid());
+        // The candidate is outside the grid or above the band's entries.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(-1), 0.4, 0.9).valid());
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(10), 0.4, 0.9).valid());
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(5), 0.4, 0.9).valid());
+        // An empty grid or a non-finite Z cannot bound a band.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(TreeSupportLayerGrid{}, LayerIndex(0), 0.4, 0.9).valid());
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), nan, 0.9).valid());
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4,
+                                                       std::numeric_limits<double>::infinity()).valid());
+    }
+}
+
+// I1: M counts the consecutive source slabs that belong to the contact roof's own overhang part. One
+// placement holds the roofs of every part of that overhang layer, and parts have chains of different
+// lengths; a roof of another part must not lengthen this roof's chain.
+TEST_CASE("A top-interface band counts only the roofs of its contact roof's own overhang part",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const Polygons part_a = slab_rect(0., 0., 10., 10.);
+    const Polygons part_b = slab_rect(20., 0., 30., 10.);
+    // Part A generates dtt 0 and 1 (layers 2 and 1); part B generates dtt 0, 1 and 2 (layers 2, 1 and 0).
+    const std::vector<TreeSupport3D::OrganicBandRoof> roofs = {
+        { LayerIndex(2), 0, &part_a }, { LayerIndex(1), 1, &part_a },
+        { LayerIndex(2), 0, &part_b }, { LayerIndex(1), 1, &part_b }, { LayerIndex(0), 2, &part_b },
+    };
+
+    SECTION("the short part does not inherit the longer chain") {
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, &part_a }, 3) == 2);
+    }
+    SECTION("the long part still counts its whole chain") {
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, &part_b }, 3) == 3);
+    }
+    SECTION("the limit caps the count") {
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, &part_b }, 2) == 2);
+    }
+    SECTION("a roof of another part at the next dtt does not continue the chain") {
+        const std::vector<TreeSupport3D::OrganicBandRoof> mixed = {
+            { LayerIndex(2), 0, &part_a }, { LayerIndex(1), 1, &part_b }, { LayerIndex(0), 2, &part_b },
+        };
+        CHECK(TreeSupport3D::band_slabs_for_roof(mixed, { LayerIndex(2), 0, &part_a }, 3) == 1);
+    }
+    SECTION("a missing layer or an empty roof breaks the chain") {
+        const std::vector<TreeSupport3D::OrganicBandRoof> missing = {
+            { LayerIndex(2), 0, &part_a }, { LayerIndex(0), 2, &part_a },
+        };
+        CHECK(TreeSupport3D::band_slabs_for_roof(missing, { LayerIndex(2), 0, &part_a }, 3) == 1);
+        Polygons empty;
+        const std::vector<TreeSupport3D::OrganicBandRoof> with_empty = {
+            { LayerIndex(2), 0, &part_a }, { LayerIndex(1), 1, &empty },
+        };
+        CHECK(TreeSupport3D::band_slabs_for_roof(with_empty, { LayerIndex(2), 0, &part_a }, 3) == 1);
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, nullptr }, 3) == 0);
+    }
 }
