@@ -10921,8 +10921,9 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
         std::any_of(wall_fan_speeds.begin(), wall_fan_speeds.end(), [](int speed) { return speed >= 0; });
     const bool need_overhang_detection = overhang_speed_enabled || (fan_markers_enabled && bridge_compat_path);
 
-    if (need_overhang_detection && !path_on_first_layer && !object_layer_over_raft() &&
-        (is_bridge(path.role()) || is_perimeter(path.role()))) {
+    // ORCA: Only walls are overhangs. Bridge infill spans a gap between its anchors at the bridge speed, so its lines are
+    // not measured against the layer below, which would split them and slow them down wherever they pass near its edge.
+    if (need_overhang_detection && !path_on_first_layer && !object_layer_over_raft() && is_perimeter(path.role())) {
             const double ref_speed = overhang_ref_speed();
             
             // Keep the legacy curve intact when mild-overhang slowdown is disabled.
@@ -10939,8 +10940,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                  overhang_speed(NOZZLE_CONFIG(overhang_4_4_speed)),
                  FloatOrPercent{FEATURE_SPEED(bridge, _mm3_per_mm), false}});
             const bool slow_curled_perimeters = NOZZLE_CONFIG(slowdown_for_curled_perimeters);
-            // Bridge infill keeps the bridge speed for its fully unsupported middle.
-            if (slow_curled_perimeters && path.role() != erBridgeInfill)
+            if (slow_curled_perimeters)
                 dynamic_overhang_speeds.values.back() = dynamic_overhang_speeds.values[4];
 
             const double mild_overhang_speed = NOZZLE_CONFIG(overhang_0_4_speed).get_abs_value(ref_speed);
@@ -10955,7 +10955,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
             // ORCA: Overhang speeds above the wall speed only speed up when the user allows it, so profiles and projects
             // that set them keep printing at the wall speed. Only paths printed at the wall speed itself are sped up:
             // scarf seams, and walls whose speed small perimeters, slow-down layers or resonance avoidance changed, keep
-            // the speed those settings chose. The estimator leaves bridges and overhang walls at their own speed.
+            // the speed those settings chose. The estimator leaves overhang walls at their own speed.
             const bool allow_speedup = NOZZLE_CONFIG(enable_overhang_speed) && NOZZLE_CONFIG(allow_overhang_speedup) &&
                 sloped == nullptr && std::abs(speed - ref_speed) <= EPSILON;
             const double volumetric_speed = max_volumetric_speed > 0 ? max_volumetric_speed / _mm3_per_mm :
