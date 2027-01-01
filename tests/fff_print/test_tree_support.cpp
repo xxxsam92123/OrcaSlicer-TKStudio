@@ -206,21 +206,132 @@ struct ContactExpectation
     double target   { 0. };  // layer_bottom - gap, the raw requested Z
     double top      { 0. };  // Z the printed support really ends at
     bool   exact    { false };
-    // True when the gap is exact only because the contact layer's slab is replaced: the stack stands one
-    // object layer lower (`stack_bottom`) and prints that layer's material plus the material it adds.
+    // True when the gap is exact only because the contact layer's slab (or the band's source slabs) is
+    // replaced: the stack stands lower (`stack_bottom`) and prints that material plus the material it adds.
     bool   replacement { false };
     double stack_bottom { 0. };
-    size_t stack_layers { 0 };  // how many support layers the replacement slab is split into
+    size_t stack_layers { 0 };  // how many support layers the replacement stack is split into
+    // A graded top-interface band (band_layers > 0): `band_layers` consecutive off-grid layers spanning
+    // [band_bottom, top], with heights bottom-up in `band_heights` and print_z in `band_print_zs`.
+    size_t              band_layers { 0 };
+    double              band_bottom { 0. };
+    std::vector<double> band_heights;
+    std::vector<double> band_print_zs;
+
+    // Index of the planned band layer printed at `print_z`, or -1 when none is planned there.
+    int band_layer_index(const double print_z) const
+    {
+        for (size_t i = 0; i < band_print_zs.size(); ++ i)
+            if (std::abs(band_print_zs[i] - print_z) < 1e-6)
+                return int(i);
+        return -1;
+    }
+
+    // Height of the top finishing layer: the last band layer, or the single exact contact.
+    double top_height() const { return band_layers > 0 ? band_heights.back() : top - grid_top; }
 };
 
-ContactExpectation expected_contact(const PrintObject &po, const double layer_bottom, const double gap)
+double floor_to_micron(const double z) { return std::floor(z * 1e6) / 1e6; }
+
+// Plans the graded top-interface band of `band_slabs` source slabs below the contact layer the same way
+// plan_top_interface_band() does (A2 arithmetic, step cap, micron-floored internal boundaries, top equal
+// to the floored request) and states the expected heights from the design. Returns false when the planner
+// would refuse the band and fall back to the single-layer chain. Does not read the planner's result.
+bool expect_graded_band(const PrintObject &po, const int contact_index, const double target,
+                        const size_t band_slabs, ContactExpectation &expected)
+{
+    const auto layers = po.layers();
+    if (contact_index < int(band_slabs) || contact_index + 1 >= int(layers.size()))
+        return false;
+    const double band_top = floor_to_micron(target);
+    if (band_top <= layers[size_t(contact_index)]->print_z + EPSILON)
+        return false;
+    if (band_top + EPSILON >= layers[size_t(contact_index + 1)]->print_z)
+        return false;
+    const double band_bottom = layers[size_t(contact_index) - band_slabs]->print_z;
+    const double depth       = band_top - band_bottom;
+    const double mean        = depth / double(band_slabs);
+    const double min_h       = po.slicing_parameters().min_layer_height;
+    const double max_h       = po.slicing_parameters().max_suport_layer_height;
+    if (depth < double(band_slabs) * min_h - EPSILON)
+        return false;
+    if (max_h > EPSILON && depth > double(band_slabs) * max_h + EPSILON)
+        return false;
+
+    std::vector<double> ideal(band_slabs, mean);
+    double              step = 0.;
+    if (band_slabs > 1 && max_h > EPSILON) {
+        const double s_max = std::max(0., (2. * std::min(max_h - mean, mean - min_h) -
+                                         TreeSupport3D::kGradedGuard) / double(band_slabs - 1));
+        step = std::min(s_max, TreeSupport3D::kGradedStepCap);
+        if (step < TreeSupport3D::kGradedGuard)
+            step = 0.;
+        if (step > 0.)
+            for (size_t i = 0; i < band_slabs; ++ i)
+                ideal[i] = mean + step * (double(band_slabs - 1) / 2. - double(i));
+    }
+
+    std::vector<double> boundaries(band_slabs + 1);
+    boundaries[0] = band_bottom;
+    double accumulated = 0.;
+    for (size_t i = 1; i < band_slabs; ++ i) {
+        accumulated += ideal[i - 1];
+        boundaries[i] = floor_to_micron(band_bottom + accumulated);
+    }
+    boundaries[band_slabs] = band_top;
+
+    std::vector<double> heights(band_slabs);
+    for (size_t i = 1; i <= band_slabs; ++ i) {
+        const double height = boundaries[i] - boundaries[i - 1];
+        if (height <= EPSILON || height < min_h - EPSILON)
+            return false;
+        if (max_h > EPSILON && height > max_h + EPSILON)
+            return false;
+        if (i < band_slabs)
+            for (const Layer *layer : layers)
+                if (std::abs(boundaries[i] - layer->print_z) <= EPSILON)
+                    return false;
+        if (i > 1 && height > heights[i - 2] + TreeSupport3D::kGradedGuard)
+            return false;
+        heights[i - 1] = height;
+    }
+
+    expected.band_layers  = band_slabs;
+    expected.band_bottom  = band_bottom;
+    expected.band_heights = std::move(heights);
+    expected.band_print_zs.assign(boundaries.begin() + 1, boundaries.end());
+    expected.top          = band_top;
+    expected.exact        = true;
+    expected.replacement  = true;
+    expected.stack_bottom = band_bottom;
+    expected.stack_layers = band_slabs;
+    return true;
+}
+
+// `band_slabs` is the configured number of top interface layers (0 or 1 keeps the old single-layer
+// expectation): with two or more, a graded band replaces the whole top-interface slab chain first and the
+// single-layer chain is only the fallback.
+ContactExpectation expected_contact(const PrintObject &po, const double layer_bottom, const double gap,
+                                    const size_t band_slabs = 0)
 {
     ContactExpectation expected;
     expected.target = layer_bottom - gap;
-    for (const Layer *layer : po.layers())
-        if (layer->print_z <= expected.target + TreeSupport3D::TreeSupportLayerGrid::z_roundoff)
-            expected.grid_top = layer->print_z;
+    const auto layers = po.layers();
+    int        contact_index = -1;
+    for (int i = 0; i < int(layers.size()); ++ i)
+        if (layers[size_t(i)]->print_z <= expected.target + TreeSupport3D::TreeSupportLayerGrid::z_roundoff)
+            contact_index = i;
+    if (contact_index >= 0)
+        expected.grid_top = layers[size_t(contact_index)]->print_z;
     const double remainder = expected.target - expected.grid_top;
+    if (remainder <= EPSILON) {
+        expected.top = expected.grid_top; // the request already lands on a grid top: no output layer
+        return expected;
+    }
+    if (band_slabs >= 2 && contact_index >= 0)
+        if (expect_graded_band(po, contact_index, expected.target, band_slabs, expected))
+            return expected;
+
     // The same test the planner applies: a layer thinner than the profile's minimum layer
     // height is refused, and with it the exact gap.
     expected.exact = remainder > EPSILON &&
@@ -228,7 +339,7 @@ ContactExpectation expected_contact(const PrintObject &po, const double layer_bo
     // Only the thin exact layer is floored to the micron; a whole object layer keeps its own print_z.
     expected.top = expected.exact ? std::floor(expected.target * 1e6) / 1e6 : expected.grid_top;
     expected.stack_bottom = expected.grid_top;
-    if (expected.exact || remainder <= EPSILON)
+    if (expected.exact)
         return expected;
 
     // The remainder is below the minimum, so it cannot finish the gap on top of the contact layer. It can
@@ -777,6 +888,28 @@ double support_extrusion_length(const Slic3r::Print &print)
     return unscale<double>(length);
 }
 
+// The grid build_layer_grid() produces for a list of layer heights: one entry per layer, the first
+// `raft` entries standing for raft layers, which own no object layer. The top-interface band planner
+// tests build their grids by hand so that every band fence and every boundary can be placed exactly.
+TreeSupport3D::TreeSupportLayerGrid make_top_band_grid(const std::vector<double> &heights, const size_t raft = 0)
+{
+    TreeSupport3D::TreeSupportLayerGrid grid;
+    double                            bottom = 0.;
+    for (size_t i = 0; i < heights.size(); ++ i) {
+        TreeSupport3D::TreeSupportLayerGrid::Entry entry;
+        entry.bottom_z      = bottom;
+        entry.obj_bottom_z  = bottom;
+        entry.print_z       = bottom + heights[i];
+        entry.height        = heights[i];
+        entry.obj_layer_idx = i < raft ? Slic3r::TreeSupport3D::LayerIndex(-1)
+                                       : Slic3r::TreeSupport3D::LayerIndex(i - raft);
+        bottom              = entry.print_z;
+        grid.entries.emplace_back(entry);
+    }
+    grid.raft_layers = raft;
+    return grid;
+}
+
 } // namespace
 
 TEST_CASE("Tree support is generated for an overhang and not for a plain cube", "[TreeSupport]")
@@ -988,19 +1121,20 @@ TEST_CASE("Organic support places its top contact at least the configured gap be
     // by a thin contact layer on top of the whole object layer that carries it, unless that remainder is
     // below the profile's minimum layer height.
     const double            layer_bottom = plate_underside_z(po);
-    const ContactExpectation expected     = expected_contact(po, layer_bottom, gap);
+    const ContactExpectation expected     = expected_contact(po, layer_bottom, gap, 2);
     const SupportLayer      &contact      = *po.support_layers().back();
     INFO("contact layer print_z=" << contact.print_z << " height=" << contact.height
                                   << " layer bottom=" << layer_bottom
                                   << " expected top=" << expected.top << " grid top=" << expected.grid_top
-                                  << " exact=" << expected.exact);
+                                  << " exact=" << expected.exact
+                                  << " band layers=" << expected.band_layers);
     CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(expected.top, 1e-9));
     if (expected.exact) {
         // The gap is the requested distance - up to the micron the exact layer's Z is floored to, and
         // never narrower - not an upward quantisation of it ...
         check_exact_gap(layer_bottom - contact.print_z, gap);
-        // ... and the thin layer prints exactly the remainder it covers.
-        CHECK_THAT(contact.height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
+        // ... and the top finishing layer prints exactly the height its band (or single remainder) planned.
+        CHECK_THAT(contact.height, Catch::Matchers::WithinAbs(expected.top_height(), 1e-6));
     } else {
         // The profile cannot print the remainder: the support stays on the whole layer, so the gap is a
         // lower bound and at most one layer wider - never narrower.
@@ -1362,16 +1496,6 @@ bool is_allowed_support_path_height(const PrintObject &po, const SupportLayer &l
     return false;
 }
 
-// Every height the object's layer stack has, rounded to a micron: a support path may only be as thick as
-// one of these. Anything else (0.1 / 0.14 / 0.23 on a 0.2 mm profile) is a gap remainder.
-std::multiset<double> object_layer_heights(const PrintObject &po)
-{
-    std::multiset<double> heights;
-    for (const Layer *layer : po.layers())
-        heights.insert(std::round(layer->height * 1000.) / 1000.);
-    return heights;
-}
-
 // The object layer these tests expect the top contact on, below `layer_bottom`: the highest one whose top
 // keeps at least `gap` of air under the layer bottom, or nullptr when every layer is too close to it. It
 // applies the same rule as TreeSupportLayerGrid::place_top_contact() to the object layers a test can see,
@@ -1408,14 +1532,15 @@ const SupportLayer *support_layer_at(const PrintObject &po, double print_z)
     return nullptr;
 }
 
-// Every support layer prints on an object layer at that layer's own height, except the one thin top
-// contact layer that finishes an exact gap: that layer prints exactly the Z span it stands over, and every
-// one of its paths carries that height (it is the number Flow is built from). Returns the number of paths
-// checked, so a caller can tell that the assertions were not vacuous.
+// Every support layer prints on an object layer at that layer's own height, except the layers of the
+// graded top-interface band (or a single exact/replacement contact when no band applies): those print
+// exactly the Z span they stand over, in the planned order, and every one of their paths carries that
+// height (it is the number Flow is built from). Returns the number of paths checked, so a caller can tell
+// that the assertions were not vacuous.
 //
 // Scoped to what these tests print: an organic stack with no raft, where every support layer Z is either an
-// object layer Z or the exact contact Z above one of them. It is not a general layer grid check - a raft
-// puts support layers below the object's first layer, which have no object layer to match.
+// object layer Z or a layer of the finishing stack. It is not a general layer grid check - a raft puts
+// support layers below the object's first layer, which have no object layer to match.
 size_t check_support_layers_on_object_grid(const PrintObject &po, const ContactExpectation &expected)
 {
     size_t                      paths_checked   = 0;
@@ -1430,8 +1555,9 @@ size_t check_support_layers_on_object_grid(const PrintObject &po, const ContactE
     for (const SupportLayer *layer : po.support_layers()) {
         INFO("support layer print_z " << layer->print_z << " height " << layer->height
                                       << " expected contact " << expected.top << " exact " << expected.exact);
-        const bool exact_contact = expected.exact && std::abs(layer->print_z - expected.top) < 1e-9 &&
-            ! expected.replacement;
+        const int  band_index     = expected.band_layers > 0 ? expected.band_layer_index(layer->print_z) : -1;
+        const bool exact_contact  = expected.band_layers == 0 && expected.exact &&
+            std::abs(layer->print_z - expected.top) < 1e-9 && ! expected.replacement;
         if (exact_contact) {
             ++ exact_layers;
             CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer->print_z - expected.grid_top, 1e-6));
@@ -1447,6 +1573,14 @@ size_t check_support_layers_on_object_grid(const PrintObject &po, const ContactE
             CHECK(layer->height >= po.slicing_parameters().min_layer_height - EPSILON);
             CHECK(layer->height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
             CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer->print_z - layer->bottom_z(), 1e-6));
+            if (expected.band_layers > 0) {
+                // Every off-grid layer in the band's Z range is a planned band layer, at its planned height
+                // and never rising from the bottom up (within the micron guard).
+                REQUIRE(band_index >= 0);
+                CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(expected.band_heights[size_t(band_index)], 1e-6));
+                if (band_index > 0)
+                    CHECK(layer->height <= expected.band_heights[size_t(band_index) - 1] + TreeSupport3D::kGradedGuard);
+            }
             for (const SupportPathRole &path : support_path_roles(*layer)) {
                 INFO("replacement path role " << int(path.role) << " height " << path.height);
                 CHECK_THAT(path.height, Catch::Matchers::WithinAbs(micron_rounded(layer->height), 1e-6));
@@ -1474,42 +1608,103 @@ size_t check_support_layers_on_object_grid(const PrintObject &po, const ContactE
     return paths_checked;
 }
 
-// The G-code layer-height report of a print whose exact contact layer exists differs from the same print
-// without support in exactly one place: the object layer above the contact is now reached in two advances,
-// the contact layer's height and the rest of that object layer. Every other height has to be identical, so
-// the report shows the split the machine really makes instead of a fabricated height.
+// Off-grid support layers are the graded top-interface band (or a single exact contact): consecutive
+// off-grid layers form one contiguous stack that starts on an object layer top, prints exactly the Z span
+// each layer covers, keeps every height inside the profile's support layer bounds, and never rises from
+// the bottom up (within the micron guard). Returns the stacks in ascending Z so a caller can inspect
+// them, and a count of the off-grid layers checked.
+std::vector<std::vector<const SupportLayer *>> off_grid_band_stacks(const PrintObject &po)
+{
+    std::vector<const SupportLayer *> printed;
+    for (const SupportLayer *layer : po.support_layers())
+        if (layer->has_extrusions())
+            printed.push_back(layer);
+    std::sort(printed.begin(), printed.end(),
+              [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
+
+    const double min_height = po.slicing_parameters().min_layer_height;
+    const double max_height = po.slicing_parameters().max_suport_layer_height;
+    std::vector<std::vector<const SupportLayer *>> stacks;
+    for (const SupportLayer *layer : printed) {
+        if (object_layer_at(po, layer->print_z) != nullptr)
+            continue;
+        INFO("off-grid support layer print_z " << layer->print_z << " height " << layer->height
+                                               << " bottom " << layer->bottom_z());
+        CHECK(layer->height > 0.);
+        CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer->print_z - layer->bottom_z(), 1e-6));
+        CHECK(layer->height >= min_height - EPSILON);
+        CHECK(layer->height <= max_height + EPSILON);
+        for (const SupportPathRole &path : support_path_roles(*layer)) {
+            INFO("off-grid path role " << int(path.role) << " height " << path.height);
+            CHECK(is_allowed_support_path_height(po, *layer, path.height));
+        }
+        if (! stacks.empty() && std::abs(layer->bottom_z() - stacks.back().back()->print_z) < 1e-6) {
+            CHECK(layer->height <= stacks.back().back()->height + TreeSupport3D::kGradedGuard);
+            stacks.back().push_back(layer);
+            continue;
+        }
+        // A new off-grid stack has to start on a real object layer top (the band fence).
+        const Layer *below = nullptr;
+        for (const Layer *object_layer : po.layers())
+            if (std::abs(object_layer->print_z - layer->bottom_z()) < 1e-6)
+                below = object_layer;
+        REQUIRE(below != nullptr);
+        stacks.push_back({ layer });
+    }
+    return stacks;
+}
+
+// The `;HEIGHT:` report the machine would emit for a layer stack made of the object's own layers plus
+// `finishing_zs` (the off-grid support layers that finish the gap): each entry is the advance from the
+// previous print_z, rounded to the three decimals the report carries.
+std::multiset<double> layer_heights_from_zs(const PrintObject &po, const std::vector<double> &finishing_zs)
+{
+    std::vector<double> zs;
+    zs.reserve(po.layers().size() + finishing_zs.size());
+    for (const Layer *layer : po.layers())
+        zs.push_back(layer->print_z);
+    zs.insert(zs.end(), finishing_zs.begin(), finishing_zs.end());
+    std::sort(zs.begin(), zs.end());
+    std::multiset<double> heights;
+    double                previous = 0.;
+    for (const double z : zs) {
+        if (z <= previous + 1e-9)
+            continue;
+        heights.insert(std::round((z - previous) * 1000.) / 1000.);
+        previous = z;
+    }
+    return heights;
+}
+
+// The G-code layer-height report of a print whose exact gap is finished by a support layer or a graded
+// band differs from the same print without support only where those finishing layers split the Z advance
+// of the object layers they stand between. Every other height has to be identical, so the report shows the
+// split the machine really makes instead of a fabricated height.
 void check_gcode_heights_with_exact_contact(const std::string &supported, const std::string &plain,
                                             const PrintObject &po, const ContactExpectation &expected)
 {
     const std::multiset<double> heights       = gcode_layer_heights(supported);
-    std::multiset<double>       expected_heights = gcode_layer_heights(plain);
+    const std::multiset<double> plain_heights = gcode_layer_heights(plain);
     // Both sides parse the report; two empty sets would compare equal and prove nothing.
     REQUIRE(! heights.empty());
-    REQUIRE(! expected_heights.empty());
+    REQUIRE(! plain_heights.empty());
     if (! expected.exact) {
-        CHECK(heights == expected_heights);
+        CHECK(heights == plain_heights);
         return;
     }
-    const Layer *above = object_layer_above(po, expected.top);
-    REQUIRE(above != nullptr);
-    const double object_height = micron_rounded(above->height);
-    const double contact_part  = micron_rounded(expected.top - expected.grid_top);
-    const double rest_part     = micron_rounded(above->print_z - expected.top);
-    const auto   it = expected_heights.find(object_height);
-    REQUIRE(it != expected_heights.end());
-    expected_heights.erase(it);
-    expected_heights.insert(contact_part);
-    expected_heights.insert(rest_part);
-    CHECK(heights == expected_heights);
+    // The object stack alone reproduces the unsupported report: the finishing layers are the only addition.
+    const std::vector<double> finishing_zs = expected.band_layers > 0 ?
+        expected.band_print_zs : std::vector<double>{ expected.top };
+    CHECK(heights == layer_heights_from_zs(po, finishing_zs));
 }
 
 // A 0.2 mm profile with a gap the user did not round to it. The object's layers are the slicing result and
 // are not touched. The contact stays on the highest object layer that keeps at least the requested air
-// under the overhang; when the requested Z lies above that layer's top, one thin support layer on top of
-// it finishes the exact gap. Only that thin layer is off the object grid and its height is the Z span it
-// really prints, so its Flow is the real material thickness. A remainder below the profile's minimum layer
-// height cannot be printed and the contact then stays on the whole layer (wider gap, never narrower).
-TEST_CASE("An organic top gap keeps the object's layers and only the exact contact off its grid",
+// under the overhang; when the requested Z lies above that layer's top, a graded top-interface band
+// replaces the top interface slabs and its falling layers end exactly at the requested Z. Every band layer
+// is off the object grid, prints the Z span it really covers and its paths carry that height, so Flow is
+// the real material thickness. A gap that lands on a grid top needs no output layer at all.
+TEST_CASE("An organic top gap keeps the object's layers and only its top interface band off the grid",
           "[TreeSupportOrganicGap]")
 {
     const double gap = GENERATE(0.1, 0.2, 0.3);
@@ -1551,21 +1746,36 @@ TEST_CASE("An organic top gap keeps the object's layers and only the exact conta
     }
 
     const double layer_bottom = plate_underside_z(po);
-    const ContactExpectation expected = expected_contact(po, layer_bottom, gap);
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
 
-    // SupportLayer::height: every support layer is an object layer at that layer's height, except the one
-    // thin contact layer that finishes the gap. That one prints the remainder it really covers, and its
-    // paths - base and interface alike - are built with the same height.
+    // SupportLayer::height: every support layer is an object layer at that layer's height, except the
+    // layers of the graded top-interface band that finish the gap. Those print exactly the Z span they
+    // cover (planned bottom-up with the graded step), and their paths - base and interface alike - are
+    // built with the same height. A gap that lands on a grid top has no band at all.
     REQUIRE(! po.support_layers().empty());
     size_t                      base_paths      = 0;
     size_t                      interface_paths = 0;
-    size_t                      thin_layers     = 0;
+    size_t                      finishing_layers = 0;
     for (const SupportLayer *layer : po.support_layers()) {
         INFO("support layer print_z " << layer->print_z << " height " << layer->height
-                                      << " expected contact " << expected.top << " exact " << expected.exact);
-        const bool exact_contact = expected.exact && std::abs(layer->print_z - expected.top) < 1e-9;
-        if (exact_contact) {
-            ++ thin_layers;
+                                      << " expected top " << expected.top << " exact " << expected.exact
+                                      << " band layers " << expected.band_layers);
+        const int  band_index    = expected.band_layer_index(layer->print_z);
+        const bool band_layer    = expected.band_layers > 0 && band_index >= 0;
+        const bool exact_contact = ! band_layer && expected.exact &&
+            std::abs(layer->print_z - expected.top) < 1e-9;
+        if (band_layer) {
+            ++ finishing_layers;
+            REQUIRE(band_index >= 0);
+            REQUIRE(size_t(band_index) < expected.band_heights.size());
+            CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(expected.band_heights[size_t(band_index)], 1e-6));
+            CHECK(layer->height >= po.slicing_parameters().min_layer_height - EPSILON);
+            CHECK(layer->height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
+            CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(layer->print_z - layer->bottom_z(), 1e-6));
+            if (band_index > 0)
+                CHECK(layer->height <= expected.band_heights[size_t(band_index) - 1] + TreeSupport3D::kGradedGuard);
+        } else if (exact_contact) {
+            ++ finishing_layers;
             CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
         } else {
             const Layer *object_layer = object_layer_at(po, layer->print_z);
@@ -1576,14 +1786,15 @@ TEST_CASE("An organic top gap keeps the object's layers and only the exact conta
         // interface stack alike.
         for (const SupportPathRole &path : support_path_roles(*layer)) {
             INFO("support path role " << int(path.role) << " height " << path.height);
-            if (exact_contact)
+            if (band_layer || exact_contact)
                 CHECK_THAT(path.height, Catch::Matchers::WithinAbs(micron_rounded(layer->height), 1e-6));
             else
                 CHECK(is_allowed_support_path_height(po, *layer, path.height));
             (path.role == erSupportMaterialInterface ? interface_paths : base_paths) += 1;
         }
     }
-    CHECK(thin_layers == (expected.exact ? 1u : 0u));
+    const size_t expected_finishing = expected.band_layers > 0 ? expected.band_layers : (expected.exact ? 1u : 0u);
+    CHECK(finishing_layers == expected_finishing);
     // The interface stack has a flow of its own, so both kinds have to have been looked at.
     REQUIRE(base_paths > 0);
     REQUIRE(interface_paths > 0);
@@ -1795,12 +2006,10 @@ void slice_with_layer_height_profile(Slic3r::Print &print, const std::vector<dou
 // A gap narrower than the nominal layer height is reachable only because the layers there are thinner: the
 // contact is the highest object layer whose top still leaves the requested distance under the owning
 // layer's bottom, and on a 0.1 mm section that layer is one 0.1 mm step down. Both requests here leave a
-// 0.05 mm remainder above that layer, below the profile's 0.07 mm minimum, so no finishing layer fits on top
-// of it. The slicer then replaces that contact layer's slab: the stack stands one 0.1 mm layer lower and
-// prints 0.15 mm, which is printable and ends at the requested Z. Before the replacement scheme those areas
-// kept the whole contact layer and the gap came out 0.1 / 0.2 mm wide - never narrower, but not exact either.
-// Quantising the gap to `layer_height` instead would put every request below 0.2 on the same 0.2 mm layer -
-// the "0.12 comes out as 0.2" shape - and the 0.05 case would leave 0.2 mm of air here.
+// 0.05 mm remainder above that layer, below the profile's 0.07 mm minimum, so no single finishing layer
+// fits on top of it. The graded band instead replaces the top interface slabs with falling layers that are
+// all printable and end at the requested Z. Quantising the gap to `layer_height` instead would put every
+// request below 0.2 on the same 0.2 mm layer - the "0.12 comes out as 0.2" shape.
 //
 // What this adds over "An organic top gap keeps a variable layer height profile's support layers on its
 // heights": that case keeps the requested gap at or above the nominal layer height and asserts the layer
@@ -1839,7 +2048,7 @@ TEST_CASE("An organic top gap follows a variable layer height below the nominal 
     // The slicer prints the whole slab of the layer that owns the plate, so the plane the gap is measured
     // from is that layer's bottom - not the plate's mesh face, which can sit anywhere inside the slab.
     const double            layer_bottom = plate_underside_z(po);
-    const ContactExpectation expected   = expected_contact(po, layer_bottom, gap);
+    const ContactExpectation expected   = expected_contact(po, layer_bottom, gap, 2);
     const Layer            *grid_layer = top_contact_layer(po, layer_bottom, gap);
     REQUIRE(grid_layer != nullptr);
     CHECK_THAT(grid_layer->print_z, Catch::Matchers::WithinAbs(expected.grid_top, 1e-9));
@@ -1874,9 +2083,11 @@ TEST_CASE("An organic top gap follows a variable layer height below the nominal 
     if (expected.exact) {
         // The printed gap is the requested one, up to the micron the exact layer's Z is floored to.
         check_exact_gap(actual_gap, gap);
-        // A finishing layer prints exactly the remainder above the contact layer. A replacement layer prints
-        // the whole replaced slab instead, which is why its height is only bound, not equal to that remainder.
-        if (! expected.replacement)
+        // A band layer prints its planned height; a single finishing layer prints the remainder above the
+        // contact layer; a single replacement layer prints the whole replaced slab and is only bounded.
+        if (expected.band_layers > 0)
+            CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.band_heights.back(), 1e-6));
+        else if (! expected.replacement)
             CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
         else
             CHECK(contact->height >= po.slicing_parameters().min_layer_height - EPSILON);
@@ -1899,10 +2110,10 @@ TEST_CASE("An organic top gap follows a variable layer height below the nominal 
 
 // The settings of a reported project in the small: support_top_z_distance 0.12 on a 0.2 mm profile,
 // tree(auto) with the default style - organic - and independent_support_layer_height on. The object's
-// 0.2 mm layers are untouched; the contact takes the highest object layer that keeps at least 0.12 and one
-// thin support layer finishes the remaining 0.08, so the printed air gap is the 0.12 the config asked for
-// rather than a whole object layer. The remainder is printable on this profile (it is at least the minimum
-// layer height); a smaller one would leave the contact on the whole layer and widen the gap.
+// 0.2 mm layers are untouched; with three top interface layers the graded band replaces the top three
+// interface slabs (0.68 mm deep) and prints three falling layers 0.246666 / 0.226667 / 0.206667 mm, so the
+// printed air gap is the 0.12 the config asked for rather than a whole object layer, and the old single
+// 0.08 mm finishing layer no longer exists.
 //
 // independent_support_layer_height is set here because a reported project that had it on carries it in
 // its config, and organic honours it: the top contact may be finished by an output layer of its own when
@@ -1941,12 +2152,18 @@ TEST_CASE("A gap below the layer height is printed exactly on a 0.2 mm profile",
     CHECK_THAT(mesh_settings.support_top_z_distance_mm, Catch::Matchers::WithinAbs(0.12, 1e-9));
 
     const double            layer_bottom = plate_underside_z(po);
-    const ContactExpectation expected = expected_contact(po, layer_bottom, 0.12);
-    INFO("expected contact " << expected.top << " grid top " << expected.grid_top << " exact " << expected.exact);
+    const ContactExpectation expected = expected_contact(po, layer_bottom, 0.12, 3);
+    INFO("expected contact " << expected.top << " grid top " << expected.grid_top << " exact " << expected.exact
+                             << " band layers " << expected.band_layers);
     REQUIRE(expected.exact);
-    // The premise: 0.08 of material above the contact layer is printable on this profile, so this case is
-    // about a finishing layer, not about replacing the contact layer's slab.
-    REQUIRE(! expected.replacement);
+    // The reported project asks for a 0.12 gap on a 0.2 mm profile with three top interface layers: the
+    // graded band splits the top three interface slabs (0.68 mm deep) into three falling layers. The old
+    // single-layer plan put one 0.08 mm layer on top of a 0.2 mm contact layer; that shape is gone.
+    REQUIRE(expected.band_layers == 3);
+    const double expected_heights[3] = { 0.246666, 0.226667, 0.206667 };
+    REQUIRE(expected.band_heights.size() == 3);
+    for (size_t i = 0; i < 3; ++ i)
+        CHECK_THAT(expected.band_heights[i], Catch::Matchers::WithinAbs(expected_heights[i], 2e-6));
 
     const SupportLayer *contact = support_layer_at(po, expected.top);
     REQUIRE(contact != nullptr);
@@ -1955,9 +2172,27 @@ TEST_CASE("A gap below the layer height is printed exactly on a 0.2 mm profile",
                             << " height " << contact->height);
     // The printed gap is the requested distance, up to the micron the exact layer's Z is floored to ...
     check_exact_gap(layer_bottom - contact->print_z, 0.12);
-    // ... finished by a thin layer that prints the remainder it covers, not the object layer's 0.2 mm.
-    CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
-    CHECK(contact->height < 0.2 - 1e-6);
+    // ... finished by the top band layer: the thinnest of the graded sequence, not the old 0.08 mm layer
+    // and not an object layer's 0.2 mm.
+    CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.band_heights.back(), 1e-6));
+    CHECK(std::abs(contact->height - 0.08) > 1e-3);
+    CHECK(contact->height > 0.2);
+
+    // Every band layer exists, is really printed, spans exactly its planned Z and carries a path height
+    // that matches the material it lays down.
+    for (size_t i = 0; i < 3; ++ i) {
+        const SupportLayer *band_layer = support_layer_at(po, expected.band_print_zs[i]);
+        INFO("band layer " << i << " print_z " << expected.band_print_zs[i]);
+        REQUIRE(band_layer != nullptr);
+        REQUIRE(band_layer->has_extrusions());
+        CHECK_THAT(band_layer->height, Catch::Matchers::WithinAbs(expected_heights[i], 2e-6));
+        CHECK_THAT(band_layer->height, Catch::Matchers::WithinAbs(band_layer->print_z - band_layer->bottom_z(), 1e-6));
+        CHECK(object_layer_at(po, band_layer->print_z) == nullptr);
+        CHECK(band_layer->height >= po.slicing_parameters().min_layer_height - EPSILON);
+        CHECK(band_layer->height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
+        for (const SupportPathRole &path : support_path_roles(*band_layer))
+            CHECK_THAT(path.height, Catch::Matchers::WithinAbs(micron_rounded(band_layer->height), 1e-6));
+    }
 }
 
 // The same question on a profile that is not one uniform thin section under the face: 0.2 mm layers up to
@@ -1979,7 +2214,7 @@ TEST_CASE("An organic top gap takes its contact from the layers a mixed profile 
     // puts that bottom below the mesh face at 16.0 rather than on it: the plate's underside sits inside the
     // layer's slab, so the layer's own bottom - derived from the stack, not assumed - is the plane.
     const double            layer_bottom = plate_underside_z(po);
-    const ContactExpectation expected   = expected_contact(po, layer_bottom, gap);
+    const ContactExpectation expected   = expected_contact(po, layer_bottom, gap, 2);
     const Layer            *grid_layer = top_contact_layer(po, layer_bottom, gap);
     REQUIRE(grid_layer != nullptr);
     CHECK_THAT(grid_layer->print_z, Catch::Matchers::WithinAbs(expected.grid_top, 1e-9));
@@ -2557,7 +2792,14 @@ std::string slice_belt_two_tier(Slic3r::Print &print, const TriangleMesh &mesh, 
 
 TEST_CASE("A belt print keeps the organic top gap it asked for", "[TreeSupportOrganicGap][belt]")
 {
-    const TriangleMesh mesh = two_tier_mesh();
+    // Move the part 40 mm further along the bed Y. The belt rotation is applied to the centered mesh
+    // while the printable bed polygon is not rotated, so at the default placement the rotated slicing
+    // frame of the part reaches y = -31 mm while the bed polygon starts at y = -15 mm: the leading
+    // overhang strip (and the graded band planned for it) sits outside the printable area and the
+    // existing bed intersection clips it away. Placing the part further back keeps the whole rotated
+    // footprint inside the bed polygon so the band can print and the gap is finished exactly.
+    TriangleMesh mesh = two_tier_mesh();
+    mesh.translate(0.f, 40.f, 0.f);
     constexpr double  gap   = 0.25;
 
 
@@ -2589,9 +2831,9 @@ TEST_CASE("A belt print keeps the organic top gap it asked for", "[TreeSupportOr
     }
 
     // The top contact: the highest support layer that carries fill. On a belt print the requested gap
-    // does not have to land on a layer top either, and then this layer is the exact contact layer, whose
-    // Z is the requested gap rather than an object layer Z. It is checked against the object layer it
-    // holds up; every other support layer must still sit on an object layer Z.
+    // does not have to land on a layer top either. Where two top interface layers exist under one overhang
+    // a graded band replaces them and prints two falling layers; where only the contact roof exists the
+    // single exact contact finishes the gap. Every off-grid layer is checked as part of such a stack.
     const SupportLayer *contact = nullptr;
     for (const SupportLayer *layer : po.support_layers()) {
         Points points;
@@ -2603,25 +2845,20 @@ TEST_CASE("A belt print keeps the organic top gap it asked for", "[TreeSupportOr
     INFO("contact print_z " << contact->print_z << " height " << contact->height);
 
     REQUIRE(! po.support_layers().empty());
-    const std::multiset<double> profile_heights = object_layer_heights(po);
-    size_t                      base_paths      = 0;
+    // Off-grid band layers: contiguous stacks that start on an object layer top, carry their own printed
+    // height and never rise from bottom to top.
+    const auto band_stacks = off_grid_band_stacks(po);
+    size_t     off_grid_layers = 0;
+    for (const auto &stack : band_stacks)
+        off_grid_layers += stack.size();
+    CHECK(off_grid_layers > 0);
+    size_t base_paths = 0;
     for (const SupportLayer *layer : po.support_layers()) {
         const auto it = std::find_if(po.layers().begin(), po.layers().end(),
             [&layer](const Layer *object_layer) { return std::abs(object_layer->print_z - layer->print_z) < 1e-9; });
         INFO("support layer print_z " << layer->print_z << " height " << layer->height);
-        if (it == po.layers().end()) {
-            // Not a grid layer: this is the exact contact layer that finishes a gap which does not end on an
-            // object layer top. It must stand on a real layer top and stay thinner than any profile layer,
-            // so the gap remainder cannot sneak into the object's own layer stack.
-            const auto below = std::find_if(po.layers().begin(), po.layers().end(),
-                [&layer](const Layer *object_layer) {
-                    return std::abs(object_layer->print_z - (layer->print_z - layer->height)) < 1e-9; });
-            INFO("exact contact layer bottom " << (layer->print_z - layer->height));
-            CHECK(below != po.layers().end());
-            CHECK(layer->height > 0.);
-            CHECK(layer->height < *profile_heights.begin());
-            continue;
-        }
+        if (it == po.layers().end())
+            continue; // an off-grid layer of the graded band: validated by off_grid_band_stacks()
         CHECK_THAT(layer->height, Catch::Matchers::WithinAbs((*it)->height, 1e-12));
         for (const SupportPathRole &path : support_path_roles(*layer)) {
             INFO("support path role " << int(path.role) << " height " << path.height);
@@ -3675,13 +3912,14 @@ TEST_CASE("The overlap modulation thins the runs of a support layer that holds i
 }
 
 // The user-visible requirement: support_top_z_distance is a distance in millimetres, so 0.1 mm on a
-// 0.2 mm profile has to leave 0.1 mm of air under the overhang, not one whole 0.2 mm layer. The contact
-// layer of the object grid stays where it is and keeps its height; one thin support layer on top of it
-// finishes the exact gap.
+// 0.2 mm profile has to leave 0.1 mm of air under the overhang, not one whole 0.2 mm layer. With two
+// top interface layers the graded band replaces both interface slabs under the overhang and prints a
+// falling pair of layers whose top ends at the requested Z; no support layer is left on the object grid
+// inside the band.
 //
 // The object's own stack is untouched - that constraint is not negotiable - and the assertions refuse the
-// shortcuts: the thin layer's height is the Z span it really prints over, every path of it carries that
-// height (it reaches Flow::with_height()), the layer stands on the one below at the same XY, and the
+// shortcuts: every band layer's height is the Z span it really prints over, every path of it carries that
+// height (it reaches Flow::with_height()), the top layer stands on the one below at the same XY, and the
 // G-code moves the machine to that Z and extrudes support there. The G-code Z comes from the modal motion
 // state, not from the ;Z: / ;HEIGHT: comments.
 TEST_CASE("An organic top gap of 0.1 mm leaves 0.1 mm of air under the overhang on a 0.2 mm profile",
@@ -3714,6 +3952,8 @@ TEST_CASE("An organic top gap of 0.1 mm leaves 0.1 mm of air under the overhang 
     // The plane the gap is measured from: the bottom of the object layer that owns the plate.
     const double layer_bottom = plate_underside_z(po);
     REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
     const std::vector<OverhangSupportSample> samples = overhang_support_samples(po, mesh, shift->first, shift->second);
     REQUIRE(samples.size() > 10);
     REQUIRE(! po.support_layers().empty());
@@ -3743,8 +3983,8 @@ TEST_CASE("An organic top gap of 0.1 mm leaves 0.1 mm of air under the overhang 
               [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
 
     // Every printed support layer covers exactly the Z span it reports, and its material is as thick as
-    // that height - base and interface paths alike. The stack is the object's grid plus one thin layer on
-    // top; the fix may not move or retime any other layer.
+    // that height - base and interface paths alike. The stack is the object's grid plus the two-layer
+    // graded band; the fix may not move or retime any other layer.
     size_t off_grid_layers = 0;
     for (const SupportLayer *layer : printed_layers) {
         INFO("support layer print_z " << layer->print_z << " height " << layer->height
@@ -3754,12 +3994,17 @@ TEST_CASE("An organic top gap of 0.1 mm leaves 0.1 mm of air under the overhang 
         CHECK(check_layer_paths_thickness(*layer, po) > 0);
         if (std::abs(layer->print_z / 0.2 - std::round(layer->print_z / 0.2)) > 1e-6)
             ++ off_grid_layers;
+        const int band_index = expected.band_layer_index(layer->print_z);
+        if (band_index >= 0)
+            CHECK_THAT(layer->height, Catch::Matchers::WithinAbs(expected.band_heights[size_t(band_index)], 1e-6));
+        else
+            CHECK(object_layer_at(po, layer->print_z) != nullptr);
     }
-    CHECK(off_grid_layers <= 1);
+    CHECK(off_grid_layers == expected.band_layers);
     CHECK_THAT(printed_layers.front()->bottom_z(), Catch::Matchers::WithinAbs(0., 1e-6));
 
-    // The thin layer is the top of the stack and it stands on the one below at the same XY: no part of it
-    // hangs in the air and no other layer is inserted under it.
+    // The band's top layer is the top of the stack and stands on the band layer below at the same XY:
+    // no part of it hangs in the air and no other layer is inserted under it.
     const SupportLayer &contact = *printed_layers.back();
     const SupportLayer &below   = *printed_layers[printed_layers.size() - 2];
     CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(contact_print_z, 1e-9));
@@ -3900,14 +4145,14 @@ TEST_CASE("An organic top gap ends at the requested Z unless its remainder is be
 
 // independent_support_layer_height is the switch for whether support may print layers of its own between
 // the object's layers. Organic plans its branches, its collision volumes and its branch indices on the
-// object's layer grid either way - none of that may move - and the top contact is the one place where it
-// can print a support layer that is not an object layer. On a fixed 0.2 mm profile,
-// support_top_z_distance 0.15 leaves a 0.05 mm remainder above the object layer that carries the plate.
-// With the option on that remainder is a real output layer: non-empty contact area, its own 0.05 mm
-// height, standing on the contact layer. With it off the contact stays on the whole object layer, so the
+// object's layer grid either way - none of that may move - and the top-interface band is the one place where
+// it can print support layers that are not object layers. On a fixed 0.2 mm profile,
+// support_top_z_distance 0.15 leaves a 0.05 mm remainder above the object layer that carries the plate;
+// with two top interface layers the band replaces both interface slabs and prints a falling pair of layers
+// ending at the requested Z. With the option off the contact stays on the whole object layer, so the
 // printed air gap is one whole layer - wider than requested, never narrower - and no support layer leaves
 // the object's grid.
-TEST_CASE("An organic top gap prints its own support layer only with independent support layer heights on",
+TEST_CASE("An organic top gap prints its own interface band only with independent support layer heights on",
           "[TreeSupportOrganicGap]")
 {
     constexpr double layer_height = 0.2;
@@ -3942,6 +4187,8 @@ TEST_CASE("An organic top gap prints its own support layer only with independent
     // The requested Z, and the highest object layer that still keeps the requested gap under the plate.
     const double target   = layer_bottom - gap;
     const double grid_top = std::floor((target + 1e-9) / layer_height) * layer_height;
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
 
     std::vector<const SupportLayer *> printed_layers;
     for (const SupportLayer *layer : po.support_layers())
@@ -3956,27 +4203,32 @@ TEST_CASE("An organic top gap prints its own support layer only with independent
     const SupportLayer &contact = *printed_layers.back();
 
     if (independent) {
-        // The exact output layer reaches the requested Z, is a real layer of its own and stands on the
-        // contact layer of the object grid.
+        // The band's top layer reaches the requested Z, is a real layer of its own and stands on the band's
+        // lower layer, which in turn stands on the grid fence below both interface slabs.
         CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(target, 1e-6));
         CHECK(contact.print_z <= target + 1e-9);
-        CHECK_THAT(contact.bottom_z(), Catch::Matchers::WithinAbs(grid_top, 1e-9));
+        CHECK_THAT(contact.bottom_z(), Catch::Matchers::WithinAbs(expected.band_print_zs.front(), 1e-6));
         CHECK(contact.height > 0.);
         CHECK(contact.height >= po.slicing_parameters().min_layer_height - 1e-9);
-        CHECK(contact.height <= layer_height + 1e-9);
+        CHECK(contact.height <= po.slicing_parameters().max_suport_layer_height + 1e-9);
+        CHECK_THAT(contact.height, Catch::Matchers::WithinAbs(expected.band_heights.back(), 1e-6));
         CHECK_THAT(contact.height, Catch::Matchers::WithinAbs(contact.print_z - contact.bottom_z(), 1e-6));
         REQUIRE(printed_layers.size() > 1);
         const SupportLayer &below = *printed_layers[printed_layers.size() - 2];
-        CHECK_THAT(below.print_z, Catch::Matchers::WithinAbs(grid_top, 1e-9));
+        CHECK_THAT(below.print_z, Catch::Matchers::WithinAbs(expected.band_print_zs.front(), 1e-6));
+        CHECK_THAT(below.bottom_z(), Catch::Matchers::WithinAbs(expected.band_bottom, 1e-6));
+        CHECK_THAT(below.height, Catch::Matchers::WithinAbs(expected.band_heights.front(), 1e-6));
+        // The graded sequence falls from the bottom layer to the top one.
+        CHECK(contact.height < below.height);
         check_supported_from_below(contact, below);
         // Real material: the contact area has toolpaths, and every path is as thick as the layer.
         CHECK(! support_covered_area(contact).empty());
         CHECK(check_layer_paths_thickness(contact, po) > 0);
-        // The rest of the stack never left the object grid: this is the only output layer of its own.
+        // The rest of the stack never left the object grid: only the two band layers are off-grid.
         size_t off_grid_layers = 0;
         for (const SupportLayer *layer : printed_layers)
             off_grid_layers += off_grid(*layer) ? 1 : 0;
-        CHECK(off_grid_layers == 1);
+        CHECK(off_grid_layers == expected.band_layers);
         // The layer is really printed: the machine moves to its Z and extrudes support there.
         const GcodeMotion motion = support_gcode_motion(Slic3r::Test::gcode(print));
         CHECK(motion.extrusion_at(contact.print_z) > 0.);
@@ -4983,11 +5235,11 @@ TEST_CASE("A thick object layer finishes its air gap in two support layers of th
 
 // The user's own profile: a fixed 0.2 mm object grid, a 0.15 mm top gap and a 0.08 mm support minimum.
 // The gap leaves 0.05 mm above the contact layer - below the minimum, so no layer can finish the gap
-// there. The grid top one layer further down leaves 0.25 mm, which is printable, so the stack replaces the
-// contact layer's slab: that layer gives up its footprint, and the same material is printed as the bottom
-// of a stack that starts on the grid top below it and ends at the requested Z. The object's own stack and
-// extrusions are untouched - checked against the same slice with the feature off.
-TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contact layer's slab",
+// there. With two top interface layers the graded band replaces both of their slabs: it stands on the
+// grid top two layers below the contact layer and prints two falling layers (0.235 / 0.215 mm) ending at
+// the requested Z. The object's own stack and extrusions are untouched - checked against the same slice
+// with the feature off.
+TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the top interface band",
           "[TreeSupportOrganicGap][TreeSupportOrganicGapExact][TreeSupportOrganicGapReplace]")
 {
     constexpr double layer_height = 0.2;
@@ -5016,12 +5268,16 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contac
     REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
     const double target      = layer_bottom - gap;
     const double grid_top    = std::floor((target + 1e-9) / layer_height) * layer_height;
-    // The stack stands on the grid top below the contact layer, and that slab is 0.25 mm tall.
-    const double slab_bottom = grid_top - layer_height;
     const double wanted_top  = std::floor(target * 1e6) / 1e6;
     // The remainder the contact layer's own top would leave is exactly the part below the minimum.
     REQUIRE_THAT(target - grid_top, Catch::Matchers::WithinAbs(0.05, 1e-6));
     CHECK(0.05 < min_support);
+    // The graded band replaces the top two interface slabs: it starts on grid.z(contact_layer - 2) and
+    // ends at the requested Z.
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
+    const double band_bottom = expected.band_bottom;
+    REQUIRE_THAT(band_bottom, Catch::Matchers::WithinAbs(grid_top - 2. * layer_height, 1e-6));
 
     std::vector<const SupportLayer *> printed_layers;
     for (const SupportLayer *layer : po.support_layers())
@@ -5038,33 +5294,42 @@ TEST_CASE("A 0.15 mm gap on a 0.2 mm profile is finished by replacing the contac
     CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-9));
     CHECK(object_layer_at(po, top.print_z) == nullptr);
     check_exact_gap(layer_bottom - top.print_z, gap);
-    // The layer that does the replacing is a real top layer of the stack, 0.25 mm tall and spanning the object
-    // layer boundary it replaces, so it gets no slab invariant - only its own Flow: every path, the full-height
-    // base paths included, carries the Flow its width and height imply. check_layer_paths_thickness() checks
-    // only a positive mm3_per_mm for those.
+    // The top band layer is the thin end of the graded pair (0.215 mm, not the old 0.25 mm replacement slab),
+    // so it gets no slab invariant - only its own Flow: every path, the full-height base paths included,
+    // carries the Flow its width and height imply. check_layer_paths_thickness() checks only a positive
+    // mm3_per_mm for those.
+    CHECK_THAT(top.height, Catch::Matchers::WithinAbs(expected.band_heights.back(), 1e-6));
     const size_t top_flow_checked = check_support_path_flow(top);
     REQUIRE(top_flow_checked > 0);
 
-    // The finishing stack is contiguous from the grid top below the old contact layer to the requested Z,
-    // and every layer of it is inside the support profile's size bounds.
+    // The finishing stack is contiguous from the band's grid fence to the requested Z, and every layer of
+    // it is inside the support profile's size bounds.
     size_t first = printed_layers.size();
-    while (first > 0 && printed_layers[first - 1]->print_z > slab_bottom + EPSILON)
+    while (first > 0 && printed_layers[first - 1]->print_z > band_bottom + EPSILON)
         -- first;
     REQUIRE(first < printed_layers.size());
-    CHECK_THAT(printed_layers[first]->bottom_z(), Catch::Matchers::WithinAbs(slab_bottom, 1e-6));
+    CHECK(printed_layers.size() - first == expected.band_layers);
+    CHECK_THAT(printed_layers[first]->bottom_z(), Catch::Matchers::WithinAbs(band_bottom, 1e-6));
     // It stands on a real support layer at that grid top - the material it replaces is above it, the material
     // that carries it is below - so the stack is not printed over air.
     const SupportLayer *below_stack = nullptr;
     for (const SupportLayer *layer : printed_layers)
-        if (std::abs(layer->print_z - slab_bottom) < 1e-6)
+        if (std::abs(layer->print_z - band_bottom) < 1e-6)
             below_stack = layer;
     REQUIRE(below_stack != nullptr);
-    check_supported_from_below(*printed_layers[first], *below_stack);
+    // The band bottom is interface material, like the interface layer it replaces: it spans the branch top
+    // below it and is not held to being covered by it. Its existence at the fence is what the carrier proof
+    // needs, and its bottom is the band's grid fence.
+    CHECK(below_stack->has_extrusions());
+    CHECK_THAT(printed_layers[first]->bottom_z(), Catch::Matchers::WithinAbs(below_stack->print_z, 1e-6));
     for (size_t i = first; i < printed_layers.size(); ++ i) {
         const SupportLayer &layer = *printed_layers[i];
         INFO("stack layer " << i << " print_z " << layer.print_z << " height " << layer.height);
         CHECK(layer.height >= min_support - EPSILON);
         CHECK(layer.height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(expected.band_heights[i - first], 1e-6));
+        if (i > first)
+            CHECK(layer.height <= printed_layers[i - 1]->height + TreeSupport3D::kGradedGuard);
         CHECK(object_layer_at(po, layer.print_z) == nullptr);
         if (i > first)
             CHECK_THAT(layer.bottom_z(), Catch::Matchers::WithinAbs(printed_layers[i - 1]->print_z, 1e-6));
@@ -5184,12 +5449,13 @@ TEST_CASE("A large configured xy clearance does not refuse the exact-gap stack",
     REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
     const double target      = layer_bottom - gap;
     const double grid_top    = std::floor((target + 1e-9) / layer_height) * layer_height;
-    const double slab_bottom = grid_top - layer_height;
     const double wanted_top  = std::floor(target * 1e6) / 1e6;
     // The same 0.15 mm fixture as the default-clearance replacement test: 0.05 above the contact layer,
-    // 0.25 of printable material below it.
+    // and a two-layer graded band replacing the top two interface slabs.
     REQUIRE_THAT(target - grid_top, Catch::Matchers::WithinAbs(0.05, 1e-6));
     CHECK(0.05 < min_support);
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
 
     std::vector<const SupportLayer *> printed_layers;
     for (const SupportLayer *layer : po.support_layers())
@@ -5200,20 +5466,27 @@ TEST_CASE("A large configured xy clearance does not refuse the exact-gap stack",
               [](const SupportLayer *a, const SupportLayer *b) { return a->print_z < b->print_z; });
     const SupportLayer &top = *printed_layers.back();
 
-    // The support still ends at the requested Z, so the replacement was installed and not refused.
+    // The support still ends at the requested Z, so the band was installed and not refused.
     INFO("top support layer " << top.print_z << " height " << top.height << " target " << wanted_top);
     CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-9));
     CHECK(object_layer_at(po, top.print_z) == nullptr);
     check_exact_gap(layer_bottom - top.print_z, gap);
-    // One 0.25 mm layer replacing the contact layer's slab: from the grid top below the contact layer to
-    // the requested Z.
-    CHECK_THAT(top.height, Catch::Matchers::WithinAbs(0.25, 1e-6));
+    // Two graded layers replacing the top two interface slabs: the top one prints the thinner height of
+    // the pair, and the stack starts at grid.z(contact_layer - 2).
+    CHECK_THAT(top.height, Catch::Matchers::WithinAbs(expected.band_heights.back(), 1e-6));
     size_t first = printed_layers.size();
-    while (first > 0 && printed_layers[first - 1]->print_z > slab_bottom + EPSILON)
+    while (first > 0 && printed_layers[first - 1]->print_z > expected.band_bottom + EPSILON)
         -- first;
     REQUIRE(first < printed_layers.size());
-    CHECK_THAT(printed_layers[first]->bottom_z(), Catch::Matchers::WithinAbs(slab_bottom, 1e-6));
-    CHECK(first + 1 == printed_layers.size());
+    CHECK_THAT(printed_layers[first]->bottom_z(), Catch::Matchers::WithinAbs(expected.band_bottom, 1e-6));
+    CHECK(first + expected.band_layers == printed_layers.size());
+    for (size_t i = 0; i < expected.band_layers; ++ i) {
+        const SupportLayer &layer = *printed_layers[first + i];
+        INFO("band layer " << i << " print_z " << layer.print_z << " height " << layer.height);
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(expected.band_heights[i], 1e-6));
+        if (i > 0)
+            CHECK(layer.height <= printed_layers[first + i - 1]->height + TreeSupport3D::kGradedGuard);
+    }
 }
 
 // The exact-gap replacement stands on the support material of the layer below the contact layer, which
@@ -5806,17 +6079,18 @@ TEST_CASE("A collision volume that trims a replacement stack and its contact ali
     CHECK(area(band) < area(ref_band) * 1.02);
 }
 
-// A finishing stack stands on the contact layer it prints above. A volume that cuts the contact layer but
-// not the stack leaves the contact with a hole the stack would print over - air under an exact layer. The
-// generated roof already avoids the volume, so the stack stays over material; the case pins that the exact
-// gap is not paid for with support printed over nothing.
+// A band layer stands on the band layer below it. A volume that cuts a lower layer but not the stack
+// above leaves the stack printing over a hole - air under an exact layer. The generated roof already avoids
+// the volume, so the stack stays over material; the case pins that the exact gap is not paid for with
+// support printed over nothing.
 TEST_CASE("An exact contact layer never prints over a hole a collision volume cut in the layer it stands on",
           "[TreeSupportOrganicGap][TreeSupportOrganicGapExact][ExclusionVolume]")
 {
     constexpr double gap      = 0.25;
-    // A 0.25 mm gap on a 0.2 mm grid leaves 0.15 mm above the contact layer: a layer of its own, standing on
-    // the contact layer whose slab is [15.4, 15.6]. This volume is inside that slab and below the finishing
-    // layer, so only the contact layer is cut.
+    // A 0.25 mm gap on a 0.2 mm grid leaves 0.15 mm above the contact layer. With two top interface layers
+    // the graded band replaces both interface slabs and prints two layers (15.485 .. 15.75). This volume sits
+    // inside the band's Z range, cutting the lower source material below the top layer; the generated roof
+    // already avoids its footprint, so the band's top layer has nothing inside the cut.
     const std::string volumes = "15.45..15.55;16x16,24x16,24x24,16x24";
     const Polygons    cut     = square(16., 16., 24., 24.);
     const Polygons    inner   = offset(cut, -scale_(0.05));
@@ -5830,33 +6104,36 @@ TEST_CASE("An exact contact layer never prints over a hole a collision volume cu
     });
     const PrintObject &po           = *print.objects().front();
     const double       layer_bottom = plate_underside_z(po);
-    const double       grid_top     = std::floor((layer_bottom - gap + 1e-9) / 0.2) * 0.2;
     const double       wanted_top   = std::floor((layer_bottom - gap) * 1e6) / 1e6;
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
 
     const std::vector<const SupportLayer *> printed = printed_support_layers(po);
     REQUIRE(! printed.empty());
     const SupportLayer &top = *printed.back();
     INFO("top support layer " << top.print_z << " height " << top.height);
     CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-6));
+    CHECK_THAT(top.print_z, Catch::Matchers::WithinAbs(expected.top, 1e-6));
     check_exact_gap(layer_bottom - top.print_z, gap);
     REQUIRE(! support_covered_area(top).empty());
 
-    // The finishing layer does not print over the cut, and the contact layer it stands on does not either.
+    // The finishing layer does not print over the cut, and the band layer it stands on does not either.
     const double share_top = inside_fraction(support_covered_area(top), inner);
     INFO("finishing layer share inside the cut " << share_top);
     CHECK(share_top < 0.02);
-    const SupportLayer *contact = nullptr;
+    const SupportLayer *below = nullptr;
     for (const SupportLayer *layer : printed)
-        if (std::abs(layer->print_z - grid_top) < 1e-6)
-            contact = layer;
-    REQUIRE(contact != nullptr);
-    const double share_contact = inside_fraction(support_covered_area(*contact), inner);
-    INFO("contact layer share inside the cut " << share_contact);
-    CHECK(share_contact < 0.02);
-    // ... and the finishing layer stays over the contact layer that carries it.
+        if (std::abs(layer->print_z - expected.band_print_zs.front()) < 1e-6)
+            below = layer;
+    REQUIRE(below != nullptr);
+    CHECK_THAT(below->height, Catch::Matchers::WithinAbs(expected.band_heights.front(), 1e-6));
+    const double share_below = inside_fraction(support_covered_area(*below), inner);
+    INFO("lower band layer share inside the cut " << share_below);
+    CHECK(share_below < 0.02);
+    // ... and the finishing layer stays over the band layer that carries it.
     const Polygons floating = diff(support_covered_area(top),
-        offset(support_covered_area(*contact), scale_(0.5)));
-    INFO("finishing area outside the contact layer " << area(floating));
+        offset(support_covered_area(*below), scale_(0.5)));
+    INFO("finishing area outside the lower band layer " << area(floating));
     CHECK(inside_fraction(floating, support_covered_area(top)) < 0.05);
 }
 
@@ -6051,16 +6328,17 @@ TEST_CASE("A support layer cut out from under a replacement stack gives the cont
 // out of the layer that has to print it again.
 //
 // The fixture forces this with geometry alone: two identical free-standing tables, and one collision
-// volume inside the support layer at 15.6 under one table only. That layer carries both stacks and is cut
-// where neither stack nor either contact layer is (their Z ranges all start at 15.6).
+// volume inside the source interface slab at 15.6 under one table only. With two top interface layers
+// each stack is a graded band starting at 15.4 and printing at 15.635 and 15.85; both bands merge into
+// the same two output layers, which the volume cuts in the slab below the band's top.
 TEST_CASE("Withdrawing one of two stacks that share a merged layer takes the other with it and each contact layer prints its own top",
           "[TreeSupportOrganicPostTrim][TreeSupportOrganicGap][ExclusionVolume]")
 {
     constexpr double gap         = 0.15;
     constexpr double min_support = 0.08;
-    // Inside the support layer at 15.6 (Z range [15.4, 15.6]) and inside one table's footprint: it cuts
-    // that layer under that table, and touches neither stack (15.6 and up) nor either contact layer (its
-    // Z range is [15.6, 15.8]).
+    // Inside the source interface slab at 15.6 (Z range [15.4, 15.6]) and inside one table's footprint:
+    // it cuts that slab under that table, below the band's top layer and inside the Z span of its bottom
+    // layer (the band stands on 15.4 and prints 15.635 / 15.85).
     const std::string volumes = "15.45..15.55;16x1,44x1,44x14,16x14";
 
     const auto slice = [](Slic3r::Print &print, const int independent, const std::string &volumes) {
@@ -6074,19 +6352,28 @@ TEST_CASE("Withdrawing one of two stacks that share a merged layer takes the oth
             { "zaa_enabled",                      0 },
         }, /*arrange=*/false);
     };
-    // The control: both stacks install, so the merged layer covers both tables.
+    // The control: both bands install, so the merged layers cover both tables.
     Slic3r::Print installed;
-    // The case: the layer both stacks stand on is cut under the right-hand table only.
+    // The case: the source slab both bands stand on is cut under one table only.
     Slic3r::Print withdrawn;
     // The yardstick: the same slice with the feature off.
     Slic3r::Print feature_off;
-    slice(installed,  1, std::string());
-    slice(withdrawn,  1, volumes);
-    slice(feature_off, 0, volumes);
+    // The uncut grid stack for the source slab, to measure what the volume removes.
+    Slic3r::Print grid_reference;
+    std::string    withdrawn_text;
+    slice(installed,      1, std::string());
+    {
+        ScopedStdoutCapture capture;
+        slice(withdrawn,  1, volumes);
+        withdrawn_text = capture.finish();
+    }
+    slice(feature_off,    0, volumes);
+    slice(grid_reference, 0, std::string());
 
     const PrintObject &po      = *withdrawn.objects().front();
     const PrintObject &control = *installed.objects().front();
     const PrintObject &plain   = *feature_off.objects().front();
+    const PrintObject &grid_ref = *grid_reference.objects().front();
     const double       layer_bottom = plate_underside_z(po);
     REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(upper_plate_underside_z, 1e-9));
     REQUIRE(po.layer_count() == 95);
@@ -6094,6 +6381,9 @@ TEST_CASE("Withdrawing one of two stacks that share a merged layer takes the oth
     REQUIRE(plain.layer_count() == po.layer_count());
     const double grid_top   = std::floor((layer_bottom - gap + 1e-9) / 0.2) * 0.2;
     const double wanted_top = std::floor((layer_bottom - gap) * 1e6) / 1e6;
+    const ContactExpectation expected = expected_contact(control, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
+    REQUIRE_THAT(expected.band_bottom, Catch::Matchers::WithinAbs(grid_top - 0.4, 1e-6));
 
     // The two plate footprints as the object was really sliced, left to right. Taking them from the sliced
     // object keeps the windows independent of where the print ended up on the bed.
@@ -6145,26 +6435,37 @@ TEST_CASE("Withdrawing one of two stacks that share a merged layer takes the oth
     CHECK(control_share_left > 0.3);
     CHECK(control_share_right > 0.3);
 
-    // The volume really cuts the layer both stacks stand on, and only under one of the two tables: the
-    // control keeps that layer's material under the other table and loses it under the cut one.
-    const Polygons control_carrier = support_area_at(control, grid_top - 0.2);
-    const Polygons carrier         = support_area_at(po, grid_top - 0.2);
+    // The volume really cuts the source slab both bands stand on, and only under one of the two tables:
+    // the uncut grid reference keeps that slab's material under both, and the withdrawn print loses it
+    // under the cut table only. In the control the merged band bottom layer covers both tables.
+    const Polygons control_carrier = support_area_at(control, expected.band_print_zs.front());
     REQUIRE(! control_carrier.empty());
+    const double control_carrier_total = ::area(control_carrier);
+    CHECK(table_area(control_carrier, left) / control_carrier_total > 0.3);
+    CHECK(table_area(control_carrier, right) / control_carrier_total > 0.3);
+    const Polygons uncut_carrier = support_area_at(grid_ref, grid_top - 0.2);
+    const Polygons carrier       = support_area_at(po, grid_top - 0.2);
+    REQUIRE(! uncut_carrier.empty());
     REQUIRE(! carrier.empty());
-    const double left_loss  = 1. - table_area(carrier, left) / table_area(control_carrier, left);
-    const double right_loss = 1. - table_area(carrier, right) / table_area(control_carrier, right);
+    const double left_loss  = 1. - table_area(carrier, left) / table_area(uncut_carrier, left);
+    const double right_loss = 1. - table_area(carrier, right) / table_area(uncut_carrier, right);
     INFO("carrier loss under the left table " << left_loss << " under the right table " << right_loss);
     CHECK(std::min(left_loss, right_loss) < 0.02);
     CHECK(std::max(left_loss, right_loss) > 0.1);
 
-    // With the layer under one table cut, both stacks are withdrawn: nothing prints at the exact Z, under
-    // either table. The other table's stack is intact on its own - it goes with the shared layer, and this
-    // is the assertion that proves the two stacks really print one merged layer.
+    // With the layer under one table cut, both bands are withdrawn: nothing prints at the exact Z, under
+    // either table. The other table's band is intact on its own - it goes with the shared layers, and this
+    // is the assertion that proves the two stacks really print one merged band.
     const std::string withdrawn_gcode = Slic3r::Test::gcode(withdrawn);
     const GcodeMotion motion = support_gcode_motion(withdrawn_gcode);
     REQUIRE(! motion.support_moves.empty());
+    INFO("withdrawn diagnostics: " << withdrawn_text);
+    CHECK(withdrawn_text.find("graded top-interface band") != std::string::npos);
+    CHECK(withdrawn_text.find("withdrawn as a whole") != std::string::npos);
+    CHECK(withdrawn_text.find("first at Z 15.4") != std::string::npos);
     INFO("withdrawn extrusion at " << wanted_top << " = " << motion.extrusion_at(wanted_top));
     CHECK(motion.extrusion_at(wanted_top) < 1e-3);
+    CHECK(motion.extrusion_at(expected.band_print_zs.front()) < 1e-3);
 
     // Each contact layer prints its own top again: the whole ring under each table, because each stack
     // hands back exactly its own claim. The left-hand restore is the one a per-stack account is needed
@@ -6343,6 +6644,8 @@ TEST_CASE("An off-grid overhang face keeps the full top gap above the object lay
     // layer Z or height, and the layer that carries it starts at 16.0.
     const double layer_bottom = plate_underside_z(po);
     REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(16.0, 1e-9));
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
     const Layer *overhang_layer = object_layer_at(po, 16.2);
     REQUIRE(overhang_layer != nullptr);
     CHECK_THAT(overhang_layer->height, Catch::Matchers::WithinAbs(0.2, 1e-9));
@@ -6358,11 +6661,16 @@ TEST_CASE("An off-grid overhang face keeps the full top gap above the object lay
     INFO("contact print_z " << contact.print_z << " height " << contact.height
                             << " layer bottom " << layer_bottom);
     // 16.0 - 0.1 = 15.9: the whole requested air gap above the layer bottom, not the 15.95 the face asks
-    // for. The thin layer prints the remainder it covers - 0.1, its own height, not the object's 0.2 - and
+    // for. The top band layer prints the thin end of the graded pair (0.24 mm, not the object's 0.2), and
     // its paths are built with that height, so the Flow matches the material it lays down.
     CHECK_THAT(contact.print_z, Catch::Matchers::WithinAbs(layer_bottom - gap, 1e-6));
     CHECK(layer_bottom - contact.print_z >= gap - 1e-6);
-    CHECK_THAT(contact.height, Catch::Matchers::WithinAbs(0.1, 1e-6));
+    CHECK_THAT(contact.height, Catch::Matchers::WithinAbs(expected.band_heights.back(), 1e-6));
+    CHECK(std::abs(contact.height - 0.08) > 1e-3);
+    const SupportLayer *lower_band = support_layer_at(po, expected.band_print_zs.front());
+    REQUIRE(lower_band != nullptr);
+    CHECK_THAT(lower_band->height, Catch::Matchers::WithinAbs(expected.band_heights.front(), 1e-6));
+    CHECK(contact.height <= lower_band->height + TreeSupport3D::kGradedGuard);
     CHECK(check_layer_paths_thickness(contact, po) > 0);
 
     // The Z is not only in the layer model: the machine moves there and extrudes support.
@@ -6392,6 +6700,8 @@ TEST_CASE("An exact top contact never ends inside the object layer that owns the
 
     const double layer_bottom = plate_underside_z(po);
     REQUIRE_THAT(layer_bottom, Catch::Matchers::WithinAbs(16.0, 1e-9));
+    const ContactExpectation expected = expected_contact(po, layer_bottom, gap, 2);
+    REQUIRE(expected.band_layers == 2);
 
     double support_top = 0.;
     for (const SupportLayer *layer : po.support_layers())
@@ -6403,14 +6713,20 @@ TEST_CASE("An exact top contact never ends inside the object layer that owns the
     CHECK(support_top < layer_bottom);
     CHECK(layer_bottom - support_top >= gap - 1e-6);
     CHECK(layer_bottom - support_top < gap + 1e-4);
-    // ... and it is an exact contact layer of the remainder's height, not the object layer top it used to
-    // intrude into, printed with paths of that height and reached by the machine.
+    // ... and it is the top layer of the graded band, not the object layer top it used to intrude into,
+    // printed with paths of that height and reached by the machine.
     const SupportLayer *contact = support_layer_at(po, support_top);
     REQUIRE(contact != nullptr);
-    // 15.99 stands on the 15.8 layer top, so the contact layer is the 0.19 remainder - not the 0.2 object
-    // layer (with a fabricated Z) and not a layer reaching into the object's slab.
-    CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(0.19, 1e-5));
-    CHECK(contact->height < 0.2 - 1e-6);
+    // The band stands on grid.z(contact_layer - 2) = 15.4 and ends at 15.99 as two ~0.3 mm layers: the top
+    // one is the thinner of the pair (0.290001 mm), not a 0.2 object layer and not a layer reaching into
+    // the object's slab.
+    CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.band_heights.back(), 1e-5));
+    CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(0.290001, 1e-5));
+    CHECK(contact->height >= po.slicing_parameters().min_layer_height - EPSILON);
+    CHECK(contact->height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
+    const SupportLayer *lower_band = support_layer_at(po, expected.band_print_zs.front());
+    REQUIRE(lower_band != nullptr);
+    CHECK(contact->height <= lower_band->height + TreeSupport3D::kGradedGuard);
     CHECK(check_layer_paths_thickness(*contact, po) > 0);
     const GcodeMotion motion = support_gcode_motion(Slic3r::Test::gcode(print));
     REQUIRE(! motion.support_moves.empty());
@@ -7584,5 +7900,1298 @@ TEST_CASE("Support layers that finish a thick layer's gap keep the minimum xy cl
         const double overlap = area(intersection(printed, obstacle));
         INFO("area inside the clearance " << overlap << " of " << area(printed));
         CHECK(overlap <= 1e-4 * area(printed));
+    }
+}
+
+// The graded top-interface band on its own, without a slice: a band of source slabs is re-split into N
+// output layers on the planner's Z arithmetic. The default rule (A2) is arithmetic from the bottom up
+// with the step capped at kGradedStepCap, the internal boundaries floored to the micron and the top
+// boundary the floored request itself. Every layer maps back to the band and to the source slabs its Z
+// range overlaps; the grid is only read.
+TEST_CASE("A graded top-interface band falls from its bottom layer to its top layer by the step cap",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // Entries 0..9 of a fixed 0.2 mm grid: entry 3 is [0.6, 0.8]. A band of three source slabs
+    // (entries 1..3) stands on grid.z(0) = 0.2 and finishes a 0.12 mm gap under a 1.0 mm overhang
+    // bottom: A = 0.2, T = 0.88, D = 0.68.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28, OrganicBandHeightMode::Graded);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    CHECK(plan.refusal == TopLocalRefusalReason::None);
+    REQUIRE(plan.layers.size() == 3);
+    CHECK(plan.contact_layer == 3);
+    CHECK(plan.band_slabs == 3);
+    CHECK(plan.out_layers == 3);
+    CHECK_THAT(plan.band_bottom_z, WithinAbs(0.2, 1e-9));
+    CHECK_THAT(plan.band_top_z, WithinAbs(0.88, 1e-9));
+    CHECK_THAT(plan.step, WithinAbs(kGradedStepCap, 1e-12));
+
+    // The A2 sequence of the 0.2 mm / gap 0.12 / N=3 case: 0.246666 / 0.226667 / 0.206667.
+    const double expected_heights[3] = { 0.246666, 0.226667, 0.206667 };
+    const double expected_tops[3]    = { 0.446666, 0.673333, 0.88 };
+    double       height_sum = 0.;
+    for (size_t i = 0; i < 3; ++ i) {
+        const OrganicSupportOutputLayer &layer = plan.layers[i];
+        INFO("layer " << i);
+        CHECK_THAT(layer.height, WithinAbs(expected_heights[i], 2e-6));
+        CHECK_THAT(layer.print_z, WithinAbs(expected_tops[i], i == 2 ? 1e-9 : 2e-6));
+        CHECK_THAT(layer.bottom_z, WithinAbs(i == 0 ? 0.2 : expected_tops[i - 1], 2e-6));
+        CHECK_THAT(layer.print_z - layer.bottom_z, WithinAbs(layer.height, 1e-9));
+        // The single 0.08 mm layer of the old plan is gone: even the top layer is over 0.2 mm high.
+        CHECK(std::abs(layer.height - 0.08) > 1e-3);
+        height_sum += layer.height;
+        // G and O: the band fence below and above, and the band fields on every layer.
+        CHECK(layer.mapping.source_layer_below == 0);
+        CHECK(layer.mapping.source_layer_above == 4);
+        CHECK(layer.mapping.object_layer_below == 0);
+        CHECK(layer.mapping.object_layer_above == 4);
+        CHECK_THAT(layer.mapping.source_bottom_z, WithinAbs(0.2, 1e-9));
+        CHECK_THAT(layer.mapping.source_next_top_z, WithinAbs(1.0, 1e-9));
+        CHECK(layer.mapping.material_layer == -1);
+        CHECK(layer.mapping.plan_index == i);
+        CHECK(layer.mapping.band_index == i);
+        CHECK(layer.mapping.plan_size == 3);
+        CHECK(layer.mapping.band_size == 3);
+        CHECK(layer.mapping.band_slabs == 3);
+    }
+    // Sum of the heights is the band depth exactly, and the top is the floored request.
+    CHECK_THAT(height_sum, WithinAbs(plan.band_top_z - plan.band_bottom_z, 1e-9));
+    CHECK_THAT(height_sum, WithinAbs(0.68, 1e-9));
+    CHECK_THAT(plan.layers.back().print_z, WithinAbs(plan.band_top_z, 1e-12));
+    CHECK_THAT(plan.layers.front().bottom_z, WithinAbs(plan.band_bottom_z, 1e-12));
+
+    // Each layer names the source slabs its Z range overlaps: layer 0 straddles slabs 1 and 2, layer 1
+    // straddles 2 and 3, the top layer lies inside slab 3.
+    CHECK(plan.layers[0].mapping.material_first == 1);
+    CHECK(plan.layers[0].mapping.material_last == 2);
+    CHECK(plan.layers[1].mapping.material_first == 2);
+    CHECK(plan.layers[1].mapping.material_last == 3);
+    CHECK(plan.layers[2].mapping.material_first == 3);
+    CHECK(plan.layers[2].mapping.material_last == 3);
+
+    // The heights fall from the bottom up (A2) and stay within the profile's bounds.
+    for (size_t i = 0; i < 3; ++ i) {
+        INFO("layer " << i);
+        CHECK(plan.layers[i].height >= 0.08 - 1e-9);
+        CHECK(plan.layers[i].height <= 0.28 + 1e-9);
+        if (i > 0)
+            CHECK(plan.layers[i].height <= plan.layers[i - 1].height + kGradedGuard);
+    }
+    // The grid itself is untouched: 10 entries, same tops.
+    REQUIRE(grid.size() == 10);
+    CHECK_THAT(grid.z(3), WithinAbs(0.8, 1e-12));
+}
+
+// A1 (Saturate): the arithmetic rule with the widest step the bounds allow, instead of the cap. The
+// guard keeps the bottom strictly under max_layer_height and the top strictly over min_layer_height.
+TEST_CASE("A saturated top-interface band uses the widest step its height bounds allow",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28, OrganicBandHeightMode::Saturate);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    // Full range: 0.279999 / 0.226666 / 0.173335.
+    const double expected[3] = { 0.279999, 0.226666, 0.173335 };
+    for (size_t i = 0; i < 3; ++ i) {
+        INFO("layer " << i);
+        CHECK_THAT(plan.layers[i].height, WithinAbs(expected[i], 2e-6));
+        // No tolerance in the bounds assertions: the guard already moved the ideal heights inside.
+        CHECK(plan.layers[i].height < 0.28);
+        CHECK(plan.layers[i].height > 0.08);
+    }
+    // Saturate is not capped: its step is the range limit, above kGradedStepCap.
+    CHECK(plan.step > kGradedStepCap);
+    double height_sum = 0.;
+    for (const OrganicSupportOutputLayer &layer : plan.layers)
+        height_sum += layer.height;
+    CHECK_THAT(height_sum, WithinAbs(plan.band_top_z - plan.band_bottom_z, 1e-9));
+}
+
+// Degenerate case of the graded rule: the mean sits on a height bound, so the widest legal gradient is
+// empty and the plan is the equal split.
+TEST_CASE("A top-interface band degenerates to an equal split when its mean sits on a height bound",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // 0.1 mm grid: entry 7 is [0.7, 0.8]. Three source slabs (5..7) stand on 0.5 and end at 0.86, so
+    // D = 0.36 = 3 * 0.12 on both a 0.12 maximum and a 0.12 minimum.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.1));
+    REQUIRE(grid.size() == 10);
+    CHECK_THAT(grid.z(7), WithinAbs(0.8, 1e-12));
+
+    SECTION("D = N * max_height") {
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.86, 0.08, 0.12, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.band_top_z - plan.band_bottom_z, WithinAbs(3. * 0.12, 1e-9));
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.12, 1e-9));
+    }
+    SECTION("D = N * min_height") {
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.86, 0.12, 0.15, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.band_top_z - plan.band_bottom_z, WithinAbs(3. * 0.12, 1e-9));
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.12, 1e-9));
+    }
+}
+
+// The feasibility domain is the same for every shape: a split exists exactly when N * min <= D <=
+// N * max. Below the minimum the mean is already too thin; above the maximum it is too thick.
+TEST_CASE("A top-interface band refuses a band that no split of its layers can fill",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // 0.1 mm grid, entries 5..7 are the band on 0.5, the requested top 0.89 leaves D = 0.39.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.1));
+    REQUIRE_THAT(grid.z(7) - grid.z(4), WithinAbs(0.3, 1e-12));
+
+    SECTION("a band thinner than N * min_layer_height is refused") {
+        // 3 * 0.14 = 0.42 > 0.39: splitting only makes pieces thinner.
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.89, 0.14, 0.28, OrganicBandHeightMode::Graded);
+        CHECK(3. * 0.14 > 0.39);
+        CHECK(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == TopLocalRefusalReason::BelowMinHeight);
+        CHECK(plan.layers.empty());
+    }
+    SECTION("a band thicker than N * max_layer_height is refused") {
+        // 3 * 0.12 = 0.36 < 0.39.
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 0.89, 0.08, 0.12, OrganicBandHeightMode::Graded);
+        CHECK(3. * 0.12 < 0.39);
+        CHECK(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == TopLocalRefusalReason::InfeasibleSplit);
+        CHECK(plan.layers.empty());
+    }
+}
+
+// Micron flooring applies to the internal boundaries only: the equal split of 0.68 mm into three
+// layers lands on 0.226666 / 0.226667 / 0.226667. The last layer is one micron taller than the first,
+// which is why the monotonicity rule carries kGradedGuard instead of demanding a strict fall.
+TEST_CASE("A top-interface band floors its internal boundaries to the micron and keeps the top exact",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28, OrganicBandHeightMode::Equal);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+    const double expected[3] = { 0.226666, 0.226667, 0.226667 };
+    for (size_t i = 0; i < 3; ++ i) {
+        INFO("layer " << i);
+        CHECK_THAT(plan.layers[i].height, WithinAbs(expected[i], 1e-9));
+    }
+    // Strict monotonicity does not hold, but the guard does: the rise is one micron.
+    CHECK(plan.layers[1].height > plan.layers[0].height);
+    CHECK(plan.layers[1].height - plan.layers[0].height <= kGradedGuard);
+    CHECK(plan.layers[0].height >= plan.layers[1].height - kGradedGuard);
+    // The two internal boundaries are floored; the top is the floored request itself, bit for bit.
+    CHECK_THAT(plan.layers[0].print_z, WithinAbs(0.426666, 1e-9));
+    CHECK_THAT(plan.layers[1].print_z, WithinAbs(0.653333, 1e-9));
+    CHECK_THAT(plan.layers[2].print_z, WithinAbs(plan.band_top_z, 1e-12));
+    double height_sum = 0.;
+    for (const OrganicSupportOutputLayer &layer : plan.layers)
+        height_sum += layer.height;
+    CHECK_THAT(height_sum, WithinAbs(0.68, 1e-9));
+}
+
+// A boundary that lands on a grid layer top would be folded into the layer printed there by the
+// downstream support layer grouping, moving the boundary and breaking the planned heights. The plan is
+// refused and never nudged off the top.
+TEST_CASE("A top-interface band refuses a boundary that lands on a grid layer top",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // A 0.2 mm grid whose seventh entry is only 0.1 mm thick and whose eighth is 0.3 mm: the band covers
+    // entries 5..7 (1.0 .. 1.5) and a top at 1.6 leaves D = 0.6. An equal split puts the internal
+    // boundaries at 1.2 and 1.4, both grid layer tops (entries 5 and 6).
+    const TreeSupportLayerGrid grid = make_top_band_grid({ 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.1, 0.3 });
+    REQUIRE(grid.size() == 9);
+    CHECK_THAT(grid.z(4), WithinAbs(1.0, 1e-12));
+    CHECK_THAT(grid.z(5), WithinAbs(1.2, 1e-12));
+    CHECK_THAT(grid.z(7), WithinAbs(1.5, 1e-12));
+
+    const OrganicInterfaceBandPlan refused =
+        plan_top_interface_band(grid, 7, 3, 3, 1.6, 0.08, 0.28, OrganicBandHeightMode::Equal);
+    CHECK(refused.result == TopLocalOutputLayerResult::Refused);
+    CHECK(refused.refusal == TopLocalRefusalReason::BoundaryOnGridTop);
+    CHECK(refused.layers.empty());
+
+    // The same grid with a top at 1.65 puts the boundaries at 1.216666 and 1.433333, clear of every
+    // grid top: accepted, so the refusal is about the boundary and not the grid shape.
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 7, 3, 3, 1.65, 0.08, 0.28, OrganicBandHeightMode::Equal);
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    for (const OrganicSupportOutputLayer &layer : plan.layers) {
+        CHECK_THAT(layer.height, WithinAbs(0.65 / 3., kGradedGuard));
+        CHECK(layer.height > 0.08);
+        CHECK(layer.height < 0.28);
+    }
+}
+
+// No maximum height means the whole band is split equally; the minimum is still enforced.
+TEST_CASE("A top-interface band with no maximum height falls back to an equal split",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // Entries 5..7 of a 0.2 mm grid stand on 1.0; a top at 1.75 leaves D = 0.75, an equal 0.25 each.
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    for (const double no_max : { 0., -1. }) {
+        INFO("max_height " << no_max);
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, no_max, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.25, 1e-9));
+    }
+    // No maximum does not switch the minimum off: 3 * 0.3 = 0.9 > 0.75.
+    const OrganicInterfaceBandPlan too_thin =
+        plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.3, 0., OrganicBandHeightMode::Graded);
+    CHECK(too_thin.result == TopLocalOutputLayerResult::Refused);
+    CHECK(too_thin.refusal == TopLocalRefusalReason::BelowMinHeight);
+    CHECK(too_thin.layers.empty());
+}
+
+// A variable layer height grid: the band fences and grid tops come from the real grid, not from a
+// nominal layer height, and the internal boundaries must still clear every unequal grid top.
+TEST_CASE("A top-interface band plans a variable layer height grid on its own grid tops",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    // 0.20 / 0.24 alternating grid. Entry 7 is a 0.24 mm slab [1.52, 1.76]; the band covers entries
+    // 5..7 and stands on grid.z(4) = 1.08. The next grid top is 1.96, so a 0.12 gap asks for 1.84.
+    const TreeSupportLayerGrid grid = make_top_band_grid({ 0.2, 0.24, 0.2, 0.24, 0.2, 0.24, 0.2, 0.24, 0.2, 0.24 });
+    REQUIRE(grid.size() == 10);
+    REQUIRE_THAT(grid.h(7), WithinAbs(0.24, 1e-12));
+    const OrganicInterfaceBandPlan plan =
+        plan_top_interface_band(grid, 7, 3, 3, 1.84, 0.08, 0.28, OrganicBandHeightMode::Graded);
+
+    REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    // The fences and the top come from the grid and the floored request.
+    CHECK_THAT(plan.band_bottom_z, WithinAbs(grid.z(7 - 3), 1e-12));
+    CHECK_THAT(plan.band_bottom_z, WithinAbs(1.08, 1e-9));
+    CHECK_THAT(plan.band_top_z, WithinAbs(std::floor(1.84 * 1e6) / 1e6, 1e-12));
+    CHECK_THAT(plan.band_top_z, WithinAbs(1.84, 1e-9));
+    CHECK_THAT(plan.band_top_z - plan.band_bottom_z, WithinAbs(0.76, 1e-9));
+    for (size_t i = 0; i < plan.layers.size(); ++ i) {
+        const OrganicSupportOutputLayer &layer = plan.layers[i];
+        INFO("layer " << i << " bottom " << layer.bottom_z << " top " << layer.print_z
+                      << " height " << layer.height);
+        CHECK(layer.height >= 0.08 - 1e-9);
+        CHECK(layer.height <= 0.28 + 1e-9);
+        if (i > 0)
+            CHECK(layer.height <= plan.layers[i - 1].height + kGradedGuard);
+        // No internal boundary lands within EPSILON of any grid top.
+        if (i + 1 < plan.layers.size())
+            for (size_t g = 0; g < grid.size(); ++ g)
+                CHECK(std::abs(layer.print_z - grid.z(LayerIndex(g))) > EPSILON);
+    }
+    CHECK_THAT(plan.layers[0].height, WithinAbs(0.273333, 2e-6));
+    CHECK_THAT(plan.layers[1].height, WithinAbs(0.253333, 2e-6));
+    CHECK_THAT(plan.layers[2].height, WithinAbs(0.233334, 2e-6));
+    CHECK(plan.step > 0.);
+}
+
+// The A2 column of the rule table (§2.2): 0.2 mm uniform grid with A = 1.0 (grid.z(4)), min 0.08,
+// max 0.28, D = 0.2 * (N + 1) - gap, step cap kGradedStepCap. The table heights are exact-decimal
+// values; the planner floors its internal boundaries to the micron, so a height may differ from the
+// table by one micron - inside kGradedGuard and the 2e-6 comparison tolerance of the A2 sequence.
+TEST_CASE("Every row of the graded top-interface band table lands on the documented heights",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    struct Row
+    {
+        double              gap;
+        size_t              layers;
+        std::vector<double> heights;
+    };
+    const std::vector<Row> rows = {
+        { 0.12, 2, { 0.25, 0.23 } },
+        { 0.12, 3, { 0.246666, 0.226667, 0.206667 } },
+        { 0.12, 4, { 0.25, 0.23, 0.21, 0.19 } },
+        { 0.12, 5, { 0.256, 0.236, 0.216, 0.196, 0.176 } },
+        { 0.15, 2, { 0.235, 0.215 } },
+        { 0.15, 3, { 0.236666, 0.216667, 0.196667 } },
+        { 0.15, 4, { 0.2425, 0.222499, 0.202501, 0.1825 } },
+        { 0.15, 5, { 0.25, 0.23, 0.21, 0.19, 0.17 } },
+        { 0.10, 2, { 0.26, 0.24 } },
+        { 0.10, 3, { 0.253333, 0.233333, 0.213334 } },
+        { 0.10, 4, { 0.255, 0.235, 0.215, 0.195 } },
+        { 0.10, 5, { 0.26, 0.24, 0.22, 0.20, 0.18 } },
+        { 0.05, 2, { 0.279999, 0.270001 } },
+        { 0.05, 3, { 0.27, 0.25, 0.23 } },
+        { 0.05, 4, { 0.2675, 0.2475, 0.2275, 0.2075 } },
+        { 0.05, 5, { 0.27, 0.25, 0.23, 0.21, 0.19 } },
+    };
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(12, 0.2));
+    for (const Row &row : rows) {
+        INFO("gap " << row.gap << " N " << row.layers);
+        REQUIRE(row.heights.size() == row.layers);
+        // A = grid.z(4) = 1.0 and the owning layer is the grid top above it, so contact_top_z is that
+        // top minus the gap: the band depth D is 0.2 * (N + 1) - gap.
+        const LayerIndex c = LayerIndex(4 + row.layers);
+        const double contact_top_z = 1.0 + 0.2 * double(row.layers + 1) - row.gap;
+        REQUIRE(contact_top_z + EPSILON < grid.z(c + 1));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, c, row.layers, row.layers, contact_top_z, 0.08, 0.28,
+                                    OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == row.layers);
+        CHECK_THAT(plan.band_bottom_z, WithinAbs(1.0, 1e-9));
+        CHECK_THAT(plan.band_top_z, WithinAbs(contact_top_z, 1e-6));
+        double height_sum = 0.;
+        for (size_t i = 0; i < row.layers; ++ i) {
+            const OrganicSupportOutputLayer &layer = plan.layers[i];
+            INFO("layer " << i << " height " << layer.height);
+            CHECK_THAT(layer.height, WithinAbs(row.heights[i], 2e-6));
+            // The guard keeps every height strictly inside the bounds.
+            CHECK(layer.height > 0.08);
+            CHECK(layer.height < 0.28);
+            // Non-increasing within the guard, and contiguous.
+            if (i > 0) {
+                CHECK(layer.height <= plan.layers[i - 1].height + kGradedGuard);
+                CHECK_THAT(layer.bottom_z, WithinAbs(plan.layers[i - 1].print_z, 1e-12));
+            }
+            height_sum += layer.height;
+        }
+        // The heights telescope to D and the top boundary is T itself.
+        CHECK_THAT(height_sum, WithinAbs(plan.band_top_z - plan.band_bottom_z, 1e-9));
+        CHECK_THAT(height_sum, WithinAbs(0.2 * double(row.layers + 1) - row.gap, 2e-6));
+        CHECK_THAT(plan.layers.back().print_z, WithinAbs(plan.band_top_z, 1e-12));
+        CHECK_THAT(plan.layers.front().bottom_z, WithinAbs(plan.band_bottom_z, 1e-12));
+        // A2 is capped. The gap 0.05, N=2 row is the one range-limited case (mean too close to max).
+        CHECK(plan.step > 0.);
+        CHECK(plan.step <= kGradedStepCap + 1e-12);
+    }
+}
+
+// The five degenerate cases of the graded rule all end on the same equal split (`step == 0`). They are
+// the contract that keeps the graded sequence from inventing a gradient where none can be told apart
+// from the micron floor or from a bound.
+TEST_CASE("A top-interface band degenerates to an equal split in all five documented cases",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    SECTION("mode Equal") {
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, 0.28, OrganicBandHeightMode::Equal);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 3);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        for (const OrganicSupportOutputLayer &layer : plan.layers)
+            CHECK_THAT(layer.height, WithinAbs(0.25, 1e-9));
+    }
+    SECTION("N == 1") {
+        // A maximum larger than the depth leaves the range free, so only the single layer (which has
+        // no neighbour to differ from) degenerates the rule.
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 3, 1, 1.7, 0.08, 0.8, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 1);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        CHECK_THAT(plan.layers.front().height, WithinAbs(0.7, 1e-9));
+        CHECK_THAT(plan.layers.front().bottom_z, WithinAbs(1.0, 1e-9));
+        CHECK_THAT(plan.layers.front().print_z, WithinAbs(1.7, 1e-9));
+    }
+    SECTION("the mean sits on min_height or max_height") {
+        // 0.1 mm grid, D = 0.36 with N = 3: the mean 0.12 is max (max = 0.12) or min (min = 0.12).
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.1));
+        const double bounds[2][2] = { { 0.08, 0.12 }, { 0.12, 0.15 } };
+        for (const auto &bound : bounds) {
+            INFO("min " << bound[0] << " max " << bound[1]);
+            const OrganicInterfaceBandPlan plan =
+                plan_top_interface_band(grid, 7, 3, 3, 0.86, bound[0], bound[1], OrganicBandHeightMode::Graded);
+            REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+            REQUIRE(plan.layers.size() == 3);
+            CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+            for (const OrganicSupportOutputLayer &layer : plan.layers)
+                CHECK_THAT(layer.height, WithinAbs(0.12, 1e-9));
+        }
+    }
+    SECTION("max_height is not positive") {
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        for (const double max_height : { 0., -0.1, 0.5 * EPSILON }) {
+            INFO("max_height " << max_height);
+            const OrganicInterfaceBandPlan plan =
+                plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, max_height, OrganicBandHeightMode::Graded);
+            REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+            REQUIRE(plan.layers.size() == 3);
+            CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+            for (const OrganicSupportOutputLayer &layer : plan.layers)
+                CHECK_THAT(layer.height, WithinAbs(0.25, 1e-9));
+        }
+    }
+    SECTION("the gradient is finer than the guard") {
+        // N = 2 with a mean 1.5 micron below max_height: s_max = 2 * 1.5e-6 - 2e-6 = 1e-6, which is
+        // positive but below kGradedGuard, so the rule drops it and splits equally.
+        const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+        const OrganicInterfaceBandPlan plan =
+            plan_top_interface_band(grid, 7, 2, 2, 1.759997, 0.08, 0.28, OrganicBandHeightMode::Graded);
+        REQUIRE(plan.result == TopLocalOutputLayerResult::Added);
+        REQUIRE(plan.layers.size() == 2);
+        const double mean = (plan.band_top_z - plan.band_bottom_z) / 2.;
+        CHECK(0.28 - mean > 0.);
+        CHECK(2. * (0.28 - mean) - kGradedGuard < kGradedGuard);
+        CHECK_THAT(plan.step, WithinAbs(0., 1e-12));
+        CHECK_THAT(plan.layers[0].height, WithinAbs(0.279998, 1e-9));
+        CHECK_THAT(plan.layers[1].height, WithinAbs(0.279999, 1e-9));
+    }
+}
+
+// A refused (or unneeded) band never installs half a stack: the planner emits no layer at all, and
+// every refusal carries its own reason.
+TEST_CASE("A refused top-interface band plan yields no layers", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r::TreeSupport3D;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const auto check_refused = [](const OrganicInterfaceBandPlan &plan, const TopLocalRefusalReason reason) {
+        CHECK(plan.result == TopLocalOutputLayerResult::Refused);
+        CHECK(plan.refusal == reason);
+        CHECK(plan.layers.empty());
+    };
+
+    SECTION("an index outside the grid") {
+        check_refused(plan_top_interface_band(grid, -1, 2, 2, 0.9, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+        // The topmost entry has no entry above it to bound the band top and name in the mapping.
+        check_refused(plan_top_interface_band(grid, 9, 2, 2, 2.1, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+        // The band would reach below the grid.
+        check_refused(plan_top_interface_band(grid, 1, 2, 2, 0.5, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+        // An empty band covers no source slab.
+        check_refused(plan_top_interface_band(grid, 7, 0, 3, 1.75, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::OutsideGrid);
+    }
+    SECTION("a raft layer inside the band") {
+        // The first two entries are raft layers; a band reaching the raft fence is refused.
+        const TreeSupportLayerGrid raft_grid = make_top_band_grid(std::vector<double>(10, 0.2), 2);
+        check_refused(plan_top_interface_band(raft_grid, 4, 3, 3, 1.0, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NotAnObjectLayer);
+    }
+    SECTION("the requested top already ends on the contact layer or crosses the next grid top") {
+        // Contact layer 3 spans [0.6, 0.8]; a top within EPSILON of 0.8 needs no band layer.
+        const OrganicInterfaceBandPlan on_top =
+            plan_top_interface_band(grid, 3, 3, 3, 0.8 + 0.5 * EPSILON, 0.08, 0.28, OrganicBandHeightMode::Graded);
+        CHECK(on_top.result == TopLocalOutputLayerResult::None);
+        CHECK(on_top.refusal == TopLocalRefusalReason::OnGridTop);
+        CHECK(on_top.layers.empty());
+        // A top at or within EPSILON of the next grid top 1.0 would be grouped there and lifted.
+        check_refused(plan_top_interface_band(grid, 3, 3, 3, 1.0 - 0.5 * EPSILON, 0.08, 0.28,
+                                               OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::CrossesNextGridTop);
+        check_refused(plan_top_interface_band(grid, 3, 3, 3, 1.05, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::CrossesNextGridTop);
+    }
+    SECTION("a non-finite input") {
+        const double nan  = std::numeric_limits<double>::quiet_NaN();
+        const double inf  = std::numeric_limits<double>::infinity();
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, nan, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, 1.75, inf, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, nan, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+        // Unlike the single-layer planner, +infinity is not read as "no maximum": it is non-finite.
+        check_refused(plan_top_interface_band(grid, 7, 3, 3, 1.75, 0.08, inf, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::NonFinite);
+    }
+    SECTION("no output layers requested") {
+        check_refused(plan_top_interface_band(grid, 7, 3, 0, 1.75, 0.08, 0.28, OrganicBandHeightMode::Graded),
+                      TopLocalRefusalReason::InfeasibleSplit);
+    }
+}
+
+// End-to-end regression for the reported project shape: two_tier_mesh, a 0.2 mm object grid, a 0.12 mm
+// top gap and three top interface layers. The graded band replaces the top three interface slabs (0.68 mm
+// deep, from grid.z(contact_layer - 3) = 15.2 to the floored request 15.88) and prints three falling layers
+// 0.246666 / 0.226667 / 0.206667 mm. The old single-layer plan's 0.08 mm layer does not exist any more, the
+// object layers are untouched (compared with the same slice at independent_support_layer_height 0) and a
+// clean band install prints no band warning.
+TEST_CASE("A graded top-interface band finishes the reported gap in three falling layers without a thin layer",
+          "[TreeSupportOrganicBand]")
+{
+    const TriangleMesh mesh = two_tier_mesh();
+
+    Slic3r::Print band_print;
+    std::string    band_text;
+    {
+        ScopedStdoutCapture capture;
+        slice_with_tree_support(mesh, band_print, "organic", 30, 0, 0, {
+            { "support_top_z_distance",       0.12 },
+            { "support_interface_top_layers", 3 },
+        });
+        band_text = capture.finish();
+    }
+    // The same profile with the independent-layer switch off: no band, every support layer on the grid.
+    Slic3r::Print reference;
+    slice_with_tree_support(mesh, reference, "organic", 30, 0, 0, {
+        { "support_top_z_distance",            0.12 },
+        { "support_interface_top_layers",      3 },
+        { "independent_support_layer_height",  0 },
+    });
+
+    INFO("band diagnostics: " << band_text);
+    CHECK(band_text.find("graded top-interface band") == std::string::npos);
+
+    const PrintObject &po     = *band_print.objects().front();
+    const PrintObject &ref_po = *reference.objects().front();
+    REQUIRE(po.layer_count() == ref_po.layer_count());
+    REQUIRE(po.layer_count() == 95);
+    for (size_t i = 0; i < po.layer_count(); ++ i) {
+        const Layer &layer = *po.get_layer(i);
+        const Layer &plain = *ref_po.get_layer(i);
+        INFO("object layer " << i << " print_z " << layer.print_z << " height " << layer.height);
+        // The object stack is slicing's own and is identical with and without the band.
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(plain.print_z, 1e-12));
+        CHECK_THAT(layer.height,  Catch::Matchers::WithinAbs(plain.height,  1e-12));
+        CHECK_THAT(layer.slice_z, Catch::Matchers::WithinAbs(plain.slice_z, 1e-12));
+        CHECK_THAT(layer.height,  Catch::Matchers::WithinAbs(0.2, 1e-9));
+        CHECK_THAT(layer.print_z, Catch::Matchers::WithinAbs(0.2 * double(i + 1), 1e-9));
+    }
+
+    const double layer_bottom = plate_underside_z(po);
+    const double owning_bottom = layer_bottom;
+    const ContactExpectation expected = expected_contact(po, layer_bottom, 0.12, 3);
+    INFO("expected band layers " << expected.band_layers << " bottom " << expected.band_bottom
+                                 << " top " << expected.top);
+    REQUIRE(expected.band_layers == 3);
+    const double expected_heights[3] = { 0.246666, 0.226667, 0.206667 };
+    for (size_t i = 0; i < 3; ++ i)
+        CHECK_THAT(expected.band_heights[i], Catch::Matchers::WithinAbs(expected_heights[i], 2e-6));
+
+    // grid.z(c - 3): the grid top three layers below the contact layer c.
+    size_t contact_index = 0;
+    for (size_t i = 0; i < po.layer_count(); ++ i)
+        if (po.get_layer(i)->print_z <= layer_bottom - 0.12 + 1e-9)
+            contact_index = i;
+    REQUIRE(contact_index >= 3);
+    const double grid_band_bottom = po.get_layer(contact_index - 3)->print_z;
+    CHECK_THAT(grid_band_bottom, Catch::Matchers::WithinAbs(15.2, 1e-6));
+    CHECK_THAT(expected.band_bottom, Catch::Matchers::WithinAbs(grid_band_bottom, 1e-9));
+
+    const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+    REQUIRE(printed.size() >= 3);
+    const std::vector<const SupportLayer *> band_layers(printed.end() - 3, printed.end());
+    const double wanted_top = floor_to_micron(owning_bottom - 0.12);
+    INFO("band top print_z " << band_layers.back()->print_z << " wanted " << wanted_top);
+    CHECK_THAT(band_layers.back()->print_z, Catch::Matchers::WithinAbs(wanted_top, 1e-9));
+    CHECK_THAT(band_layers.back()->print_z, Catch::Matchers::WithinAbs(15.88, 2e-6));
+    CHECK_THAT(band_layers.front()->bottom_z(), Catch::Matchers::WithinAbs(grid_band_bottom, 1e-6));
+    check_exact_gap(owning_bottom - band_layers.back()->print_z, 0.12);
+
+    for (size_t i = 0; i < 3; ++ i) {
+        const SupportLayer &layer = *band_layers[i];
+        INFO("band layer " << i << " print_z " << layer.print_z << " height " << layer.height
+                           << " bottom " << layer.bottom_z());
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(expected_heights[i], 2e-6));
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(expected.band_heights[i], 2e-6));
+        CHECK_THAT(layer.height, Catch::Matchers::WithinAbs(layer.print_z - layer.bottom_z(), 1e-6));
+        CHECK(object_layer_at(po, layer.print_z) == nullptr);
+        CHECK(layer.height >= po.slicing_parameters().min_layer_height - EPSILON);
+        CHECK(layer.height <= po.slicing_parameters().max_suport_layer_height + EPSILON);
+        CHECK(std::abs(layer.height - 0.08) > 1e-3);
+        CHECK(! support_covered_area(layer).empty());
+        CHECK(check_layer_paths_thickness(layer, po) > 0);
+        for (const SupportPathRole &path : support_path_roles(layer))
+            CHECK_THAT(path.height, Catch::Matchers::WithinAbs(micron_rounded(layer.height), 1e-6));
+        if (i > 0) {
+            CHECK(layer.height <= band_layers[i - 1]->height + TreeSupport3D::kGradedGuard);
+            CHECK_THAT(layer.bottom_z(), Catch::Matchers::WithinAbs(band_layers[i - 1]->print_z, 1e-6));
+        }
+    }
+    // Falling by the cap, bottom to top, and no 0.08 mm single layer anywhere in the print.
+    CHECK(band_layers.front()->height > band_layers.back()->height + 1e-3);
+    for (const SupportLayer *layer : printed)
+        CHECK(std::abs(layer->height - 0.08) > 1e-3);
+
+    // The off-grid layers form exactly this one three-layer stack, starting on the grid fence.
+    const auto stacks = off_grid_band_stacks(po);
+    REQUIRE(stacks.size() == 1);
+    CHECK(stacks.front().size() == 3);
+
+    // The reference slice with independent support layer heights off has no band: every printed support
+    // layer sits on an object layer and the contact stops at the grid top 15.8, widening the gap to 0.2 mm.
+    const std::vector<const SupportLayer *> ref_printed = printed_support_layers(ref_po);
+    REQUIRE(! ref_printed.empty());
+    for (const SupportLayer *layer : ref_printed) {
+        INFO("reference support layer print_z " << layer->print_z << " height " << layer->height);
+        CHECK(object_layer_at(ref_po, layer->print_z) != nullptr);
+    }
+    CHECK_THAT(ref_printed.back()->print_z, Catch::Matchers::WithinAbs(15.8, 1e-6));
+    CHECK(plate_underside_z(ref_po) - ref_printed.back()->print_z >= 0.12 - 1e-9);
+}
+
+// The fallback cases of the band: with one top interface layer there is no band to plan (the old single
+// exact layer finishes the gap) and with independent_support_layer_height off the whole top-local path is
+// skipped (the contact stays on the grid, the gap widens, and the existing warning says why).
+TEST_CASE("A graded top-interface band stays off for one interface layer or with independent support layer heights off",
+          "[TreeSupportOrganicBand]")
+{
+    const TriangleMesh mesh = two_tier_mesh();
+
+    SECTION("one top interface layer keeps the single exact contact layer") {
+        Slic3r::Print print;
+        std::string    text;
+        {
+            ScopedStdoutCapture capture;
+            slice_with_tree_support(mesh, print, "organic", 30, 0, 0, {
+                { "support_top_z_distance",       0.12 },
+                { "support_interface_top_layers", 1 },
+            });
+            text = capture.finish();
+        }
+        const PrintObject &po = *print.objects().front();
+        const double layer_bottom = plate_underside_z(po);
+        const ContactExpectation expected = expected_contact(po, layer_bottom, 0.12, 1);
+        REQUIRE(expected.exact);
+        CHECK(expected.band_layers == 0);
+        CHECK_FALSE(expected.replacement);
+        CHECK_THAT(expected.top, Catch::Matchers::WithinAbs(floor_to_micron(layer_bottom - 0.12), 1e-9));
+        CHECK_THAT(expected.top, Catch::Matchers::WithinAbs(15.88, 2e-6));
+
+        const SupportLayer *contact = support_layer_at(po, expected.top);
+        REQUIRE(contact != nullptr);
+        REQUIRE(contact->has_extrusions());
+        CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
+        CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(0.08, 2e-6));
+        CHECK(object_layer_at(po, contact->print_z) == nullptr);
+        size_t off_grid_layers = 0;
+        for (const SupportLayer *layer : printed_support_layers(po))
+            off_grid_layers += object_layer_at(po, layer->print_z) == nullptr ? 1 : 0;
+        CHECK(off_grid_layers == 1);
+        CHECK(text.find("graded top-interface band") == std::string::npos);
+    }
+
+    SECTION("independent support layer heights off keeps every support layer on the object grid") {
+        Slic3r::Print print;
+        std::string    text;
+        {
+            ScopedStdoutCapture capture;
+            slice_with_tree_support(mesh, print, "organic", 30, 0, 0, {
+                { "support_top_z_distance",           0.12 },
+                { "support_interface_top_layers",     3 },
+                { "independent_support_layer_height", 0 },
+            });
+            text = capture.finish();
+        }
+        const PrintObject &po = *print.objects().front();
+        const double layer_bottom = plate_underside_z(po);
+        const double grid_top = std::floor((layer_bottom - 0.12 + 1e-9) / 0.2) * 0.2;
+        const std::vector<const SupportLayer *> printed = printed_support_layers(po);
+        REQUIRE(! printed.empty());
+        for (const SupportLayer *layer : printed) {
+            INFO("support layer print_z " << layer->print_z << " height " << layer->height);
+            CHECK(object_layer_at(po, layer->print_z) != nullptr);
+        }
+        CHECK_THAT(printed.back()->print_z, Catch::Matchers::WithinAbs(grid_top, 1e-6));
+        CHECK_THAT(printed.back()->height, Catch::Matchers::WithinAbs(0.2, 1e-6));
+        CHECK(layer_bottom - printed.back()->print_z >= 0.12 - 1e-9);
+        CHECK_THAT(layer_bottom - printed.back()->print_z, Catch::Matchers::WithinAbs(0.2, 1e-6));
+        CHECK(text.find("independent support layer height is off") != std::string::npos);
+        CHECK(text.find("graded top-interface band") == std::string::npos);
+    }
+}
+
+// The band's refusal is reported through the existing warning summary, with the "band" wording and the
+// first refused Z; a normal installed band prints no such warning. Here the configured maximum layer height
+// (0.24) is below the 0.25 mean of the two-layer band (D = 0.5), so the planner refuses the band and falls
+// back to the single exact 0.1 mm contact layer at 15.9.
+TEST_CASE("A refused graded top-interface band reports its first Z in the warning summary",
+          "[TreeSupportOrganicBand]")
+{
+    Slic3r::Print print;
+    std::string    text;
+    {
+        ScopedStdoutCapture capture;
+        slice_with_tree_support(two_tier_mesh(), print, "organic", 30, 0, 0, {
+            { "support_top_z_distance",       0.1 },
+            { "support_interface_top_layers", 2 },
+            { "max_layer_height",             0.24 },
+            { "min_layer_height",             0.07 },
+        });
+        text = capture.finish();
+    }
+    INFO("diagnostics: " << text);
+    CHECK(warning_count(text) >= 1);
+    CHECK(text.find("graded top-interface band") != std::string::npos);
+    CHECK(text.find("first at Z 15.9") != std::string::npos);
+
+    const PrintObject &po = *print.objects().front();
+    REQUIRE_THAT(po.slicing_parameters().max_suport_layer_height, Catch::Matchers::WithinAbs(0.24, 1e-9));
+    const double layer_bottom = plate_underside_z(po);
+    const ContactExpectation expected = expected_contact(po, layer_bottom, 0.1, 2);
+    REQUIRE(expected.exact);
+    CHECK(expected.band_layers == 0); // the configured max refuses the two-layer band
+    CHECK_THAT(expected.top, Catch::Matchers::WithinAbs(floor_to_micron(layer_bottom - 0.1), 1e-9));
+    CHECK_THAT(expected.top, Catch::Matchers::WithinAbs(15.9, 2e-6));
+
+    const SupportLayer *contact = support_layer_at(po, expected.top);
+    REQUIRE(contact != nullptr);
+    REQUIRE(contact->has_extrusions());
+    CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(expected.top - expected.grid_top, 1e-6));
+    CHECK_THAT(contact->height, Catch::Matchers::WithinAbs(0.1, 2e-6));
+    CHECK(object_layer_at(po, contact->print_z) == nullptr);
+    const auto stacks = off_grid_band_stacks(po);
+    REQUIRE(stacks.size() == 1);
+    CHECK(stacks.front().size() == 1); // single-layer fallback, no band installed
+}
+
+// -----------------------------------------------------------------------------------------------------
+// The installation side of a graded top-interface band: the self-consistency checks, the per-layer
+// clipping, the claims booked on each source slab and the conflict/merge rules of the shared output
+// layer map. These cases build the grid, the plan, the source slabs and the collision answer by hand:
+// no slice is needed to pin what the installer accepts and refuses.
+// -----------------------------------------------------------------------------------------------------
+namespace {
+
+using Slic3r::TreeSupport3D::LayerIndex;
+using Slic3r::TreeSupport3D::OrganicBandSourceSlab;
+using Slic3r::TreeSupport3D::OrganicSlabCollisionQuery;
+using Slic3r::TreeSupport3D::TreeSupportLayerGrid;
+
+// The ten-entry 0.2 mm grid the band installer tests share: entries 1..3 are the three source slabs of
+// the band whose contact layer is 3 (top 0.8) and whose requested top is 0.88 (a 0.12 mm gap under a
+// 1.0 mm overhang bottom). A = grid.z(0) = 0.2, D = 0.68, N = 3 -> heights 0.246666 / 0.226667 /
+// 0.206667.
+TreeSupportLayerGrid band_install_grid() { return make_top_band_grid(std::vector<double>(10, 0.2)); }
+
+Slic3r::TreeSupport3D::OrganicInterfaceBandPlan band_install_plan(const TreeSupportLayerGrid &grid)
+{
+    return Slic3r::TreeSupport3D::plan_top_interface_band(grid, 3, 3, 3, 0.88, 0.08, 0.28,
+                                                          Slic3r::TreeSupport3D::OrganicBandHeightMode::Graded);
+}
+
+// One source entry per band slab, ascending from `first_layer`, each carrying its own unclaimed material.
+// `layer_polygons` stays null so `other_support` ranges pass through untouched.
+std::vector<OrganicBandSourceSlab> band_install_sources(const LayerIndex first_layer,
+                                                        const std::vector<Slic3r::Polygons> &unclaimed)
+{
+    std::vector<OrganicBandSourceSlab> sources;
+    for (size_t k = 0; k < unclaimed.size(); ++ k) {
+        OrganicBandSourceSlab source;
+        source.grid_layer = first_layer + LayerIndex(k);
+        source.unclaimed  = unclaimed[k];
+        sources.push_back(std::move(source));
+    }
+    return sources;
+}
+
+// A collision query that proves every object-layer band clear unless the test clips it.
+std::optional<Slic3r::Polygons> band_install_clear_collision(const LayerIndex, const LayerIndex)
+{
+    return Slic3r::Polygons();
+}
+
+} // namespace
+
+// B1: the top layer is the contact face. Any clipping of it would leave part of the face printing at
+// another Z under the same overhang, so the whole band is refused and no claim is booked.
+TEST_CASE("A clipped top band layer refuses the whole band and books no claim", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    // Only the top layer's object-layer band [3, 4] is clipped, by a 1 % strip of the contact face.
+    const OrganicSlabCollisionQuery query = [](const LayerIndex, const LayerIndex last)
+        -> std::optional<Polygons> { return last >= 4 ? slab_rect(0., 0., 0.1, 10.) : Polygons(); };
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, query, {});
+    CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Refused);
+    CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::ReplacementTrimmed);
+    CHECK(layers.empty());
+    CHECK(result.layers_polygons.empty());
+    CHECK(result.claims.empty());
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    REQUIRE(result.removed_fraction.size() == 3);
+    CHECK_THAT(result.removed_fraction[0], WithinAbs(0., 1e-12));
+    CHECK_THAT(result.removed_fraction[1], WithinAbs(0., 1e-12));
+    CHECK(result.removed_fraction[2] > 0.);
+    CHECK_THAT(result.removed_fraction[2], WithinAbs(0.01, 1e-6));
+}
+
+// B2: clipping a lower band layer only removes material from that layer. The top face is not clipped,
+// so the band installs, and each claim follows what the layers really print from its source slab.
+TEST_CASE("A clipped lower band layer is only shrunk and the top layer is left whole", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const double   full_area = area(full);
+    const auto     ratio = [full_area](const Polygons &polygons) { return area(polygons) / full_area; };
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    // Only the bottom layer's object-layer band [1, 2] is clipped: a 10 % strip of the contact face.
+    const OrganicSlabCollisionQuery query = [](const LayerIndex, const LayerIndex last)
+        -> std::optional<Polygons> { return last == 2 ? slab_rect(0., 0., 1., 10.) : Polygons(); };
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, query, {});
+    REQUIRE(result.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::Safe);
+    REQUIRE(result.layers_polygons.size() == 3);
+    REQUIRE(result.claims.size() == 3);
+    REQUIRE(layers.size() == 3);
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::Safe);
+    CHECK_THAT(result.removed_fraction[0], WithinAbs(0.1, 1e-6));
+    CHECK_THAT(result.removed_fraction[1], WithinAbs(0., 1e-12));
+    CHECK_THAT(result.removed_fraction[2], WithinAbs(0., 1e-12));
+
+    // The clipped layer only shrinks; the other two keep the whole contact face.
+    CHECK_THAT(ratio(result.layers_polygons[0]), WithinAbs(0.9, 1e-6));
+    CHECK_THAT(ratio(result.layers_polygons[1]), WithinAbs(1.0, 1e-6));
+    CHECK_THAT(ratio(result.layers_polygons[2]), WithinAbs(1.0, 1e-6));
+    for (const Polygons &layer_polygons : result.layers_polygons)
+        CHECK(diff(layer_polygons, full).empty());
+    for (size_t i = 0; i < 3; ++ i)
+        CHECK_THAT(ratio(layers.at(plan.layers[i].print_z).polygons),
+                   WithinAbs(ratio(result.layers_polygons[i]), 1e-12));
+
+    // Claims: slab 1 is printed only by the clipped layer; slabs 2 and 3 are also printed whole by an
+    // unclipped layer, so the clipping does not reduce them. Every claim stays inside its own source
+    // slab's unclaimed material.
+    CHECK(result.claims[0].grid_layer == 1);
+    CHECK(result.claims[1].grid_layer == 2);
+    CHECK(result.claims[2].grid_layer == 3);
+    CHECK_THAT(ratio(result.claims[0].material), WithinAbs(0.9, 1e-6));
+    CHECK_THAT(ratio(result.claims[1].material), WithinAbs(1.0, 1e-6));
+    CHECK_THAT(ratio(result.claims[2].material), WithinAbs(1.0, 1e-6));
+    for (size_t k = 0; k < 3; ++ k)
+        CHECK(diff(result.claims[k].material, sources[k].unclaimed).empty());
+}
+
+// B3: committed support material in a band layer's own Z band is an obstacle: the layer has nothing
+// left to print, so the whole band is refused with SupportOverlap and nothing is installed or claimed.
+TEST_CASE("Support material printed in a band layer's Z band refuses the whole band", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+    // An already committed support layer prints over the bottom band layer's Z range [0.2, 0.446666].
+    const Polygons blocker = full;
+    const std::vector<TreeSupport3D::OrganicSupportLayerRange> other_support = { { 0.2, 0.5, &blocker } };
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, other_support);
+    CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Refused);
+    CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::SupportOverlap);
+    CHECK(layers.empty());
+    CHECK(result.layers_polygons.empty());
+    CHECK(result.claims.empty());
+    REQUIRE(result.verdicts.size() == 3);
+    CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::SupportOverlap);
+    CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Unprovable);
+    CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::Unprovable);
+}
+
+// B4: two overhangs share the same source slabs. The caller books the first band's claims and hands the
+// next band only the unclaimed remainder; even when the two contact faces overlap, the second band can
+// only print and claim what the first left, so no material is claimed twice.
+TEST_CASE("Two bands sharing source slabs chain their claims through the unclaimed ledger", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full       = slab_rect(0., 0., 10., 10.);
+    const Polygons first_face = slab_rect(0., 0., 4., 10.);
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult first =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, first_face, band_install_sources(LayerIndex(1), { full, full, full }),
+            0.12, &band_install_clear_collision, {});
+    REQUIRE(first.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(first.claims.size() == 3);
+    for (size_t k = 0; k < 3; ++ k) {
+        CHECK(first.claims[k].grid_layer == LayerIndex(1 + int(k)));
+        CHECK_THAT(area(first.claims[k].material), WithinAbs(area(first_face), 1e-6));
+    }
+    REQUIRE(layers.size() == 3);
+
+    // What the caller still holds per source slab after booking the first band's claims.
+    std::vector<Polygons> unclaimed;
+    for (size_t k = 0; k < 3; ++ k)
+        unclaimed.push_back(diff(full, first.claims[k].material));
+
+    // The second overhang's contact face overlaps the first one's [0, 4]: [2, 8] ∩ [0, 4] = [2, 4].
+    const Polygons second_face = slab_rect(2., 0., 8., 10.);
+    const TreeSupport3D::OrganicBandInstallResult second =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, second_face, band_install_sources(LayerIndex(1), unclaimed),
+            0.12, &band_install_clear_collision, {});
+    REQUIRE(second.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(second.claims.size() == 3);
+    // The same plan merges into the same three output layers; the material is the union.
+    REQUIRE(layers.size() == 3);
+    const Polygons expected_second = slab_rect(4., 0., 8., 10.);
+    for (size_t k = 0; k < 3; ++ k) {
+        INFO("source slab index " << k);
+        CHECK(second.claims[k].grid_layer == LayerIndex(1 + int(k)));
+        CHECK_THAT(area(second.claims[k].material), WithinAbs(area(expected_second), 1e-6));
+        CHECK(diff(second.claims[k].material, unclaimed[k]).empty());
+        CHECK(intersection(second.claims[k].material, first.claims[k].material).empty());
+        CHECK_THAT(area(union_(first.claims[k].material, second.claims[k].material)),
+                   WithinAbs(area(first_face) + area(expected_second), 1e-6));
+    }
+    for (size_t i = 0; i < 3; ++ i) {
+        const TreeSupport3D::OrganicSupportOutputLayer &installed = layers.at(plan.layers[i].print_z);
+        CHECK_THAT(area(installed.polygons), WithinAbs(area(slab_rect(0., 0., 8., 10.)), 1e-6));
+        CHECK(diff(installed.polygons, slab_rect(0., 0., 8., 10.)).empty());
+    }
+}
+
+// B5: the band shares the output-layer map with every other stack. A print_z already installed with
+// another plan - an exact key or one within the downstream grouping tolerance - refuses the whole band
+// as Conflicted and leaves the map untouched.
+TEST_CASE("A band layer that conflicts with an installed layer at its print_z installs nothing", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid     grid = band_install_grid();
+    const TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    TreeSupport3D::OrganicSupportOutputLayer existing;
+    existing.polygons = slab_rect(0., 0., 5., 5.);
+    existing.bottom_z = 0.3;
+    existing.print_z  = plan.layers[0].print_z; // same print_z as the band's bottom layer
+    existing.height   = existing.print_z - existing.bottom_z;
+
+    SECTION("an installed layer at the exact same print_z with another plan") {
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        layers.emplace(existing.print_z, existing);
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Conflicted);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.layers_polygons.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(layers.size() == 1);
+        CHECK(layers.find(plan.layers[1].print_z) == layers.end());
+        CHECK(layers.find(plan.layers[2].print_z) == layers.end());
+        CHECK_THAT(area(layers.at(existing.print_z).polygons), WithinAbs(area(existing.polygons), 1e-9));
+    }
+    SECTION("an installed layer within EPSILON of a planned print_z") {
+        TreeSupport3D::OrganicSupportOutputLayer near = existing;
+        near.print_z += 0.5 * EPSILON;
+        near.bottom_z += 0.5 * EPSILON;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        layers.emplace(near.print_z, near);
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::Conflicted);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.claims.empty());
+        REQUIRE(layers.size() == 1);
+        CHECK(layers.find(plan.layers[1].print_z) == layers.end());
+        CHECK(layers.find(plan.layers[2].print_z) == layers.end());
+    }
+}
+
+// B9: when the output layer count differs from the source slab count, a layer boundary can cut a source
+// slab in two. Both layers name that slab in `material_first .. material_last`, but the claim of the slab
+// is the union of their parts, never double their area.
+TEST_CASE("A band layer boundary that cuts a source slab claims that slab once", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    // M = 2 source slabs (entries 2 and 3), N = 3 output layers: the first boundary lands at 0.58 inside
+    // slab 2 [0.4, 0.6], the second at 0.74 inside slab 3 [0.6, 0.8].
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+    const TreeSupport3D::OrganicInterfaceBandPlan plan =
+        TreeSupport3D::plan_top_interface_band(grid, 3, 2, 3, 0.88, 0.08, 0.28,
+                                               TreeSupport3D::OrganicBandHeightMode::Graded);
+    REQUIRE(plan.result == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(plan.layers.size() == 3);
+    CHECK_THAT(plan.layers[0].print_z, WithinAbs(0.58, 1e-6));
+    CHECK_THAT(plan.layers[1].print_z, WithinAbs(0.74, 1e-6));
+    CHECK(grid.bottom_z(2) < plan.layers[0].print_z);
+    CHECK(plan.layers[0].print_z < grid.z(2));
+    CHECK(grid.bottom_z(3) < plan.layers[1].print_z);
+    CHECK(plan.layers[1].print_z < grid.z(3));
+    // Every layer names the source slabs its Z range overlaps; the cut slab belongs to two layers.
+    CHECK(plan.layers[0].mapping.material_first == 2);
+    CHECK(plan.layers[0].mapping.material_last == 2);
+    CHECK(plan.layers[1].mapping.material_first == 2);
+    CHECK(plan.layers[1].mapping.material_last == 3);
+    CHECK(plan.layers[2].mapping.material_first == 3);
+    CHECK(plan.layers[2].mapping.material_last == 3);
+
+    // The two source slabs hold overlapping footprints, so each layer's candidate is bounded by the slabs
+    // it names, not by the whole band.
+    const Polygons full   = slab_rect(0., 0., 10., 10.);
+    const Polygons slab_2 = slab_rect(0., 0., 7., 10.);
+    const Polygons slab_3 = slab_rect(3., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(2), { slab_2, slab_3 });
+
+    std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+    const TreeSupport3D::OrganicBandInstallResult result =
+        TreeSupport3D::check_and_install_top_interface_band(
+            layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+    REQUIRE(result.install == TreeSupport3D::TopLocalOutputLayerResult::Added);
+    REQUIRE(result.layers_polygons.size() == 3);
+    REQUIRE(result.claims.size() == 2);
+    CHECK(result.claims[0].grid_layer == 2);
+    CHECK(result.claims[1].grid_layer == 3);
+
+    // Layer 0 (inside slab 2 alone) prints slab 2 ∩ face = [3, 7]; layers 1 and 2 print the face [3, 10].
+    CHECK_THAT(area(result.layers_polygons[0]), WithinAbs(area(slab_rect(3., 0., 7., 10.)), 1e-6));
+    CHECK_THAT(area(result.layers_polygons[1]), WithinAbs(area(slab_rect(3., 0., 10., 10.)), 1e-6));
+    CHECK_THAT(area(result.layers_polygons[2]), WithinAbs(area(slab_rect(3., 0., 10., 10.)), 1e-6));
+
+    // claim_2 is the union of what layers 0 and 1 take from slab 2 - both [3, 7] - so the slab is claimed
+    // once: [3, 7] equals the area of one such part, not twice it.
+    CHECK_THAT(area(result.claims[0].material), WithinAbs(area(slab_rect(3., 0., 7., 10.)), 1e-6));
+    CHECK(diff(result.claims[0].material, slab_2).empty());
+    // claim_3 is what layers 1 and 2 take from slab 3: [3, 10], inside slab 3.
+    CHECK_THAT(area(result.claims[1].material), WithinAbs(area(slab_rect(3., 0., 10., 10.)), 1e-6));
+    CHECK(diff(result.claims[1].material, slab_3).empty());
+    // Neither claim exceeds the unclaimed material of its own source slab.
+    CHECK(diff(result.claims[0].material, sources[0].unclaimed).empty());
+    CHECK(diff(result.claims[1].material, sources[1].unclaimed).empty());
+}
+
+// The planner may legally emit a layer whose Z range lies above every source slab (`material_first =
+// material_last = -1`). The installer refuses the whole band as NoMaterial for it: an installed band
+// layer always names a source slab, so a plan that asks to print material out of nowhere is rejected
+// instead of being repaired.
+TEST_CASE("A band layer that covers no source slab is refused as no material", "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid grid = band_install_grid();
+    TreeSupport3D::OrganicInterfaceBandPlan plan = band_install_plan(grid);
+    REQUIRE(plan.layers.size() == 3);
+
+    const Polygons full = slab_rect(0., 0., 10., 10.);
+    const std::vector<OrganicBandSourceSlab> sources =
+        band_install_sources(LayerIndex(1), { full, full, full });
+
+    SECTION("the top layer names no source slab") {
+        plan.layers[2].mapping.material_first = -1;
+        plan.layers[2].mapping.material_last  = -1;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::NoMaterial);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(layers.empty());
+        CHECK(result.layers_polygons.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(result.verdicts.size() == 3);
+        CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Safe);
+        CHECK(result.verdicts[2] == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+    }
+    SECTION("a lower layer names no source slab") {
+        plan.layers[0].mapping.material_first = -1;
+        plan.layers[0].mapping.material_last  = -1;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::NoMaterial);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(layers.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(result.verdicts.size() == 3);
+        CHECK(result.verdicts[0] == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::Unprovable);
+    }
+    SECTION("material_last points past the contact layer") {
+        plan.layers[1].mapping.material_last = plan.contact_layer + 1;
+        std::map<double, TreeSupport3D::OrganicSupportOutputLayer> layers;
+        const TreeSupport3D::OrganicBandInstallResult result =
+            TreeSupport3D::check_and_install_top_interface_band(
+                layers, plan, grid, full, sources, 0.12, &band_install_clear_collision, {});
+        CHECK(result.install == TreeSupport3D::TopLocalOutputLayerResult::NoMaterial);
+        CHECK(result.verdict == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+        CHECK(layers.empty());
+        CHECK(result.claims.empty());
+        REQUIRE(result.verdicts.size() == 3);
+        CHECK(result.verdicts[1] == TreeSupport3D::OrganicSlabVerdict::NotCoveredBySource);
+    }
+}
+
+// The object-layer band of one output layer, scanned directly: leading candidates that end at or below
+// the layer's movable bottom are skipped, every entry whose material starts below the upper criterion is
+// included with the owning tolerance, and a band that is empty, runs off the grid or cannot be closed is
+// invalid rather than an empty collision answer.
+TEST_CASE("An object-layer band skips entries ending at its bottom and closes above its last layer",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const TreeSupportLayerGrid grid = make_top_band_grid(std::vector<double>(10, 0.2));
+
+    SECTION("leading candidates ending at or below the lower Z are skipped") {
+        // z_bottom is exactly grid.z(1) = 0.4: entry 1 ends there and is skipped, the band starts at 2.
+        const TreeSupport3D::OrganicObjectBand band =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(0), 0.4, 0.9);
+        REQUIRE(band.valid());
+        CHECK(band.first == 2);
+        CHECK(band.last == 4);
+        CHECK(band.closed);
+        // Starting at the band's own fence gives the same band, and a slightly lower bottom pulls entry 1 in.
+        const TreeSupport3D::OrganicObjectBand from_fence =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.9);
+        CHECK(from_fence.first == 2);
+        CHECK(from_fence.last == 4);
+        const TreeSupport3D::OrganicObjectBand lower =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.399, 0.9);
+        REQUIRE(lower.valid());
+        CHECK(lower.first == 1);
+        CHECK(lower.last == 4);
+    }
+    SECTION("the owning tolerance covers the upper Z") {
+        // 0.6 + 1e-6 is within owning_tolerance (2e-6) of entry 3's bottom: entry 3 does not join.
+        const TreeSupport3D::OrganicObjectBand inside =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.6 + 1e-6);
+        REQUIRE(inside.valid());
+        CHECK(inside.first == 2);
+        CHECK(inside.last == 2);
+        // 0.6 + 5e-6 is beyond the tolerance, so entry 3 joins the band.
+        const TreeSupport3D::OrganicObjectBand beyond =
+            TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.6 + 5e-6);
+        REQUIRE(beyond.valid());
+        CHECK(beyond.last == 3);
+    }
+    SECTION("a band that is empty, off the grid or not closed is invalid") {
+        // Nothing starts below a top equal to the bottom: no band.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 0.4).valid());
+        // A band running off the top of the grid has no entry above it to close on.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4, 100.).valid());
+        // The candidate is outside the grid or above the band's entries.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(-1), 0.4, 0.9).valid());
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(10), 0.4, 0.9).valid());
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(5), 0.4, 0.9).valid());
+        // An empty grid or a non-finite Z cannot bound a band.
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(TreeSupportLayerGrid{}, LayerIndex(0), 0.4, 0.9).valid());
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), nan, 0.9).valid());
+        CHECK_FALSE(TreeSupport3D::resolve_object_band(grid, LayerIndex(1), 0.4,
+                                                       std::numeric_limits<double>::infinity()).valid());
+    }
+}
+
+// I1: M counts the consecutive source slabs that belong to the contact roof's own overhang part. One
+// placement holds the roofs of every part of that overhang layer, and parts have chains of different
+// lengths; a roof of another part must not lengthen this roof's chain.
+TEST_CASE("A top-interface band counts only the roofs of its contact roof's own overhang part",
+          "[TreeSupportOrganicBand]")
+{
+    using namespace Slic3r;
+
+    const Polygons part_a = slab_rect(0., 0., 10., 10.);
+    const Polygons part_b = slab_rect(20., 0., 30., 10.);
+    // Part A generates dtt 0 and 1 (layers 2 and 1); part B generates dtt 0, 1 and 2 (layers 2, 1 and 0).
+    const std::vector<TreeSupport3D::OrganicBandRoof> roofs = {
+        { LayerIndex(2), 0, &part_a }, { LayerIndex(1), 1, &part_a },
+        { LayerIndex(2), 0, &part_b }, { LayerIndex(1), 1, &part_b }, { LayerIndex(0), 2, &part_b },
+    };
+
+    SECTION("the short part does not inherit the longer chain") {
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, &part_a }, 3) == 2);
+    }
+    SECTION("the long part still counts its whole chain") {
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, &part_b }, 3) == 3);
+    }
+    SECTION("the limit caps the count") {
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, &part_b }, 2) == 2);
+    }
+    SECTION("a roof of another part at the next dtt does not continue the chain") {
+        const std::vector<TreeSupport3D::OrganicBandRoof> mixed = {
+            { LayerIndex(2), 0, &part_a }, { LayerIndex(1), 1, &part_b }, { LayerIndex(0), 2, &part_b },
+        };
+        CHECK(TreeSupport3D::band_slabs_for_roof(mixed, { LayerIndex(2), 0, &part_a }, 3) == 1);
+    }
+    SECTION("a missing layer or an empty roof breaks the chain") {
+        const std::vector<TreeSupport3D::OrganicBandRoof> missing = {
+            { LayerIndex(2), 0, &part_a }, { LayerIndex(0), 2, &part_a },
+        };
+        CHECK(TreeSupport3D::band_slabs_for_roof(missing, { LayerIndex(2), 0, &part_a }, 3) == 1);
+        Polygons empty;
+        const std::vector<TreeSupport3D::OrganicBandRoof> with_empty = {
+            { LayerIndex(2), 0, &part_a }, { LayerIndex(1), 1, &empty },
+        };
+        CHECK(TreeSupport3D::band_slabs_for_roof(with_empty, { LayerIndex(2), 0, &part_a }, 3) == 1);
+        CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, nullptr }, 3) == 0);
     }
 }

@@ -185,6 +185,185 @@ OrganicTopLocalPlan plan_top_local_layers_replacing_contact(
                       OrganicTopLocalPlacement::ReplaceContactSlab);
 }
 
+size_t band_slabs_for_roof(const std::vector<OrganicBandRoof> &roofs,
+                           const OrganicBandRoof &contact_roof, const size_t band_slab_limit)
+{
+    if (band_slab_limit == 0 || contact_roof.dtt_roof != 0 || contact_roof.layer_idx < 0 ||
+        contact_roof.polygons == nullptr || contact_roof.polygons->empty())
+        return 0;
+    size_t band_slabs = 0;
+    for (size_t dtt = 0; dtt < band_slab_limit; ++ dtt) {
+        bool present = false;
+        for (const OrganicBandRoof &other : roofs) {
+            if (other.dtt_roof != dtt || other.layer_idx < 0 || other.polygons == nullptr ||
+                other.polygons->empty())
+                continue;
+            // Same overhang part: same layer for that dtt, and an area nested inside the contact roof.
+            // A roof of another part of the placement is disjoint from the contact roof (the parts come
+            // from union_ex()) and must not lengthen this part's chain.
+            if (size_t(other.layer_idx) + dtt != size_t(contact_roof.layer_idx))
+                continue;
+            if (intersection(*contact_roof.polygons, *other.polygons).empty())
+                continue;
+            present = true;
+            break;
+        }
+        if (! present)
+            break;
+        ++ band_slabs;
+    }
+    return band_slabs;
+}
+
+OrganicInterfaceBandPlan plan_top_interface_band(
+    const TreeSupportLayerGrid &grid, const LayerIndex contact_layer, const size_t band_slabs,
+    const size_t out_layers, const double contact_top_z, const double min_height,
+    const double max_height, const OrganicBandHeightMode mode)
+{
+    OrganicInterfaceBandPlan plan;
+    plan.contact_layer = contact_layer;
+    plan.band_slabs     = band_slabs;
+    plan.out_layers     = out_layers;
+    // The band's requested top, floored to the micron. Recorded even for a refusal (it is NaN or infinite
+    // when the input is, which the non-finite check below refuses) so a caller reports the same top Z for
+    // every band refusal, whatever the reason.
+    const double band_top_z = floor_micron(contact_top_z);
+    plan.band_top_z = band_top_z;
+    // A refusal never leaves a partial plan behind: the sequence is validated completely before any
+    // layer is emitted.
+    const auto refuse = [&plan](const TopLocalRefusalReason reason) {
+        plan.result  = TopLocalOutputLayerResult::Refused;
+        plan.refusal = reason;
+        return plan;
+    };
+
+    // A NaN compares false against every bound and would slip through the checks below; an infinite
+    // height is not a printable height. Reject both before any arithmetic.
+    if (! std::isfinite(contact_top_z) || ! std::isfinite(min_height) || ! std::isfinite(max_height))
+        return refuse(TopLocalRefusalReason::NonFinite);
+    // The band needs the entry above the contact layer (to bound its top and to name in the mapping) and
+    // the fence below its lowest source slab, both inside the grid.
+    if (contact_layer < 0 || size_t(contact_layer) + 1 >= grid.size() || band_slabs == 0 ||
+        band_slabs > size_t(contact_layer))
+        return refuse(TopLocalRefusalReason::OutsideGrid);
+    if (out_layers == 0)
+        return refuse(TopLocalRefusalReason::InfeasibleSplit);
+
+    const LayerIndex bottom_entry = contact_layer - LayerIndex(band_slabs);
+    // Every entry from the lower fence through the contact layer must be an object layer: a raft layer
+    // owns no object layer to map a band layer onto, and its own top belongs to the raft contact.
+    for (LayerIndex g = bottom_entry; g <= contact_layer; ++ g)
+        if (size_t(g) < grid.raft_layers || grid.entries[size_t(g)].obj_layer_idx < 0)
+            return refuse(TopLocalRefusalReason::NotAnObjectLayer);
+
+    if (band_top_z <= grid.z(contact_layer) + EPSILON) {
+        // The request already ends on the contact layer's top: no output layer is needed, as in
+        // plan_top_local_layers().
+        plan.refusal = TopLocalRefusalReason::OnGridTop;
+        return plan;
+    }
+    if (band_top_z + EPSILON >= grid.z(contact_layer + 1))
+        return refuse(TopLocalRefusalReason::CrossesNextGridTop);
+
+    const double band_bottom_z = grid.z(bottom_entry);
+    plan.band_bottom_z = band_bottom_z;
+    const double depth = band_top_z - band_bottom_z;
+    const double mean  = depth / double(out_layers);
+
+    // A split of any shape exists exactly when the mean sits inside [min_height, max_height]; the graded
+    // and the equal rule share that domain and differ only in the shape inside it.
+    if (depth < double(out_layers) * min_height - EPSILON)
+        return refuse(TopLocalRefusalReason::BelowMinHeight);
+    if (max_height > EPSILON && depth > double(out_layers) * max_height + EPSILON)
+        return refuse(TopLocalRefusalReason::InfeasibleSplit);
+
+    // Ideal heights, bottom up. `step` stays 0 whenever the plan is an equal split: mode Equal, one
+    // layer, no maximum, a mean sitting on either bound, or a gradient finer than the micron guard.
+    std::vector<double> ideal(out_layers, mean);
+    double              step = 0.;
+    if (mode != OrganicBandHeightMode::Equal && out_layers > 1 && max_height > EPSILON) {
+        const double s_max = std::max(0., (2. * std::min(max_height - mean, mean - min_height) -
+                                           kGradedGuard) / double(out_layers - 1));
+        step = mode == OrganicBandHeightMode::Saturate ? s_max : std::min(s_max, kGradedStepCap);
+        if (step < kGradedGuard)
+            step = 0.;
+        if (step > 0.)
+            for (size_t i = 0; i < out_layers; ++ i)
+                ideal[i] = mean + step * (double(out_layers - 1) / 2. - double(i));
+    }
+
+    // Internal boundaries are floored to the micron; the top boundary is the floored request itself, so
+    // the heights telescope to exactly `depth` and the requested gap is never narrowed. `boundaries[N]`
+    // is `band_top_z`, never a floored sum that could land a micron above it.
+    std::vector<double> boundaries(out_layers + 1);
+    boundaries[0] = band_bottom_z;
+    double accumulated = 0.;
+    for (size_t i = 1; i < out_layers; ++ i) {
+        accumulated += ideal[i - 1];
+        boundaries[i] = floor_micron(band_bottom_z + accumulated);
+    }
+    boundaries[out_layers] = band_top_z;
+
+    // Per-layer acceptance, fail-closed. A failed layer refuses the whole band; nothing is clamped or
+    // nudged into shape.
+    std::vector<double> heights(out_layers);
+    for (size_t i = 1; i <= out_layers; ++ i) {
+        const double height = boundaries[i] - boundaries[i - 1];
+        heights[i - 1] = height;
+        // Indistinguishable from zero: the downstream layer grouping would fold it into its neighbour.
+        if (height <= EPSILON)
+            return refuse(TopLocalRefusalReason::InfeasibleSplit);
+        if (height < min_height - EPSILON)
+            return refuse(TopLocalRefusalReason::BelowMinHeight);
+        if (max_height > EPSILON && height > max_height + EPSILON)
+            return refuse(TopLocalRefusalReason::InfeasibleSplit);
+        // An internal boundary at a grid top would be grouped with the layer printed there and lifted
+        // off the boundary this plan promised. The top boundary is already bounded by the grid checks.
+        if (i < out_layers)
+            for (size_t g = 0; g < grid.size(); ++ g)
+                if (std::abs(boundaries[i] - grid.z(LayerIndex(g))) <= EPSILON)
+                    return refuse(TopLocalRefusalReason::BoundaryOnGridTop);
+        if (i > 1 && height > heights[i - 2] + kGradedGuard)
+            return refuse(TopLocalRefusalReason::NotMonotone);
+    }
+
+    // Everything passed: emit the layers. Every mapping field is derived from the grid and the band
+    // fence; the source-slab range is the Z overlap of this layer with the source slabs of the band.
+    plan.layers.reserve(out_layers);
+    for (size_t i = 1; i <= out_layers; ++ i) {
+        OrganicSupportOutputLayer layer;
+        layer.bottom_z = boundaries[i - 1];
+        layer.print_z  = boundaries[i];
+        layer.height   = heights[i - 1];
+        OrganicOutputLayerMapping &mapping = layer.mapping;
+        mapping.source_layer_below = bottom_entry;
+        mapping.source_layer_above = contact_layer + 1;
+        mapping.object_layer_below = grid.entries[size_t(bottom_entry)].obj_layer_idx;
+        mapping.object_layer_above = grid.entries[size_t(contact_layer) + 1].obj_layer_idx;
+        mapping.source_bottom_z    = band_bottom_z;
+        mapping.source_next_top_z  = grid.z(contact_layer + 1);
+        mapping.plan_index         = i - 1;
+        mapping.plan_size          = out_layers;
+        mapping.band_slabs         = band_slabs;
+        mapping.band_index         = i - 1;
+        mapping.band_size          = out_layers;
+        LayerIndex material_first = -1;
+        LayerIndex material_last  = -1;
+        for (LayerIndex g = bottom_entry + 1; g <= contact_layer; ++ g)
+            if (grid.bottom_z(g) < layer.print_z && layer.bottom_z < grid.z(g)) {
+                if (material_first < 0)
+                    material_first = g;
+                material_last = g;
+            }
+        mapping.material_first = material_first;
+        mapping.material_last  = material_last;
+        plan.layers.emplace_back(std::move(layer));
+    }
+    plan.step   = step;
+    plan.result = TopLocalOutputLayerResult::Added;
+    return plan;
+}
+
 Polygons top_local_output_material(const Polygons &contact_area, const Polygons &source_layer)
 {
     // A stack may print only material its source layer really holds. Clipping only ever shrinks the
@@ -195,30 +374,47 @@ Polygons top_local_output_material(const Polygons &contact_area, const Polygons 
     return intersection(contact_area, source_layer);
 }
 
-TopLocalOutputLayerResult add_top_local_output_layers(
-    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
-    OrganicOutputLayerMaterial material)
-{
-    if (plan.result != TopLocalOutputLayerResult::Added)
-        return plan.result;
-    if (plan.layers.empty())
-        return TopLocalOutputLayerResult::Refused;
+namespace {
 
-    const size_t     num_layers   = plan.layers.size();
-    const LayerIndex source_below = plan.layers.front().mapping.source_layer_below;
-    // The material must come from the slab the plan finishes. Accepting polygons from anywhere else would
-    // break the one trace that ties a support layer to the object grid.
-    if (material.source_layer_below != source_below)
-        return TopLocalOutputLayerResult::NoMaterial;
-    if (material.polygons.empty())
-        return TopLocalOutputLayerResult::NoMaterial;
+// Two planned layers may share one output layer only when they print the same plan: the same Z
+// boundaries, the same thickness and the same mapping. Everything that decides what the merged layer
+// claims is compared, the band fields included, so a band layer never merges with a single-slab layer
+// nor with a layer of another band.
+bool same_planned_layer(const OrganicSupportOutputLayer &installed, const OrganicSupportOutputLayer &planned)
+{
+    const OrganicOutputLayerMapping &a = installed.mapping;
+    const OrganicOutputLayerMapping &b = planned.mapping;
+    return std::abs(installed.bottom_z - planned.bottom_z) <= TreeSupportLayerGrid::z_roundoff &&
+           std::abs(installed.height - planned.height) <= TreeSupportLayerGrid::z_roundoff &&
+           a.source_layer_below == b.source_layer_below && a.material_layer == b.material_layer &&
+           a.plan_size == b.plan_size && a.plan_index == b.plan_index &&
+           a.band_slabs == b.band_slabs && a.band_index == b.band_index &&
+           a.band_size == b.band_size && a.material_first == b.material_first &&
+           a.material_last == b.material_last;
+}
+
+// Validate one planned stack of output layers and install it into `layers`, one polygon set per layer.
+// Shared by add_top_local_output_layers() and check_and_install_top_interface_band() so that a band
+// layer and a single-slab layer are held to the same consistency, conflict and merge rules.
+TopLocalOutputLayerResult install_planned_layers(
+    std::map<double, OrganicSupportOutputLayer> &layers,
+    const std::vector<OrganicSupportOutputLayer> &planned, const std::vector<Polygons> &polygons)
+{
+    if (planned.empty() || polygons.size() != planned.size())
+        return TopLocalOutputLayerResult::Refused;
+    for (const Polygons &material : polygons)
+        if (material.empty())
+            return TopLocalOutputLayerResult::NoMaterial;
+
+    const size_t     num_layers   = planned.size();
+    const LayerIndex source_below = planned.front().mapping.source_layer_below;
 
     // Validate the whole plan before touching the map. A stack installed half way would print material
     // without the layer it stands on, and repairing a number here would hide a planner bug instead of
     // reporting it.
-    double expected_bottom = plan.layers.front().mapping.source_bottom_z;
+    double expected_bottom = planned.front().mapping.source_bottom_z;
     for (size_t i = 0; i < num_layers; ++ i) {
-        const OrganicSupportOutputLayer &layer = plan.layers[i];
+        const OrganicSupportOutputLayer &layer = planned[i];
         if (layer.mapping.source_layer_below != source_below ||
             layer.mapping.plan_size != num_layers || layer.mapping.plan_index != i)
             return TopLocalOutputLayerResult::Refused;
@@ -229,26 +425,22 @@ TopLocalOutputLayerResult add_top_local_output_layers(
         // generate_support_layers() groups print_z values within EPSILON and prints the group at their
         // average Z. Two layers closer than that would be lifted into one another, moving the lower one
         // up and narrowing the gap, so such a plan is not installable.
-        if (i > 0 && layer.print_z - plan.layers[i - 1].print_z <= EPSILON)
+        if (i > 0 && layer.print_z - planned[i - 1].print_z <= EPSILON)
             return TopLocalOutputLayerResult::Refused;
         expected_bottom = layer.print_z;
     }
 
     // Resolve every conflict and every merge before inserting anything. Sharing a print_z is legal only
-    // for the same slab printed at the same thickness - the one merge that cannot change the print.
+    // for the same plan printed at the same thickness - the one merge that cannot change the print.
     std::vector<Polygons> polygons_to_use;
     polygons_to_use.reserve(num_layers);
-    for (const OrganicSupportOutputLayer &layer : plan.layers) {
+    for (size_t i = 0; i < num_layers; ++ i) {
+        const OrganicSupportOutputLayer &layer = planned[i];
         const auto exact = layers.find(layer.print_z);
         if (exact != layers.end()) {
-            if (std::abs(exact->second.bottom_z - layer.bottom_z) > TreeSupportLayerGrid::z_roundoff ||
-                std::abs(exact->second.height - layer.height) > TreeSupportLayerGrid::z_roundoff ||
-                exact->second.mapping.source_layer_below != source_below ||
-                exact->second.mapping.material_layer != layer.mapping.material_layer ||
-                exact->second.mapping.plan_size != layer.mapping.plan_size ||
-                exact->second.mapping.plan_index != layer.mapping.plan_index)
+            if (! same_planned_layer(exact->second, layer))
                 return TopLocalOutputLayerResult::Conflicted;
-            polygons_to_use.emplace_back(union_(exact->second.polygons, material.polygons));
+            polygons_to_use.emplace_back(union_(exact->second.polygons, polygons[i]));
             continue;
         }
         const auto next = layers.lower_bound(layer.print_z);
@@ -256,23 +448,47 @@ TopLocalOutputLayerResult add_top_local_output_layers(
             return TopLocalOutputLayerResult::Conflicted;
         if (next != layers.begin() && layer.print_z - std::prev(next)->first <= EPSILON)
             return TopLocalOutputLayerResult::Conflicted;
-        polygons_to_use.emplace_back(material.polygons);
+        polygons_to_use.emplace_back(polygons[i]);
     }
 
     // Everything passed: install all layers. The mapping travels with the planned layer and is kept
     // verbatim, so G, O and the P order are still readable after the installation.
     for (size_t i = 0; i < num_layers; ++ i) {
-        const OrganicSupportOutputLayer &planned = plan.layers[i];
-        const auto exact = layers.find(planned.print_z);
+        const OrganicSupportOutputLayer &planned_layer = planned[i];
+        const auto exact = layers.find(planned_layer.print_z);
         if (exact != layers.end())
             exact->second.polygons = std::move(polygons_to_use[i]);
         else {
-            OrganicSupportOutputLayer layer = planned;
+            OrganicSupportOutputLayer layer = planned_layer;
             layer.polygons = std::move(polygons_to_use[i]);
             layers.emplace(layer.print_z, std::move(layer));
         }
     }
     return TopLocalOutputLayerResult::Added;
+}
+
+} // namespace
+
+TopLocalOutputLayerResult add_top_local_output_layers(
+    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicTopLocalPlan &plan,
+    OrganicOutputLayerMaterial material)
+{
+    if (plan.result != TopLocalOutputLayerResult::Added)
+        return plan.result;
+    if (plan.layers.empty())
+        return TopLocalOutputLayerResult::Refused;
+
+    const LayerIndex source_below = plan.layers.front().mapping.source_layer_below;
+    // The material must come from the slab the plan finishes. Accepting polygons from anywhere else would
+    // break the one trace that ties a support layer to the object grid.
+    if (material.source_layer_below != source_below)
+        return TopLocalOutputLayerResult::NoMaterial;
+    if (material.polygons.empty())
+        return TopLocalOutputLayerResult::NoMaterial;
+
+    // A single-slab plan prints the same material on every one of its layers.
+    return install_planned_layers(layers, plan.layers,
+        std::vector<Polygons>(plan.layers.size(), material.polygons));
 }
 
 std::vector<OrganicPostTrimAccount> check_top_local_post_trim(
@@ -384,6 +600,199 @@ OrganicSlabInstallResult check_and_install_top_local_stack(
     result.material = filtered.material;
     result.install  = add_top_local_output_layers(layers, plan,
         OrganicOutputLayerMaterial{ std::move(filtered.material), material.source_layer_below });
+    return result;
+}
+
+OrganicBandInstallResult check_and_install_top_interface_band(
+    std::map<double, OrganicSupportOutputLayer> &layers, const OrganicInterfaceBandPlan &plan,
+    const TreeSupportLayerGrid &grid, const Polygons &contact_area,
+    const std::vector<OrganicBandSourceSlab> &sources, const double gap,
+    const OrganicSlabCollisionQuery &collision_query,
+    const std::vector<OrganicSupportLayerRange> &other_support)
+{
+    OrganicBandInstallResult result;
+    result.install = plan.result;
+    if (plan.result != TopLocalOutputLayerResult::Added) {
+        result.verdict = OrganicSlabVerdict::NotPlanned;
+        return result;
+    }
+    result.install = TopLocalOutputLayerResult::Refused;
+    result.verdict = OrganicSlabVerdict::Unprovable;
+
+    // The plan has to describe one band completely: every layer carries the band's mapping, and the
+    // sources name exactly the band's source slabs, in ascending G, each of them an object layer. A plan
+    // that does not is refused whole, never installed on a guess.
+    const size_t num_layers = plan.layers.size();
+    if (num_layers == 0 || plan.out_layers != num_layers || plan.band_slabs == 0 ||
+        sources.size() != plan.band_slabs || grid.empty() || plan.contact_layer < 0 ||
+        size_t(plan.contact_layer) >= grid.size() || plan.band_slabs > size_t(plan.contact_layer))
+        return result;
+    const LayerIndex bottom_entry = plan.contact_layer - LayerIndex(plan.band_slabs);
+    if (bottom_entry < 0)
+        return result;
+    for (size_t k = 0; k < sources.size(); ++ k) {
+        const LayerIndex g = bottom_entry + 1 + LayerIndex(k);
+        if (sources[k].grid_layer != g || size_t(g) >= grid.size() ||
+            grid.entries[size_t(g)].obj_layer_idx < 0)
+            return result;
+    }
+    for (size_t i = 0; i < num_layers; ++ i) {
+        const OrganicOutputLayerMapping &mapping = plan.layers[i].mapping;
+        if (mapping.source_layer_below != bottom_entry ||
+            mapping.source_layer_above != plan.contact_layer + 1 ||
+            mapping.band_slabs != plan.band_slabs || mapping.band_size != num_layers ||
+            mapping.band_index != i)
+            return result;
+    }
+
+    // `verdicts` and `removed_fraction` cover every layer of the plan. Layers the check never reaches
+    // keep Unprovable: nothing was proven for them, and nothing reads as "clear" that was not checked.
+    result.verdicts.assign(num_layers, OrganicSlabVerdict::Unprovable);
+    result.removed_fraction.assign(num_layers, 0.);
+
+    // The base material is the contact face: the contact area the band was planned for, clipped to what
+    // the topmost source slab still holds. Every band layer prints a subset of it. An empty face is no
+    // material, never an empty placeholder layer.
+    const Polygons face = top_local_output_material(contact_area, sources.back().unclaimed);
+    if (face.empty()) {
+        result.install = TopLocalOutputLayerResult::NoMaterial;
+        result.verdict = OrganicSlabVerdict::NotCoveredBySource;
+        return result;
+    }
+
+    std::vector<Polygons> layer_materials(num_layers);
+    const double          gap_reserve = std::max(0., gap);
+    // The committed support layers, minus the band's own source layers: the source layers are what the
+    // band prints from, so they cannot be an obstacle for it. An entry is recognised by the polygon set
+    // the caller pointed `layer_polygons` at, so a caller that already left the source layers out of
+    // `other_support` passes null there and nothing is dropped.
+    std::vector<OrganicSupportLayerRange> committed_support;
+    bool                                  have_source_pointers = false;
+    for (const OrganicBandSourceSlab &source : sources)
+        if (source.layer_polygons != nullptr)
+            have_source_pointers = true;
+    if (have_source_pointers) {
+        committed_support.reserve(other_support.size());
+        for (const OrganicSupportLayerRange &range : other_support) {
+            bool is_source = false;
+            for (const OrganicBandSourceSlab &source : sources)
+                if (source.layer_polygons != nullptr && range.polygons == source.layer_polygons) {
+                    is_source = true;
+                    break;
+                }
+            if (! is_source)
+                committed_support.push_back(range);
+        }
+    }
+    const std::vector<OrganicSupportLayerRange> &support_ranges =
+        have_source_pointers ? committed_support : other_support;
+    for (size_t i = 0; i < num_layers; ++ i) {
+        const OrganicSupportOutputLayer &layer      = plan.layers[i];
+        const LayerIndex                 first_slab = layer.mapping.material_first;
+        const LayerIndex                 last_slab  = layer.mapping.material_last;
+        // The plan leaves both -1 when the layer's Z range lies above every source slab of the band: the
+        // layer covers no slab, so there is no material it could print. Fail closed: no material, and no
+        // guess at which slab the layer might mean.
+        if (first_slab < 0 || last_slab < first_slab || first_slab <= bottom_entry ||
+            last_slab > plan.contact_layer) {
+            result.verdicts[i] = OrganicSlabVerdict::NotCoveredBySource;
+            result.install     = TopLocalOutputLayerResult::NoMaterial;
+            result.verdict     = OrganicSlabVerdict::NotCoveredBySource;
+            return result;
+        }
+
+        // The candidate of this layer: the contact face clipped to what the source slabs its Z range
+        // overlaps still hold. Those slabs are the only material the layer may print, so the check below
+        // proves the printed material is covered by them.
+        Polygons held;
+        for (LayerIndex g = first_slab; g <= last_slab; ++ g)
+            append(held, sources[size_t(g - bottom_entry - 1)].unclaimed);
+        held = union_(held);
+        const Polygons candidate = intersection(face, held);
+        if (candidate.empty()) {
+            result.verdicts[i] = OrganicSlabVerdict::NotCoveredBySource;
+            result.install     = TopLocalOutputLayerResult::NoMaterial;
+            result.verdict     = OrganicSlabVerdict::NotCoveredBySource;
+            return result;
+        }
+
+        // The object layers this layer's material may share its Z with: the entries from its own bottom
+        // up to the owning-bottom criterion at its top (`print_z + gap`, the same rule the single-slab
+        // resolution applies at `top + gap`). A band that is empty or does not close inside the grid, and
+        // a collision area that cannot be answered, refuse the whole band as unprovable.
+        const OrganicObjectBand object_band = resolve_object_band(grid, bottom_entry + 1,
+            layer.bottom_z, layer.print_z + gap_reserve);
+        if (! object_band.valid() || ! collision_query) {
+            result.verdicts[i] = OrganicSlabVerdict::Unprovable;
+            result.verdict     = OrganicSlabVerdict::Unprovable;
+            return result;
+        }
+        std::optional<Polygons> object_collision = collision_query(object_band.first, object_band.last);
+        if (! object_collision) {
+            result.verdicts[i] = OrganicSlabVerdict::Unprovable;
+            result.verdict     = OrganicSlabVerdict::Unprovable;
+            return result;
+        }
+
+        // Other material printed in the same Z band: the committed support layers that overlap it, with
+        // the band's own source layers dropped. The source layers' unclaimed remainder is not added:
+        // after the ledger it is `unclaimed(source_k) - claim_k`, which every claim holds disjoint from
+        // the printed material (claim_k already contains `P_i ∩ unclaimed(source_k)`), and the material
+        // itself contains the whole candidate.
+        const Polygons blockers =
+            overlapping_support_material(support_ranges, layer.bottom_z, layer.print_z);
+
+        const OrganicSlabFilterResult filtered =
+            filter_output_material(candidate, held, object_collision, blockers);
+        result.verdicts[i]         = filtered.verdict;
+        result.removed_fraction[i] = filtered.removed_fraction;
+        if (filtered.verdict != OrganicSlabVerdict::Safe) {
+            result.verdict = filtered.verdict;
+            return result;
+        }
+        // The top layer is the contact face. Clipping it would leave part of that face to print at
+        // another Z - on the source slab below or on nothing at all - and hold one overhang at two
+        // different tops. Refused whole, the same fail-closed rule a replacement stack follows. Below the
+        // face clipping only ever removes material: the layer stays a subset of its candidate.
+        if (i + 1 == num_layers && filtered.removed_fraction > 0.) {
+            result.verdict = OrganicSlabVerdict::ReplacementTrimmed;
+            return result;
+        }
+        layer_materials[i] = filtered.material;
+    }
+
+    // Claims, per source slab: every layer whose Z range overlaps the slab contributes the part of its
+    // printed material the slab still holds. So each claim is inside its own source layer and inside
+    // the unclaimed remainder, and a layer that straddles two slabs splits its material over both
+    // instead of taking it from either twice.
+    std::vector<OrganicBandClaim> claims(sources.size());
+    for (size_t k = 0; k < sources.size(); ++ k) {
+        claims[k].grid_layer = sources[k].grid_layer;
+        if (sources[k].unclaimed.empty())
+            continue;
+        Polygons claimed;
+        for (size_t i = 0; i < num_layers; ++ i) {
+            if (sources[k].grid_layer < plan.layers[i].mapping.material_first ||
+                sources[k].grid_layer > plan.layers[i].mapping.material_last)
+                continue;
+            Polygons part = intersection(layer_materials[i], sources[k].unclaimed);
+            if (part.empty())
+                continue;
+            claimed = claimed.empty() ? std::move(part) : union_(claimed, part);
+        }
+        claims[k].material = std::move(claimed);
+    }
+
+    // The installation is the same all-or-nothing validation a single-slab stack gets: a print_z that
+    // is already installed merges only when it prints the same plan, anything closer than EPSILON or of
+    // another plan is Conflicted, and a conflict leaves the map untouched and the claims unbooked.
+    const TopLocalOutputLayerResult installed = install_planned_layers(layers, plan.layers, layer_materials);
+    result.verdict = OrganicSlabVerdict::Safe;
+    result.install = installed;
+    if (installed != TopLocalOutputLayerResult::Added)
+        return result;
+    result.layers_polygons = std::move(layer_materials);
+    result.claims          = std::move(claims);
     return result;
 }
 
