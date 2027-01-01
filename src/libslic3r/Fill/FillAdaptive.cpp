@@ -888,12 +888,6 @@ static Polylines connect_lines_using_hooks(Polylines &&lines, const ExPolygon &b
                         if (pl.points.empty()) {
                             // The closest infill line was already dropped as it was too short.
                             // Such an infill line should not make a T-joint anyways.
-    #if 0 // #ifndef NDEBUG
-                            const auto &seg = closest.front().first;
-                            struct Linef { Vec2d a; Vec2d b; };
-                            Linef l { { bg::get<0, 0>(seg), bg::get<0, 1>(seg) }, { bg::get<1, 0>(seg), bg::get<1, 1>(seg) } };
-                            assert(line_alg::distance_to_squared(l, Vec2d(pt.cast<double>())) > 1000 * 1000);
-    #endif // NDEBUG
                         } else if (pl.size() >= 2 && 
                             //FIXME Hoping that pl is really a line, trimmed by a polygon using ClipperUtils. Sometimes Clipper leaves some additional collinear points on the polyline, let's hope it is all right.
                             Line{ pl.front(), pl.back() }.distance_to_squared(pt) <= 1000 * 1000)
@@ -1151,13 +1145,6 @@ static Polylines connect_lines_using_hooks(Polylines &&lines, const ExPolygon &b
                               && item.second != (long unsigned int)(nearest_i.intersect_line - lines_src.data()); }),
                     std::back_inserter(closest));
                 could_connect = closest.empty();
-#if 0
-                // Avoid self intersections. Maybe it is better to trim the self intersection after the connection?
-                if (could_connect && first_i.intersect_pl != nearest_i.intersect_pl) {
-                    Line l(first_i_point, nearest_i_point);
-                    could_connect = ! first_i.other_hook_intersects(l) && ! nearest_i.other_hook_intersects(l);
-                }
-#endif
             }
             bool connected = false;
             if (could_connect) {

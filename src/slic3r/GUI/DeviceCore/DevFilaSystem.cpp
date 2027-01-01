@@ -573,9 +573,6 @@ void DevFilaSystemParser::ParseV1_0(const json& jj, MachineObject* obj, DevFilaS
                     }
                 }
 
-#if 0
-                if (jj["ams"].contains("ams_rfid_status")) { }
-#endif
 
                 if (time(nullptr) - obj->ams_user_setting_start > HOLD_TIME_3SEC)
                 {

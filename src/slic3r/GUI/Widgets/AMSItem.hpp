@@ -73,12 +73,6 @@ enum AMSModelOriginType {
     LITE_EXT
 };
 
-enum ActionButton {
-    ACTION_BTN_CALI     = 0,
-    ACTION_BTN_LOAD     = 1,
-    ACTION_BTN_UNLOAD   = 2,
-    ACTION_BTN_COUNT    = 3
-};
 
 enum class AMSRoadMode : int {
     AMS_ROAD_MODE_LEFT,
@@ -119,9 +113,6 @@ enum class AMSAction : int {
     AMS_ACTION_LOAD,
     AMS_ACTION_UNLOAD,
     AMS_ACTION_CALI,
-    AMS_ACTION_PRINTING,
-    AMS_ACTION_NORMAL,
-    AMS_ACTION_NOAMS,
 };
 
 enum class AMSPassRoadSTEP : int {

@@ -396,17 +396,6 @@ std::vector<float> contour_distance2(const EdgeGrid::Grid &grid, const size_t id
 			grid.visit_cells_intersecting_box(BoundingBox(pt - radius_vector, pt + radius_vector), visitor);
 			out.emplace_back(float(visitor.found ? std::min(visitor.distance, search_radius) : search_radius));
 
-#if 0
-//#ifdef CONTOUR_DISTANCE_DEBUG_SVG
-			if (out.back() < search_radius) {
-				SVG svg(debug_out_path("contour_distance_filtered-%d-%d.svg", iRun, int(&pt - contour.data())).c_str(), bbox);
-				svg.draw(expoly_grid);
-				svg.draw_outline(Polygon(contour), "blue", scale_(0.01));
-				svg.draw(pt, "green", coord_t(scale_(0.1)));
-				svg.draw(visitor.closest_point, "red", coord_t(scale_(0.1)));
-				printf("contour_distance_filtered-%d-%d.svg - distance %lf\n", iRun, int(&pt - contour.data()), unscale<double>(out.back()));
-			}
-#endif /* CONTOUR_DISTANCE_DEBUG_SVG */
 		}
 #ifdef CONTOUR_DISTANCE_DEBUG_SVG
 		if (out.back() < search_radius) {
@@ -452,22 +441,6 @@ Points resample_polygon(const Points &contour, double dist, std::vector<Resample
     return out;
 }
 
-#if 0
-static inline void smooth_compensation(std::vector<float> &compensation, float strength, size_t num_iterations)
-{
-	std::vector<float> out(compensation);
-	for (size_t iter = 0; iter < num_iterations; ++ iter) {
-		for (size_t i = 0; i < compensation.size(); ++ i) {
-			float prev = prev_value_modulo(i, compensation);
-			float next = next_value_modulo(i, compensation);
-			float laplacian = compensation[i] * (1.f - strength) + 0.5f * strength * (prev + next);
-			// Compensations are negative. Only apply the laplacian if it leads to lower compensation.
-			out[i] = std::max(laplacian, compensation[i]);
-		}
-		out.swap(compensation);
-	}
-}
-#endif
 
 static inline void smooth_compensation_banded(const Points &contour, float band, std::vector<float> &compensation, float strength, size_t num_iterations)
 {

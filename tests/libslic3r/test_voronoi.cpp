@@ -50,25 +50,7 @@ TEST_CASE("Voronoi missing edges - points 12067", "[Voronoi]")
         {  -5,   0 }
     };
 
-#if 0
-    for (Point &p : pts) {
-        Vec2d q = p.cast<double>();
-        p.x() = scale_(p.x());
-        p.y() = scale_(p.y());
-    }
-#endif
 
-#if 0
-    // Try to rotate, maybe the issue is caused by incorrect handling of vertical or horizontal edges?
-    double a = 0.18764587962597876897475f;
-    double c = cos(a);
-    double s = sin(a);
-    for (Point &p : poly.points) {
-        Vec2d q = p.cast<double>();
-        p.x() = coord_t(q.x() * c + q.y() * s + 0.5);
-        p.y() = coord_t(- q.x() * s + q.y() * c + 0.5);
-    }
-#endif
 
     // Construction of the Voronoi Diagram.
     BoostVD vd;
@@ -193,13 +175,6 @@ TEST_CASE("Voronoi missing edges - Alessandro gapfill 12707", "[Voronoi]")
 
     std::mt19937 gen;
     std::uniform_int_distribution<coord_t> dist(-100, 100);
-#if 0
-    for (Point &p : poly.points) {
-      // Wiggle the points a bit to find out whether this fixes the voronoi diagram for this particular polygon.
-      p.x() = (p.x() += dist(gen));
-      p.y() = (p.y() += dist(gen));
-    }
-#endif
 
     REQUIRE(intersecting_edges({ poly }).empty());
 
@@ -299,17 +274,6 @@ TEST_CASE("Voronoi weirdness", "[Voronoi]")
     REQUIRE(intersecting_edges({ poly }).empty());
     REQUIRE(poly.area() > 0.);
 
-#if 0
-    // Try to rotate, maybe the issue is caused by incorrect handling of vertical or horizontal edges?
-    double a = 0.18764587962597876897475f;
-    double c = cos(a);
-    double s = sin(a);
-    for (Point &p : poly.points) {
-        Vec2d q = p.cast<double>();
-        p.x() = coord_t(q.x() * c + q.y() * s + 0.5);
-        p.y() = coord_t(- q.x() * s + q.y() * c + 0.5);
-    }
-#endif
 
     BoostVD vd;
     Lines lines = to_lines(poly);
@@ -1318,20 +1282,6 @@ TEST_CASE("Voronoi NaN coordinates 12139", "[Voronoi][.][!mayfail]")
         { {  627400,1941660 }, { 627100,1941519 } }
     };
 
-#if 0
-    // Verify whether two any two non-neighbor line segments intersect. They should not, otherwise the Voronoi builder
-    // is not guaranteed to succeed.
-    for (size_t i = 0; i < lines.size(); ++ i)
-        for (size_t j = i + 1; j < lines.size(); ++ j) {
-            Point &ip1 = lines[i].a;
-            Point &ip2 = lines[i].b;
-            Point &jp1 = lines[j].a;
-            Point &jp2 = lines[j].b;
-            if (&ip1 != &jp2 && &jp1 != &ip2) {
-                REQUIRE(! Slic3r::Geometry::segments_intersect(ip1, ip2, jp1, jp2));
-            }
-        }
-#endif
 
     BoostVD vd;
     construct_voronoi(lines.begin(), lines.end(), &vd);
@@ -1389,14 +1339,6 @@ TEST_CASE("Voronoi offset", "[VoronoiOffset]")
             OffsetTest { scale_(0.55), 1, 0 }
       }) {
 
-#if 0
-      Polygons offsetted_polygons_out = Slic3r::Voronoi::offset(vd, lines, ot.distance, scale_(0.005));
-#ifdef VORONOI_DEBUG_OUT
-      dump_voronoi_to_svg(debug_out_path("voronoi-offset-out-%lf.svg", ot.distance).c_str(),
-          vd, Points(), lines, offsetted_polygons_out);
-#endif
-      REQUIRE(offsetted_polygons_out.size() == ot.num_outer);
-#endif
 
       Polygons offsetted_polygons_in = Slic3r::Voronoi::offset(vd, lines, - ot.distance, scale_(0.005));
 #ifdef VORONOI_DEBUG_OUT

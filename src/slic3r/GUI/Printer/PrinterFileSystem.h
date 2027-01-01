@@ -125,12 +125,6 @@ public:
         FF_THUMNAIL_RETRY = 0x100,  // Thumbnail need retry
     };
 
-    enum UploadStatus
-    {
-        Uploading = 1 << 0,
-        UploadDone = 1 << 1,
-        UploadCancel = 1 << 2,
-    };
 
     enum RequestMediaAbilityStatus
     {

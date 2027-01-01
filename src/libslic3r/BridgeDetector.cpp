@@ -412,21 +412,6 @@ Polygons BridgeDetector::coverage(double angle, bool precise) const
         // Intersect trapezoids with actual bridge area to remove extra margins and append it to result.
         polygons_rotate(covered, -(PI/2.0 - angle));
         //covered = intersection(this->expolygons, covered);
-#if 0
-        {
-            my @lines = map @{$_->lines}, @$trapezoids;
-            $_->rotate(-(PI/2 - $angle), [0,0]) for @lines;
-            
-            require "Slic3r/SVG.pm";
-            Slic3r::SVG::output(
-                "coverage_" . rad2deg($angle) . ".svg",
-                expolygons          => [$self->expolygon],
-                green_expolygons    => $self->_anchor_regions,
-                red_expolygons      => $coverage,
-                lines               => \@lines,
-            );
-        }
-#endif
     }
     return covered;
 }

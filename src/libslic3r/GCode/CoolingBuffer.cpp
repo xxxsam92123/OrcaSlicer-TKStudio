@@ -29,11 +29,6 @@
 #include <vector>
 #include <utility>
 
-#if 0
-    #define DEBUG
-    #define _DEBUG
-    #undef NDEBUG
-#endif
 
 #include <assert.h>
 #include "libslic3r/Config.hpp"

@@ -603,33 +603,6 @@ void PrusaLink::set_auth(Http& http) const
     }
 }
 
-#if 0
-bool PrusaLink::version_check(const boost::optional<std::string>& version_text) const
-{
-    // version_text is in format OctoPrint 1.2.3
-    // true (= use PUT) should return: 
-    // PrusaLink 0.7+
-    
-    try {
-        if (!version_text)
-            throw Slic3r::RuntimeError("no version_text was given");
-
-        std::vector<std::string> name_and_version;
-        boost::algorithm::split(name_and_version, *version_text, boost::is_any_of(" "));
-
-        if (name_and_version.size() != 2)
-            throw Slic3r::RuntimeError("invalid version_text");
-        
-        Semver semver(name_and_version[1]); // throws Slic3r::RuntimeError when unable to parse
-        if (name_and_version.front() == "PrusaLink" && semver >= Semver(0, 7, 0))
-            return true;
-    } catch (const Slic3r::RuntimeError& ex) {
-        BOOST_LOG_TRIVIAL(error) << std::string("Print host version check failed: ") + ex.what();
-    }
-
-    return false;
-}
-#endif
 
 bool PrusaLink::test(wxString& msg) const
 {

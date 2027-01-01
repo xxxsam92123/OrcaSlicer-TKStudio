@@ -443,11 +443,6 @@ VendorProfile VendorProfile::from_ini(const ptree &tree, const boost::filesystem
                 const auto from_pre_map = pre_family_model_map.find(model.id);
                 if (from_pre_map != pre_family_model_map.end()) { model.family = from_pre_map->second; }
             }
-#if 0
-            // Remove SLA printers from the initial alpha.
-            if (model.technology == ptSLA)
-                continue;
-#endif
             section.second.get<std::string>("variants", "");
             const auto variants_field = section.second.get<std::string>("variants", "");
             std::vector<std::string> variants;
@@ -5326,46 +5321,6 @@ void PhysicalPrinterCollection::load_printer(const std::string& path, const std:
 void PhysicalPrinterCollection::load_printers_from_presets(PrinterPresetCollection& printer_presets)
 {
 //BBS
-#if 0
-    int cnt=0;
-    for (Preset& preset: printer_presets) {
-        DynamicPrintConfig& config = preset.config;
-        for(const char* option : legacy_print_host_options) {
-            if (!config.opt_string(option).empty()) {
-                // check if printer with those "Print Host upload" options already exist
-                PhysicalPrinter* existed_printer = find_printer_with_same_config(config);
-                if (existed_printer)
-                    // just add preset for this printer
-                    existed_printer->add_preset(preset.name);
-                else {
-                    std::string new_printer_name = (boost::format("Printer %1%") % ++cnt ).str();
-                    while (find_printer(new_printer_name))
-                        new_printer_name = (boost::format("Printer %1%") % ++cnt).str();
-
-                    // create new printer from this preset
-                    PhysicalPrinter printer(new_printer_name, this->default_config(), preset);
-                    printer.loaded = true;
-                    save_printer(printer);
-                }
-
-                // erase "Print Host upload" information from the preset
-                for (const char *opt : legacy_print_host_options)
-                    config.opt_string(opt).clear();
-                // save changes for preset
-                preset.save(nullptr);
-
-                // update those changes for edited preset if it's equal to the preset
-                Preset& edited = printer_presets.get_edited_preset();
-                if (preset.name == edited.name) {
-                    for (const char *opt : legacy_print_host_options)
-                        edited.config.opt_string(opt).clear();
-                }
-
-                break;
-            }
-        }
-    }
-#endif
 }
 
 PhysicalPrinter* PhysicalPrinterCollection::find_printer( const std::string& name, bool case_sensitive_search)

@@ -218,11 +218,6 @@ public:
     bool invalidate(StepType step, CancelationCallback cancel) {
         bool invalidated = m_state[step].state != INVALID;
         if (invalidated) {
-#if 0
-            if (mtx.state != mtx.HELD) {
-                printf("Not held!\n");
-            }
-#endif
             PrintStateBase::StateWithWarnings &state = m_state[step];
             state.state = INVALID;
             state.timestamp = ++ g_last_timestamp;
@@ -251,11 +246,6 @@ public:
             }
         }
         if (invalidated) {
-#if 0
-            if (mtx.state != mtx.HELD) {
-                printf("Not held!\n");
-            }
-#endif
             // Raise the mutex, so that the following cancel() callback could cancel
             // the background processing.
             // Internally the cancel() callback shall unlock the PrintBase::m_status_mutex to let

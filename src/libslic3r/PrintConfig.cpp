@@ -8861,14 +8861,6 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Z gap between the support\'s top and object.");
     def->sidetext = L("mm");	// millimeters, CIS languages need translation
 //    def->min = 0;
-#if 0
-    //def->enum_values.push_back("0");
-    //def->enum_values.push_back("0.1");
-    //def->enum_values.push_back("0.2");
-    //def->enum_labels.push_back(L("0 (soluble)"));
-    //def->enum_labels.push_back(L("0.1 (semi-detachable)"));
-    //def->enum_labels.push_back(L("0.2 (detachable)"));
-#endif
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.2));
 

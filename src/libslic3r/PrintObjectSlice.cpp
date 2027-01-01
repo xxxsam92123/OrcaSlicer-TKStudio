@@ -986,18 +986,6 @@ void PrintObject::slice()
 
     int firstLayerReplacedBy = 0;
 
-#if 0
-    // Fix the model.
-    //FIXME is this the right place to do? It is done repeateadly at the UI and now here at the backend.
-    std::string warning = fix_slicing_errors(this, m_layers, [this](){ m_print->throw_if_canceled(); }, firstLayerReplacedBy);
-    m_print->throw_if_canceled();
-    //BBS: send warning message to slicing callback
-    // This warning is inaccurate, because the empty layers may have been replaced, or the model has supports.
-    //if (!warning.empty()) {
-    //    BOOST_LOG_TRIVIAL(info) << warning;
-    //    this->active_step_add_warning(PrintStateBase::WarningLevel::CRITICAL, warning, PrintStateBase::SlicingReplaceInitEmptyLayers);
-    //}
-#endif
 
     // Detect and process holes that should be converted to polyholes
     this->_transform_hole_to_polyholes();

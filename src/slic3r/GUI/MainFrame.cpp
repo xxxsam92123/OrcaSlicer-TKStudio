@@ -2235,26 +2235,6 @@ bool MainFrame::can_send_gcode() const
     return true;
 }
 
-/*bool MainFrame::can_export_gcode_sd() const
-{
-    if (m_plater == nullptr)
-        return false;
-
-    if (m_plater->model().objects.empty())
-        return false;
-
-    if (m_plater->is_export_gcode_scheduled())
-        return false;
-
-    // TODO:: add other filters
-
-    return wxGetApp().removable_drive_manager()->status().has_removable_drives;
-}
-
-bool MainFrame::can_eject() const
-{
-	return wxGetApp().removable_drive_manager()->status().has_eject;
-}*/
 
 bool MainFrame::can_slice() const
 {

@@ -1451,22 +1451,6 @@ PageTemperatures::PageTemperatures(ConfigWizard *parent)
     , spin_bed (new SpinCtrlDouble(this))
 {
     // BBS: FIXME
-#if 0
-    spin_extr->SetIncrement(5.0);
-    const auto &def_extr = *print_config_def.get("nozzle_temperature");
-    spin_extr->SetRange(def_extr.min, def_extr.max);
-    auto *default_extr = def_extr.get_default_value<ConfigOptionInts>();
-    spin_extr->SetValue(default_extr != nullptr && default_extr->size() > 0 ? default_extr->get_at(0) : 200);
-
-    spin_bed->SetIncrement(5.0);
-    const auto &def_bed = *print_config_def.get("bed_temperature");
-    spin_bed->SetRange(def_bed.min, def_bed.max);
-    auto *default_bed = def_bed.get_default_value<ConfigOptionInts>();
-    spin_bed->SetValue(default_bed != nullptr && default_bed->size() > 0 ? default_bed->get_at(0) : 0);
-
-    append_text(_L("Enter the nozzle temperature needed for extruding your filament."));
-    append_text(_L("A rule of thumb is 160 to 230℃ for PLA, and 215 to 250℃ for ABS."));
-#endif
 
     auto *sizer_extr = new wxFlexGridSizer(3, 5, 5);
     auto *text_extr = new wxStaticText(this, wxID_ANY, _L("Extrusion Temperature:"));

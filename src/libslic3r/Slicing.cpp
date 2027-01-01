@@ -343,31 +343,6 @@ std::vector<double> layer_height_profile_adaptive(const SlicingParameters& slici
         // determine next layer height
         float cusp_height = as.next_layer_height(float(print_z), quality_factor, current_facet);
 
-#if 0
-        // check for horizontal features and object size
-        if (this->config.match_horizontal_surfaces.value) {
-            coordf_t horizontal_dist = as.horizontal_facet_distance(print_z + height, min_layer_height);
-            if ((horizontal_dist < min_layer_height) && (horizontal_dist > 0)) {
-                #ifdef SLIC3R_DEBUG
-                std::cout << "Horizontal feature ahead, distance: " << horizontal_dist << std::endl;
-                #endif
-                // can we shrink the current layer a bit?
-                if (height-(min_layer_height - horizontal_dist) > min_layer_height) {
-                    // yes we can
-                    height -= (min_layer_height - horizontal_dist);
-                    #ifdef SLIC3R_DEBUG
-                    std::cout << "Shrink layer height to " << height << std::endl;
-                    #endif
-                } else {
-                    // no, current layer would become too thin
-                    height += horizontal_dist;
-                    #ifdef SLIC3R_DEBUG
-                    std::cout << "Widen layer height to " << height << std::endl;
-                    #endif
-                }
-            }
-        }
-#endif
         height = std::min(cusp_height, height);
 
         // apply z-gradation

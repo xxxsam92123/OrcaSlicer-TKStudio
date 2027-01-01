@@ -65,13 +65,6 @@ namespace Slic3r {
 std::function<std::string(std::string, std::string)> ConfigBase::resolve_capability_fn = nullptr;
 
 //BBS: add json support
-//static const std::string CONFIG_VERSION_KEY = "version";
-//static const std::string CONFIG_NAME_KEY = "name";
-//static const std::string CONFIG_URL_KEY = "url";
-//static const std::string CONFIG_TYPE_KEY = "type";
-//static const std::string CONFIG_FROM_KEY = "from";
-//static const std::string CONFIG_INHERITS_KEY = "inherits";
-//static const std::string CONFIG_INSTANT_KEY = "instantiation";
 
 // Escape double quotes, \n, \r and backslash
 std::string escape_string_cstyle(const std::string &str)

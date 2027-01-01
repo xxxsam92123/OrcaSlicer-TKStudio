@@ -390,28 +390,11 @@ void SnapshotDB::update_slic3r_versions(std::vector<Index> &index_db)
 static void copy_config_dir_single_level(const boost::filesystem::path &path_src, const boost::filesystem::path &path_dst)
 {
 //BBS: remove snapshots function currently
-#if 0
-    if (! boost::filesystem::is_directory(path_dst) &&
-        ! boost::filesystem::create_directory(path_dst))
-        throw Slic3r::RuntimeError(std::string("OrcaSlicer was unable to create a directory at ") + path_dst.string());
-
-    for (auto &dir_entry : boost::filesystem::directory_iterator(path_src))
-        if (Slic3r::is_ini_file(dir_entry))
-            if (std::string error_message; copy_file(dir_entry.path().string(), (path_dst / dir_entry.path().filename()).string(), error_message, false) != SUCCESS)
-                throw Slic3r::RuntimeError(format("Failed copying \"%1%\" to \"%2%\": %3%", path_src.string(), path_dst.string(), error_message));
-#endif
 }
 
 static void delete_existing_ini_files(const boost::filesystem::path &path)
 {
 //BBS: remove snapshots function currently
-#if 0
-    if (! boost::filesystem::is_directory(path))
-    	return;
-    for (auto &dir_entry : boost::filesystem::directory_iterator(path))
-        if (boost::filesystem::is_regular_file(dir_entry.status()) && boost::algorithm::iends_with(dir_entry.path().filename().string(), ".ini"))
-		    boost::filesystem::remove(dir_entry.path());
-#endif
 }
 
 const Snapshot&	SnapshotDB::take_snapshot(const AppConfig &app_config, Snapshot::Reason reason, const std::string &comment)

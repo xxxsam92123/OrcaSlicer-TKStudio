@@ -22891,17 +22891,6 @@ void Plater::sys_color_changed()
 }
 
 // BBS
-#if 0
-bool Plater::init_view_toolbar()
-{
-    return p->init_view_toolbar();
-}
-
-void Plater::enable_view_toolbar(bool enable)
-{
-    p->view_toolbar.set_enabled(enable);
-}
-#endif
 
 bool Plater::init_collapse_toolbar()
 {

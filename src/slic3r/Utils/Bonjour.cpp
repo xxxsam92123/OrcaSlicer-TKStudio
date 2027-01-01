@@ -807,16 +807,6 @@ void ResolveSession::handle_receive(const error_code& error, size_t bytes)
 	}
 
 	buffer.resize(bytes);
-#if 0
-	std::string str;
-	char const hex_chars[16] = { '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F' };
-	for (size_t i = 0; i < buffer.size(); i++) {
-		const char ch = buffer[i];
-		str += hex_chars[(ch & 0xF0) >> 4];
-		str += hex_chars[(ch & 0x0F) >> 0];
-	}
-	BOOST_LOG_TRIVIAL(debug) << remote_endpoint.address()<< " " << str;
-#endif
 	// decode buffer, txt keys are not needed for A / AAAA answer
 	auto dns_msg = DnsMessage::decode(buffer, Bonjour::TxtKeys());
 	if (dns_msg) {

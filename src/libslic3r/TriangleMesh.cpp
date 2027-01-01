@@ -146,17 +146,6 @@ static void trianglemesh_repair_on_import(stl_file &stl)
     }
     
     // fill_holes
-#if 0
-    // Don't fill holes, the current algorithm does more harm than good on complex holes.
-    // Rather let the slicing algorithm close gaps in 2D slices.
-    if (stl.stats.connected_facets_3_edge < stl.stats.number_of_facets) {
-#ifdef SLIC3R_TRACE_REPAIR
-        BOOST_LOG_TRIVIAL(trace) << "\tstl_fill_holes";
-#endif /* SLIC3R_TRACE_REPAIR */
-        stl_fill_holes(&stl);
-        stl_clear_error(&stl);
-    }
-#endif
 
     // normal_directions
 #ifdef SLIC3R_TRACE_REPAIR
@@ -199,26 +188,6 @@ bool TriangleMesh::from_stl(stl_file& stl, bool repair)
     if (repair)
         trianglemesh_repair_on_import(stl);
 
-#if 0
-    m_stats.number_of_facets = stl.stats.number_of_facets;
-    m_stats.min = stl.stats.min;
-    m_stats.max = stl.stats.max;
-    m_stats.size = stl.stats.size;
-    m_stats.volume = stl.stats.volume;
-
-    auto facets_w_1_bad_edge = stl.stats.connected_facets_2_edge - stl.stats.connected_facets_3_edge;
-    auto facets_w_2_bad_edge = stl.stats.connected_facets_1_edge - stl.stats.connected_facets_2_edge;
-    auto facets_w_3_bad_edge = stl.stats.number_of_facets - stl.stats.connected_facets_1_edge;
-    m_stats.open_edges = stl.stats.backwards_edges + facets_w_1_bad_edge + facets_w_2_bad_edge * 2 + facets_w_3_bad_edge * 3;
-
-    m_stats.repaired_errors = { stl.stats.edges_fixed,
-                                stl.stats.degenerate_facets,
-                                stl.stats.facets_removed,
-                                stl.stats.facets_reversed,
-                                stl.stats.backwards_edges };
-
-    m_stats.number_of_parts = stl.stats.number_of_parts;
-#endif
 
     stl_generate_shared_vertices(&stl, this->its);
     fill_initial_stats(this->its, this->m_stats);

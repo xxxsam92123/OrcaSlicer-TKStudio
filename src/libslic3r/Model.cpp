@@ -3591,12 +3591,6 @@ void Model::setExtruderParams(const DynamicPrintConfig& config, int extruders_co
 
         // FIXME: curr_bed_type is now a plate config rather than a global config.
         // Currently bed temp is not used for brim generation, so just comment it for now.
-#if 0
-        if (config.has("curr_bed_type")) {
-            BedType curr_bed_type = config.opt_enum<BedType>("curr_bed_type");
-            bedTemp = config.opt_int(get_bed_temp_key(curr_bed_type), i);
-        }
-#endif
         if (i == 0) extruderParamsMap.insert({ i,{matName, bedTemp, endTemp} });
         extruderParamsMap.insert({ i + 1,{matName, bedTemp, endTemp} });
     }
@@ -4751,15 +4745,3 @@ void check_model_ids_equal(const Model &model1, const Model &model2)
 #endif /* NDEBUG */
 
 }
-
-#if 0
-CEREAL_REGISTER_TYPE(Slic3r::ModelObject)
-CEREAL_REGISTER_TYPE(Slic3r::ModelVolume)
-CEREAL_REGISTER_TYPE(Slic3r::ModelInstance)
-CEREAL_REGISTER_TYPE(Slic3r::Model)
-
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Slic3r::ObjectBase, Slic3r::ModelObject)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Slic3r::ObjectBase, Slic3r::ModelVolume)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Slic3r::ObjectBase, Slic3r::ModelInstance)
-CEREAL_REGISTER_POLYMORPHIC_RELATION(Slic3r::ObjectBase, Slic3r::Model)
-#endif

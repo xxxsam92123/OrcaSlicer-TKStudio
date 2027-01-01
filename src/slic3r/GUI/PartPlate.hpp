@@ -295,9 +295,6 @@ private:
     // void render_label(GLCanvas3D& canvas) const;
     // void render_grabber(const ColorRGBA render_color, bool use_lighting) const;
     // void render_face(float x_size, float y_size) const;
-    // void render_arrows(const ColorRGBA render_color, bool use_lighting) const;
-    // void render_left_arrow(const ColorRGBA render_color, bool use_lighting) const;
-    // void render_right_arrow(const ColorRGBA render_color, bool use_lighting) const;
     void render_icon_texture(GLModel &buffer, GLTexture &texture);
     void set_hover_tooltip(const std::string& tooltip);
     void render_icons(bool bottom, bool only_name = false, int hover_id = -1);

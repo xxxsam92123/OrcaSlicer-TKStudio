@@ -66,20 +66,6 @@ Slic3r::FilamentColorCode* FilamentColorCodeQuery::GetFilaInfo(const wxString& f
 {
     FilamentColorCodes* color_info_map = GetFilaInfoMap(fila_id);
 
-#if 0
-    if (color_info_map && !color_info_map->GetColorCode(colors))
-    {
-        wxString clr_strs;
-        for (const auto& clr : colors.m_colors)
-        {
-            clr_strs += " ";
-            clr_strs += _ColourToString(clr);
-        }
-
-        BOOST_LOG_TRIVIAL(warning) << "FilamentColorCodeQuery::GetFilaInfo: No color code found for " << fila_id << " with color type " << (int)colors.m_color_type << "colors" << clr_strs;
-        color_info_map->Debug(" ");
-    }
-#endif
 
     return color_info_map ? color_info_map->GetColorCode(colors) : nullptr;
 }

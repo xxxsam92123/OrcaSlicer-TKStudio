@@ -101,12 +101,6 @@ std::tuple<Vec2f, Vec2f> compute_principal_components(const Polygons &polys)
     Vec2f  centroid   = centroid_accumulator / area;
     Vec2f  variance   = second_moment_of_area_accumulator / area - centroid.cwiseProduct(centroid);
     double covariance = second_moment_of_area_covariance_accumulator / area - centroid.x() * centroid.y();
-#if 0
-        std::cout << "area : " << area << std::endl;
-        std::cout << "variancex : " << variance.x() << std::endl;
-        std::cout << "variancey : " << variance.y() << std::endl;
-        std::cout << "covariance : " << covariance << std::endl;
-#endif
     if (abs(covariance) < EPSILON) {
         std::tuple<Vec2f, Vec2f> result{Vec2f{variance.x(), 0.0}, Vec2f{0.0, variance.y()}};
         if (variance.y() > variance.x()) {
@@ -129,12 +123,6 @@ std::tuple<Vec2f, Vec2f> compute_principal_components(const Polygons &polys)
     Vec2f  eigenvector_a{(eigenvalue_a - variance.y()) / covariance, 1.0f};
     Vec2f  eigenvector_b{(eigenvalue_b - variance.y()) / covariance, 1.0f};
 
-#if 0
-        std::cout << "eigenvalue_a: " << eigenvalue_a << std::endl;
-        std::cout << "eigenvalue_b: " << eigenvalue_b << std::endl;
-        std::cout << "eigenvectorA: " << eigenvector_a.x() <<  "  " << eigenvector_a.y() << std::endl;
-        std::cout << "eigenvectorB: " << eigenvector_b.x() <<  "  " << eigenvector_b.y() << std::endl;
-#endif
 
     if (eigenvalue_a > eigenvalue_b) {
         return {eigenvector_a, eigenvector_b};

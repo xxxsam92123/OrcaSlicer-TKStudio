@@ -61,14 +61,6 @@ using namespace Slic3r;
 
 bool test_if_solid_surface_filled(const ExPolygon& expolygon, double flow_spacing, double angle = 0, double density = 1.0);
 
-#if 0
-TEST_CASE("Adjusted solid distance", "[Fill]") {
-    int surface_width = 250;
-    int distance = Slic3r::Flow::solid_spacing(surface_width, 47);
-    REQUIRE(distance == Catch::Approx(50));
-    REQUIRE(surface_width % distance == 0);
-}
-#endif
 
 TEST_CASE("Pattern path length", "[Fill]") {
     std::unique_ptr<Slic3r::Fill> filler(Slic3r::Fill::new_from_type("rectilinear"));
@@ -128,15 +120,6 @@ TEST_CASE("Pattern path length", "[Fill]") {
                 filler->angle = float(angle);
                 ExPolygon e(test_square, test_hole);
                 Slic3r::Polylines paths = test(e);
-#if 0
-				{
-					BoundingBox bbox = get_extents(e);
-					SVG svg("c:\\data\\temp\\square_with_holes.svg", bbox);
-					svg.draw(e);
-					svg.draw(paths);
-					svg.Close();
-				}
-#endif
                 REQUIRE((paths.size() >= 1 && paths.size() <= 3));
                 // paths don't cross hole
                 REQUIRE(diff_pl(paths, offset(e, float(SCALED_EPSILON*10))).size() == 0);
@@ -183,24 +166,6 @@ TEST_CASE("Pattern path length", "[Fill]") {
         }
     }
 
-    #if 0   // Disabled temporarily due to precision issues on the Mac VM
-    SECTION("Solid surface fill") {
-        Slic3r::Points points {
-            Point::new_scale(6883102, 9598327.01296997),
-            Point::new_scale(6883102, 20327272.01297),
-            Point::new_scale(3116896, 20327272.01297),
-            Point::new_scale(3116896, 9598327.01296997) 
-        };
-        Slic3r::ExPolygon expolygon(points);
-         
-        REQUIRE(test_if_solid_surface_filled(expolygon, 0.55) == true);
-        for (size_t i = 0; i <= 20; ++i)
-        {
-            expolygon.scale(1.05);
-            REQUIRE(test_if_solid_surface_filled(expolygon, 0.55) == true);
-        }
-    }
-    #endif
 
     SECTION("Solid surface fill") {
         Slic3r::Points points {
@@ -506,17 +471,6 @@ bool test_if_solid_surface_filled(const ExPolygon& expolygon, double flow_spacin
     const double scaled_flow_spacing = std::pow(scale_(flow_spacing), 2);
     uncovered.erase(std::remove_if(uncovered.begin(), uncovered.end(), [scaled_flow_spacing](const ExPolygon& poly) { return poly.area() < scaled_flow_spacing; }), uncovered.end());
 
-#if 0
-	if (! uncovered.empty()) {
-		BoundingBox bbox = get_extents(expolygon.contour);
-		bbox.merge(get_extents(uncovered));
-		bbox.merge(get_extents(grown_paths));
-		SVG svg("c:\\data\\temp\\test_if_solid_surface_filled.svg", bbox);
-		svg.draw(expolygon);
-		svg.draw(uncovered, "red");
-		svg.Close();
-	}
-#endif
 
     return uncovered.empty(); // solid surface is fully filled
 }

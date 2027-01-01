@@ -113,18 +113,7 @@ bool ExPolygon::contains(const Polyline &polyline) const
 
 bool ExPolygon::contains(const Polylines &polylines) const
 {
-    #if 0
-    BoundingBox bbox = get_extents(polylines);
-    bbox.merge(get_extents(*this));
-    SVG svg(debug_out_path("ExPolygon_contains.svg"), bbox);
-    svg.draw(*this);
-    svg.draw_outline(*this);
-    svg.draw(polylines, "blue");
-    #endif
     Polylines pl_out = diff_pl(polylines, *this);
-    #if 0
-    svg.draw(pl_out, "red");
-    #endif
     return pl_out.empty();
 }
 
@@ -182,21 +171,9 @@ bool ExPolygon::overlaps(const ExPolygon &other) const
     if (this->empty() || other.empty())
         return false;
 
-    #if 0
-    BoundingBox bbox = get_extents(other);
-    bbox.merge(get_extents(*this));
-    static int iRun = 0;
-    SVG svg(debug_out_path("ExPolygon_overlaps-%d.svg", iRun ++), bbox);
-    svg.draw(*this);
-    svg.draw_outline(*this);
-    svg.draw_outline(other, "blue");
-    #endif
 
     Polylines pl_out = intersection_pl(to_polylines(other), *this);
 
-    #if 0
-    svg.draw(pl_out, "red");
-    #endif
 
     // See unit test SCENARIO("Clipper diff with polyline", "[Clipper]")
     // for in which case the intersection_pl produces any intersection.

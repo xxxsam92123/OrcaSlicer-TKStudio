@@ -551,10 +551,6 @@ set(SLIC3R_GUI_SOURCES
     GUI/MultiMachineManagerPage.hpp
     GUI/MultiMachinePage.cpp
     GUI/MultiMachinePage.hpp
-    GUI/MultiPrintJob.cpp
-    GUI/MultiPrintJob.hpp
-    GUI/MultiSendMachineModel.cpp
-    GUI/MultiSendMachineModel.hpp
     GUI/MultiTaskManagerPage.cpp
     GUI/MultiTaskManagerPage.hpp
     GUI/NetworkTestDialog.cpp
@@ -670,8 +666,6 @@ set(SLIC3R_GUI_SOURCES
     GUI/SelectMachinePop.hpp
     GUI/SendMultiMachinePage.cpp
     GUI/SendMultiMachinePage.hpp
-    GUI/SendSystemInfoDialog.cpp
-    GUI/SendSystemInfoDialog.hpp
     GUI/SendToPrinter.cpp
     GUI/SendToPrinter.hpp
     GUI/SingleChoiceDialog.cpp

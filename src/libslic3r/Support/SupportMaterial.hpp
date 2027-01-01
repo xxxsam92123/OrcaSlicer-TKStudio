@@ -82,10 +82,6 @@ private:
 	    const coordf_t       gap_extra_below,
 	    const coordf_t       gap_xy) const;
 
-/*
-	void generate_pillars_shape();
-	void clip_with_shape();
-*/
 
 	// Following objects are not owned by SupportMaterial class.
 	const PrintConfig 		*m_print_config;

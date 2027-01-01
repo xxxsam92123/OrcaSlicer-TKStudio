@@ -1234,23 +1234,6 @@ static void s_update_title(const std::shared_ptr<DevNozzleRack> rack, wgtDeviceN
     title_label->SetLabel(title);
 }
 
-#if 0
-static void s_update_readall_btn(const std::shared_ptr<DevNozzleRack> rack, Button* btn)
-{
-    wxString label = _L("Read All");
-    if (rack && rack->HasUnreliableNozzles())
-    {
-        label += "*";
-    }
-
-    if (btn->GetLabel() != label)
-    {
-        btn->SetLabel(label);
-    }
-
-    btn->Enable(rack->CtrlCanReadAll());
-};
-#endif
 
 void wgtDeviceNozzleRackArea::UpdateNozzleItems(const std::unordered_map<int, wgtDeviceNozzleRackNozzleItem*>& nozzle_items,
     std::shared_ptr<DevNozzleRack> nozzle_rack)

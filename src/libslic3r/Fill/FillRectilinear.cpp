@@ -555,11 +555,6 @@ static inline bool intersection_on_prev_next_vertical_line_valid(
     if (it_other.is_low() ? it_other.consumed_vertical_up : vline_other.intersections[iIntersectionOther - 1].consumed_vertical_up)
         // This vertical segment was already consumed.
         return false;
-#if 0
-    if (it_other.vertical_outside() != -1 && it_other.vertical_outside_quality() == SegmentIntersection::LinkQuality::Valid)
-        // Landed inside a vertical run. Stop here.
-        return false;
-#endif
     return true;
 }
 
@@ -1280,10 +1275,6 @@ static void pinch_contours_insert_phony_outer_intersections(std::vector<Segmente
                         if (pinched) {
                             // hi is not connected with its inner contour to lo2.
                             // Insert a phony OUTER_HIGH / OUTER_LOW pair.
-#if 0
-                            static int pinch_idx = 0;
-                            printf("Pinched %d\n", pinch_idx++);
-#endif
                             insert_after.emplace_back(hi - il.intersections.begin());
                         }
                     }

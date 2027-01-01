@@ -251,17 +251,6 @@ private:
         m_eol = true;
     }
 
-    // this function is a destructive inspector: when it returns true it also
-    // resets the flag to false so calling it again wouldn't return true any
-    // more
-    bool IsStartOfNewLine()
-    {
-        if (!m_eol) return false;
-
-        m_eol = false;
-
-        return true;
-    }
 
     bool m_eol;
 };
@@ -269,17 +258,6 @@ private:
 class wxLabelWrapper2 : public wxTextWrapper2
 {
 public:
-    void WrapLabel(wxDC const & dc, wxString const & label, int widthMax)
-    {
-        m_text.clear();
-        Wrap(dc, label, widthMax);
-    }
-
-    void WrapLabel(wxWindow *text, wxString const & label, int widthMax)
-    {
-        m_text.clear();
-        Wrap(text, label, widthMax);
-    }
 
     wxString GetText() const { return m_text; }
 

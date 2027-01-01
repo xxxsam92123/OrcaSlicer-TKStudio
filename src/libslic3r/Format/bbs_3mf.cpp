@@ -7761,19 +7761,6 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     {
         std::string output_buffer;
 
-#if 0
-        auto flush = [this, &output_buffer, &context](bool force = false) {
-            if ((force && ! output_buffer.empty()) || output_buffer.size() >= 65536 * 16) {
-                if (! mz_zip_writer_add_staged_data(&context, output_buffer.data(), output_buffer.size())) {
-                    add_error("Error during writing or compression");
-                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":" << __LINE__ << boost::format(", Error during writing or compression\n");
-                    return false;
-                }
-                output_buffer.clear();
-            }
-            return true;
-        };
-#endif
 
         /*output_buffer += "   <";
         output_buffer += MESH_TAG;

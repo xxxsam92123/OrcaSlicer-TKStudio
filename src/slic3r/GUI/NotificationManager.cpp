@@ -2235,16 +2235,6 @@ void NotificationManager::set_all_slicing_warnings_gray(bool g)
 		}
 	}
 }
-/*
-void NotificationManager::set_slicing_warning_gray(const std::string& text, bool g)
-{
-	for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
-		if (notification->get_type() == NotificationType::SlicingWarning && notification->compare_text(text)) {
-			notification->set_gray(g);
-		}
-	}
-}
-*/
 void NotificationManager::close_slicing_errors_and_warnings()
 {
 	for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {

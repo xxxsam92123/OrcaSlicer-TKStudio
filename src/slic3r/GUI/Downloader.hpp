@@ -88,16 +88,6 @@ private:
     void on_canceled(wxCommandEvent& event);
 
     void set_download_state(int id, DownloadState state);
-    /*
-    bool is_in_state(int id, DownloadState state) const;
-    DownloadState get_download_state(int id) const;
-    bool cancel_download(int id);
-    bool pause_download(int id);
-    bool resume_download(int id);
-    bool delete_download(int id);
-    wxString get_path_of(int id) const;
-    wxString get_folder_path_of(int id) const;
-    */
 };
 
 }

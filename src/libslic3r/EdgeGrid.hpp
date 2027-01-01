@@ -126,17 +126,6 @@ public:
 
 	const std::vector<Contour>& contours() const { return m_contours; }
 
-#if 0
-	// Test, whether the edges inside the grid intersect with the polygons provided.
-	bool intersect(const MultiPoint &polyline, bool closed);
-	bool intersect(const Polygon &polygon) { return intersect(static_cast<const MultiPoint&>(polygon), true); }
-	bool intersect(const Polygons &polygons) { for (size_t i = 0; i < polygons.size(); ++ i) if (intersect(polygons[i])) return true; return false; }
-	bool intersect(const ExPolygon &expoly) { if (intersect(expoly.contour)) return true; for (size_t i = 0; i < expoly.holes.size(); ++ i) if (intersect(expoly.holes[i])) return true; return false; }
-	bool intersect(const ExPolygons &expolygons) { for (size_t i = 0; i < expolygons.size(); ++ i) if (intersect(expolygons[i])) return true; return false; }
-
-	// Test, whether a point is inside a contour.
-	bool inside(const Point &pt);
-#endif
 
 	// Fill in a rough m_signed_distance_field from the edge grid.
 	// The rough SDF is used by signed_distance() for distances outside of the search_radius.
@@ -385,9 +374,6 @@ protected:
 	};
 
 	void create_from_m_contours(coord_t resolution);
-#if 0
-	bool line_cell_intersect(const Point &p1, const Point &p2, const Cell &cell);
-#endif
 	bool cell_inside_or_crossing(int r, int c) const
 	{
 		if (r < 0 || (size_t)r >= m_rows ||
