@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <atomic>
 #include <utility>
+#include <iterator>
 #include <vector>
 #include "libslic3r/Model.hpp"
 
@@ -223,7 +224,9 @@ ObjectExtrusions getAllLayersExtrusionPathsFromObject(PrintObject *obj)
         oe.perimeters.insert(oe.perimeters.end(), std::make_move_iterator(perimeters.begin()), std::make_move_iterator(perimeters.end()));
     }
 
-    for (auto supportLayerPtr : obj->support_layers()) { oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr)); }
+    for (auto supportLayerPtr : obj->support_layers()) {
+        oe.support.push_back(getExtrusionPathsFromSupportLayer(supportLayerPtr));
+    }
 
     return oe;
 }

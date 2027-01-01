@@ -309,7 +309,7 @@ class FilamentsTest:
         self.idle()
         return reply
 
-    def prompt(self, label, reply, answer, offers=("Transfer", "Discard", "Save"), lacks=()):
+    def prompt(self, label, reply, answer, offers=("Transfer", "Discard"), lacks=("Save",)):
         """A call the prompt holds: it replies blocked_by_dialog, the prompt is the only dialog with the buttons it
         offers, the answer closes it and the wait for the call's job is met. Returns the job's result."""
         self.t.equal(f"{label}: the call replies blocked_by_dialog", reply.get("status"), "blocked_by_dialog")
@@ -526,7 +526,7 @@ class FilamentsTest:
         self.start(s, [B])
         dirty = "B | B* | 9 | #111111 | 0"
         after1 = "A | A | 12 | #111111 | 0"
-        no_transfer = {"offers": ("Discard", "Save"), "lacks": ("Transfer",)}
+        no_transfer = {"offers": ("Discard",), "lacks": ("Transfer", "Save")}
 
         def case(row):
             label = f"{s} {row}"

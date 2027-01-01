@@ -124,7 +124,8 @@ std::map<std::string, std::vector<SimpleSettingData>>  SettingsFactory::OBJECT_C
                     {"support_bottom_z_distance", "",22},{"support_top_z_distance", "",23},{"support_base_pattern", "",24},{"support_base_pattern_spacing", "",25},
                     {"support_interface_top_layers", "",26},{"support_interface_bottom_layers", "",27},{"support_interface_spacing", "",28},{"support_bottom_interface_spacing", "",29},
                     {"support_object_xy_distance", "",30}, {"bridge_no_support", "",31},{"max_bridge_length", "",32},{"support_critical_regions_only", "",33},{"support_remove_small_overhang","",34},
-                    {"support_object_first_layer_gap","",35}
+                    {"support_object_first_layer_gap","",35},
+                    {"tree_support_channel_expansion","",36}, {"tree_support_channel_expansion_max","",37}
                     }},
     { L("Speed"), {{"support_speed", "",16}, {"support_interface_speed", "",17},
                    {"support_volumetric_flow", "",16}, {"support_interface_volumetric_flow", "",17}
@@ -141,8 +142,10 @@ std::map<std::string, std::vector<SimpleSettingData>> SettingsFactory::PART_CATE
        {"make_overhang_printable", "", 11},
        {"bridge_density", "", 1},
        {"bridge_pattern", "", 1},
+       {"cantilever_bridge_pattern", "", 1},
        {"bridge_fill_order", "", 1},
        {"bridge_global_fill", "", 1},
+       {"thick_wave_bridges", "", 1},
        {"ironing_expansion", "", 14},
        {"zaa_enabled", "", 1},
        {"zaa_minimize_perimeter_height", "", 2},
@@ -218,12 +221,14 @@ std::map<std::string, std::vector<SimpleSettingData>> SettingsFactory::PART_CATE
        {"overhang_2_4_speed", "", 10},
        {"overhang_3_4_speed", "", 11},
        {"overhang_4_4_speed", "", 12},
+       {"overhang_totally_speed", "", 12},
        {"bridge_speed", "", 13},
        {"bridge_volumetric_flow", "", 13},
        {"gap_infill_speed", "", 14},
        {"gap_infill_volumetric_flow", "", 14},
        {"internal_bridge_speed", "", 15},
-       {"internal_bridge_volumetric_flow", "", 15}}}};
+       {"internal_bridge_volumetric_flow", "", 15},
+       {"wave_bridge_speed", "", 16}}}};
 
 std::vector<std::string> SettingsFactory::get_options(const bool is_part)
 {

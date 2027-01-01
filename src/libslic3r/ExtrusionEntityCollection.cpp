@@ -38,6 +38,7 @@ ExtrusionEntityCollection& ExtrusionEntityCollection::operator=(const ExtrusionE
     this->no_sort                    = other.no_sort;
     this->internal_solid_infill_wall = other.internal_solid_infill_wall;
     this->external_bridge_grid_wall  = other.external_bridge_grid_wall;
+    this->print_before_walls         = other.print_before_walls;
     return *this;
 }
 
@@ -47,6 +48,7 @@ void ExtrusionEntityCollection::swap(ExtrusionEntityCollection &c)
     std::swap(this->no_sort, c.no_sort);
     std::swap(this->internal_solid_infill_wall, c.internal_solid_infill_wall);
     std::swap(this->external_bridge_grid_wall, c.external_bridge_grid_wall);
+    std::swap(this->print_before_walls, c.print_before_walls);
 }
 
 void ExtrusionEntityCollection::clear()

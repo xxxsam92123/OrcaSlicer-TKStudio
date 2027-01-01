@@ -90,7 +90,10 @@ bool trim_allocator_caches()
 {
     // The allocator's per-thread caches hold freed blocks that never go back to the OS. Both the
     // TBB containers and, in a static TBB build, allocations routed to scalable_malloc sit here.
-    bool invoked = scalable_allocation_command(TBBMALLOC_CLEAN_ALL_BUFFERS, nullptr) == TBBMALLOC_OK;
+    // NO_EFFECT means the command was accepted and there were no TBB buffers to clean (the process
+    // may have allocated only through the C runtime): the mechanism ran, nothing was reclaimed.
+    const int result  = scalable_allocation_command(TBBMALLOC_CLEAN_ALL_BUFFERS, nullptr);
+    bool      invoked = result == TBBMALLOC_OK || result == TBBMALLOC_NO_EFFECT;
 
     // Neither call below can touch a live page: both only return free pages of the heap to the OS.
 #if defined(__APPLE__)

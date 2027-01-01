@@ -25,8 +25,13 @@
 #include "libslic3r/UpdateChannel.hpp"
 #include "libslic3r/Utils.hpp"
 
+#include <boost/algorithm/string/predicate.hpp>
+#include <boost/filesystem/directory.hpp>
+#include <boost/filesystem/file_status.hpp>
+#include <boost/filesystem/path.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/system/error_code.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -128,6 +133,16 @@ bool cad_feature_on() { return wxGetApp().is_enable_cad_feature(); }
 // A Store package cannot be updated from here and declares its file associations in its manifest. The channel setting
 // is hidden too, because the Store ships only stable releases.
 bool not_in_store_package() { return !is_running_in_msix(); }
+
+// The environment map choices: disable, then each environment map (env_map_files()) by its file name, stored, and its
+// name without the extension, shown.
+Choices env_map_choices()
+{
+    Choices choices{{SETTING_OPENGL_REALISTIC_ENV_MAP_DISABLED, L("Disabled")}};
+    for (const boost::filesystem::path& file : env_map_files())
+        choices.emplace_back(file.filename().string(), file.stem().string());
+    return choices;
+}
 
 std::vector<Preference> build_table()
 {
@@ -384,7 +399,7 @@ std::vector<Preference> build_table()
     t.number("preview_dim_previous_layers_brightness", L("Dimmed layer brightness"), 0, 99,
              {L("How brightly the dimmed layers are rendered when \"Dim lower layers\" is enabled.\n"
                 "99% is barely darkened, 0% renders them black. Capped at 99% because 100% would be the same as disabling the option.")})
-        .unit = L("%");
+        .unit = "%";
 
     //// BEHAVIOUR > Preset
     t.section(kBehaviour, L("Preset"));
@@ -457,6 +472,16 @@ std::vector<Preference> build_table()
     t.choice("right_mouse_drag_action", L("Right Mouse Drag"), drag_actions,
              {L("Set the action that dragging the right mouse button should perform.")});
 
+    //// CONTROL > Infill rotation template
+    t.section(kControl, L("Infill rotation template"));
+    t.checkbox("decimal_separator_corrector", L("Decimal separator corrector"),
+               {L("Enable decimal separator corrector. Replaces the comma with a mandatory period in number separators. It is used in "
+                  "the infill rotation template to ensure correct input before making a destructive change. To reduce input errors, it "
+                  "is recommended to use a comma + space as a number separator in the list. ")});
+    t.checkbox("keyboard_layout_corrector", L("Keyboard layout corrector"),
+               {L("Enable the keyboard layout corrector. It is used in the infill rotation template to ensure correct input before "
+                  "making a destructive change. This is not required for users who use a keyboard with a Latin layout.")});
+
     //// GRAPHICS > General
     t.section(kGraphics, L("General"));
     t.checkbox(SETTING_OPENGL_PHONG_SMOOTH_NORMALS, L("Smooth normals"),
@@ -483,9 +508,19 @@ std::vector<Preference> build_table()
              {L("Renders cast shadows on the plate, other objects, and each object onto itself in realistic view.\n"
                 "Static: the light stays fixed in the world, so the shadows are only recomputed when the scene changes.\n"
                 "Orbit: the light turns with the camera, recomputing the shadows every frame the camera moves.")});
+    t.choice(SETTING_OPENGL_REALISTIC_ENV_MAP, L("Environment map"), env_map_choices(),
+             {L("Reflects a studio environment on the objects in realistic view, which shows the curvature and finish of their "
+                "surfaces. The environment stays fixed in the scene, so the reflections move as the camera turns.\n"
+                "Requires Phong shading, and looks best with Smooth normals on.\n"
+                "To add your own images, copy them to the env_maps folder inside the configuration folder (Help > Show "
+                "Configuration Folder) and restart OrcaSlicer. Use equirectangular PNG or JPG images, ideally about twice as wide "
+                "as they are high, with the sky at the top and left and right edges that meet.")});
     t.checkbox(SETTING_OPENGL_REALISTIC_GLOSS, L("Glossy toolpaths"),
                {L("Highlights the toolpaths in Preview as glossy plastic in realistic view.\n"
                   "Off, a translucent filament is matte and an opaque one keeps the highlight of the plain view.")});
+    t.checkbox(SETTING_OPENGL_REALISTIC_TEXTURED_BED, L("Textured bed"),
+               {L("Draws the bed in realistic view as a build sheet with a fine grain, lit as the objects are.\n"
+                  "Off, the bed keeps the plain look of the normal view.")});
 
     //// GRAPHICS > Outline
     t.section(kGraphics, L("Outline"));
@@ -883,6 +918,13 @@ void apply_preference(const std::string& key)
                 canvas->request_extra_frame();
             }
         }
+    } else if (key == SETTING_OPENGL_REALISTIC_ENV_MAP) {
+        // Shown at once, also under the open Preferences dialog, whose closing would redraw it only then.
+        if (Plater* plater = wxGetApp().plater())
+            if (GLCanvas3D* canvas = plater->get_current_canvas3D()) {
+                canvas->set_as_dirty();
+                canvas->request_extra_frame();
+            }
     } else if (key == "preview_translucent_filaments") {
         // ORCA: apply the filament translucency change immediately to the currently loaded preview
         if (GLCanvas3D* canvas = preview_canvas()) {
@@ -981,8 +1023,36 @@ const std::vector<std::string>& canvas_preferences()
         SETTING_OPENGL_FXAA_ENABLED,       SETTING_OPENGL_FPS_CAP,           SETTING_OPENGL_SHOW_FPS_OVERLAY,
         SETTING_OPENGL_SHOW_RENDER_TIMINGS, SETTING_OPENGL_SCENE_CACHE,       SETTING_OPENGL_SKIP_IDENTICAL_FRAMES,
         SETTING_OPENGL_REALISTIC_SHADOWS,   SETTING_OPENGL_REALISTIC_GLOSS,   SETTING_OPENGL_OUTLINE_PERSISTENT,
-        SETTING_OPENGL_OUTLINE_COLOR,       SETTING_OPENGL_SELECTION_OUTLINE_COLOR};
+        SETTING_OPENGL_OUTLINE_COLOR,       SETTING_OPENGL_SELECTION_OUTLINE_COLOR, SETTING_OPENGL_REALISTIC_ENV_MAP,
+        SETTING_OPENGL_REALISTIC_TEXTURED_BED};
     return keys;
+}
+
+std::vector<boost::filesystem::path> env_map_files()
+{
+    namespace fs = boost::filesystem;
+    std::vector<fs::path> files;
+    for (const std::string& dir : {resources_dir(), data_dir()}) {
+        std::vector<fs::path>     found;
+        boost::system::error_code ec;
+        for (fs::directory_iterator it(fs::path(dir) / "env_maps", ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string         ext = it->path().extension().string();
+            boost::system::error_code status_ec; // an entry that cannot be read, such as a looping link, is left out
+            if ((boost::iequals(ext, ".png") || boost::iequals(ext, ".jpg") || boost::iequals(ext, ".jpeg")) &&
+                fs::is_regular_file(it->status(status_ec)))
+                found.push_back(it->path());
+        }
+        std::sort(found.begin(), found.end());
+        for (const fs::path& file : found) {
+            const auto same_name = std::find_if(files.begin(), files.end(),
+                                                [&file](const fs::path& other) { return other.filename() == file.filename(); });
+            if (same_name != files.end())
+                *same_name = file;
+            else
+                files.push_back(file);
+        }
+    }
+    return files;
 }
 
 bool mcp_switch_shown()

@@ -230,7 +230,7 @@ void GLGizmoFdmSupports::on_render_input_window(float x, float y, float bottom_l
     // BBS
     wchar_t old_tool = m_current_tool;
 
-    int support_threshold_angle = get_selection_support_threshold_angle();
+    const auto [support_threshold_angle, auto_support] = get_selection_support_threshold_angle();
     // when support painting tool is on, reset highlight threshold angle
     if (m_support_threshold_angle == -1) {
         m_highlight_by_angle_threshold_deg = support_threshold_angle;
@@ -444,7 +444,7 @@ void GLGizmoFdmSupports::on_render_input_window(float x, float y, float bottom_l
     }
     if (ImGui::IsItemHovered()) {
         ImGui::BeginTooltip();
-        if (m_support_threshold_angle != 0) {
+        if (m_support_threshold_angle != 0 && auto_support) {
             wxString str_tooltip = (_L("Auto support threshold angle: ") + std::to_string(m_support_threshold_angle));
             m_imgui->text_colored(ImGuiWrapper::COL_WINDOW_BG, str_tooltip);
         } else {
@@ -523,11 +523,11 @@ void GLGizmoFdmSupports::render_tooltip_button(float x, float y) {
 }
 
 // BBS
-int GLGizmoFdmSupports::get_selection_support_threshold_angle()
+std::pair<int, bool> GLGizmoFdmSupports::get_selection_support_threshold_angle()
 {
     auto sel_info = m_c->selection_info();
     if (sel_info == nullptr)
-        return -1;
+        return {-1, false};
 
     const DynamicPrintConfig& obj_cfg = sel_info->model_object()->config.get();
     const DynamicPrintConfig& glb_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
@@ -535,8 +535,8 @@ int GLGizmoFdmSupports::get_selection_support_threshold_angle()
     SupportType support_type = obj_cfg.option("support_type") ? obj_cfg.opt_enum<SupportType>("support_type") : glb_cfg.opt_enum<SupportType>("support_type");
     int support_threshold_angle = obj_cfg.option("support_threshold_angle") ? obj_cfg.opt_int("support_threshold_angle") : glb_cfg.opt_int("support_threshold_angle");
 
-    bool auto_support = enable_support && is_auto(support_type);
-    return auto_support ? support_threshold_angle : 0;
+    // Manual support types keep the stored threshold angle; it seeds the overhang highlight too.
+    return {enable_support ? support_threshold_angle : 0, enable_support && is_auto(support_type)};
 }
 
 void GLGizmoFdmSupports::select_facets_by_angle(float threshold_deg, bool block)

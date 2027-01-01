@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <cassert>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -48,6 +49,17 @@ public:
     TreeModelVolumes() = default;
     explicit TreeModelVolumes(const PrintObject &print_object, const BuildVolume &build_volume,
         coord_t max_move, coord_t max_move_slow, size_t current_mesh_idx, 
+        // The layer grid the organic generator generated its support layers on: one entry per object
+        // layer (raft layers first), never a Z of its own. The top contact of an overhang is a whole
+        // layer plus, where the gap ends between two layers, one dedicated thin layer printing the
+        // remainder; the gap is measured from the bottom of the object layer that owns the overhang, so
+        // it is exact up to that remainder. No object layer - its print_z, height or material start - is
+        // rewritten for it. The collision volumes have to use the same Zs; `obj_bottom_z` is where the
+        // object's material inside a layer starts, which build_layer_grid() initialises to the layer
+        // bottom and the organic contact does not raise, so the clearance sees every printed layer from
+        // its bottom up.
+        // Null keeps the plain object layer grid.
+        const TreeSupportLayerGrid *layer_grid = nullptr,
 #ifdef SLIC3R_TREESUPPORTS_PROGRESS
         double progress_multiplier, 
         double progress_offset, 
@@ -111,6 +123,35 @@ public:
     // It is expected that the collision area is precalculated for a given layer at least for the radius zero.
     // Used for pushing tree supports away from object during the final Organic optimization step.
     std::optional<std::pair<coord_t, std::reference_wrapper<const Polygons>>> get_collision_lower_bound_area(LayerIndex layer_id, coord_t max_radius) const;
+
+    /*!
+     * \brief The area the material of the grid layers [first_object_layer, last_object_layer] has to avoid.
+     *
+     * Answers the question a support output layer asks, which the G-indexed queries above cannot: its
+     * material sits inside the Z band of those object layers. The raw outlines of the whole band are
+     * offset once, by the clearance the flag selects - the same switch getCollision() takes:
+     *   use_min_xy_distance == true  -> minimum clearance: radius 0, and the current mesh's outlines are
+     *                                   offset by m_current_min_xy_dist (xy_min_distance);
+     *   use_min_xy_distance == false -> the configured clearance: ceilRadius(0, false) is
+     *                                   m_current_min_xy_dist_delta (config.xy_distance minus
+     *                                   xy_min_distance), which with the current mesh's m_current_min_xy_dist
+     *                                   adds up to config.xy_distance. Every other mesh adds its own
+     *                                   support_xy_distance to that same radius.
+     * What differs from getCollision() is only that the whole band's raw outlines are used, with no graded
+     * clearance folded in for the layers above a G layer top. Production passes the organic min_xy_dist
+     * flag (config.xy_distance > config.xy_min_distance), so the clearance is the one the generator itself
+     * keeps - the minimum / overhang clearance (see OrganicSupportSlab.hpp).
+     *
+     * Read only: it reads m_layer_outlines and adds the machine border and the support blockers the same way
+     * calculateCollision() does, but it neither reads nor writes m_collision_cache, and it never calls
+     * getCollision() - a band outside the precalculated range would come back as an empty collision area and
+     * read as "clear".
+     *
+     * \return nullopt when the band cannot be answered (no outlines, band outside the grid). An empty
+     *         polygon set is only ever returned when the band is really clear.
+     */
+    std::optional<Polygons> collision_for_material_slab(LayerIndex first_object_layer,
+        LayerIndex last_object_layer, bool use_min_xy_distance) const;
 
     /*!
      * \brief Provides the areas that have to be avoided by the tree's branches
@@ -211,9 +252,8 @@ private:
     class RadiusLayerPolygonCache {
         // Map from radius to Polygons. Cache of one layer collision regions.
         using LayerData = std::map<coord_t, Polygons>;
-        // Vector of layers, at each layer map of radius to Polygons.
-        // Reference to Polygons returned shall be stable to insertion.
-        using Layers = std::vector<LayerData>;
+        // A deque, because references to the returned Polygons shall be stable to insertion.
+        using Layers = std::deque<LayerData>;
     public:
         RadiusLayerPolygonCache() = default;
         RadiusLayerPolygonCache(RadiusLayerPolygonCache &&rhs) : m_data(std::move(rhs.m_data)) {}
@@ -435,6 +475,21 @@ private:
      * move in consecutive layers if it does not have to avoid the model
      */
     coord_t m_max_move_slow;
+    /*!
+     * \brief The two movement limits above, one entry per layer of the object's layer grid.
+     *
+     * The "can this area still reach the build plate" region is propagated layer by layer by shrinking
+     * the region below by one layer's worth of movement, and the generator grows a branch by the same
+     * amount per layer. A variable layer height makes that amount differ per layer (`maximum_move_distance_at`),
+     * and using the nominal value for the propagation would let the region claim a reachability the
+     * branch cannot follow: on 0.1 mm layers the region grows by the nominal 0.2 mm worth of movement
+     * while the branch may only move half of it, so a branch following the region's edge ends up
+     * completely inside it and is dropped as a lost branch. Filled whenever the group carries a layer
+     * grid - a uniform grid stores the nominal value for every layer, so its propagation is unchanged -
+     * and empty without one, where the scalars above are used for every layer.
+     */
+    std::vector<coord_t> m_max_move_per_layer;
+    std::vector<coord_t> m_max_move_slow_per_layer;
     /*!
      * \brief The smallest maximum resolution for simplify
      */

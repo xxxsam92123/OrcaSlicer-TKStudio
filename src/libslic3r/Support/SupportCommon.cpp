@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <math.h>
@@ -768,7 +769,42 @@ void tree_supports_generate_paths(
             for (int idx_loop = 0; idx_loop < int(expoly.num_contours()); ++idx_loop) {
                 // Open the loop with a seam.
                 const Polygon &loop = expoly.contour_or_hole(idx_loop);
-                Polyline       pl(loop.points);
+                if (loop.points.empty())
+                    continue;
+                Polyline       pl;
+                if (support_params.tree_channel_expansion) {
+                    // The seam is where the loop is cut open and where the anchor corridor starts.
+                    // Clipper2 picks the first vertex of an offset contour from its geometry, so the
+                    // same outline can start on the opposite end of a flat edge from one layer to the
+                    // next. Rotate the loop to a canonical vertex: the vertex furthest along a fixed
+                    // oblique direction. A direction that is not axis aligned keeps the seam on a
+                    // corner that moves continuously while the section outline changes slightly, so
+                    // the anchor corridor stays put from one layer to the next. Ties (a flat edge
+                    // perpendicular to the primary direction, or corners separated by a multiple of
+                    // (217, -1000)) are resolved by a second oblique key perpendicular to the first
+                    // and finally by the vertex coordinates, so the choice never depends on the
+                    // order in which Clipper emits the vertices.
+                    auto better_seam = [](const Point &a, const Point &b) {
+                        const int64_t ax = a.x(), ay = a.y(), bx = b.x(), by = b.y();
+                        const int64_t primary_a = 1000 * ax + 217 * ay;
+                        const int64_t primary_b = 1000 * bx + 217 * by;
+                        if (primary_a != primary_b)
+                            return primary_a > primary_b;
+                        const int64_t secondary_a = 217 * ax - 1000 * ay;
+                        const int64_t secondary_b = 217 * bx - 1000 * by;
+                        if (secondary_a != secondary_b)
+                            return secondary_a > secondary_b;
+                        return ax != bx ? ax > bx : ay > by;
+                    };
+                    size_t seam_idx = 0;
+                    for (size_t i = 1; i < loop.points.size(); ++ i)
+                        if (better_seam(loop.points[i], loop.points[seam_idx]))
+                            seam_idx = i;
+                    pl.points.reserve(loop.points.size() + 1);
+                    for (size_t i = 0; i < loop.points.size(); ++ i)
+                        pl.points.emplace_back(loop.points[(seam_idx + i) % loop.points.size()]);
+                } else
+                    pl.points = loop.points;
                 // Orient all contours CW, because the anchor will be added to the end of polyline while we want to start a loop with the anchor.
                 if (idx_loop == 0)
                     // It is an outer contour.
@@ -1240,23 +1276,26 @@ static std::string dbg_index_to_color(int idx)
 // leading to over extrusion, where they overlap. The over extrusion is better avoided as it often makes the interface layers
 // to stick too firmly to the object.
 //
-// Modulate thickness (increase bottom_z) of extrusions_in_out generated for this_layer
-// if they overlap with overlapping_layers, whose print_z is above this_layer.bottom_z() and below this_layer.print_z.
-static void modulate_extrusion_by_overlapping_layers(
+// Modulate thickness (increase bottom_z) of the extrusions_in_out generated for this_layer if they
+// overlap with overlapping_layers, whose print_z is above this_layer.bottom_z() and below this_layer.print_z.
+//
+// `extrusions_in_out` is one run of ExtrusionPath objects that all carry the same role, width, height and
+// flow: the fragments below are built from the first path's parameters, so a run may never mix them.
+// The caller (modulate_extrusion_entity_list) takes care of splitting the toolpath list into such runs.
+static void modulate_extrusion_path_run(
     // Extrusions generated for this_layer.
     ExtrusionEntitiesPtr                               &extrusions_in_out,
     const SupportGeneratorLayer          &this_layer,
     // Multiple layers overlapping with this_layer, sorted bottom up.
     const SupportGeneratorLayersPtr      &overlapping_layers)
 {
-    size_t n_overlapping_layers = overlapping_layers.size();
-    if (n_overlapping_layers == 0 || extrusions_in_out.empty())
-        // The extrusions do not overlap with any other extrusion.
-        return;
+    const size_t n_overlapping_layers = overlapping_layers.size();
+    assert(n_overlapping_layers > 0 && ! extrusions_in_out.empty());
 
     // Get the initial extrusion parameters.
     ExtrusionPath *extrusion_path_template = dynamic_cast<ExtrusionPath*>(extrusions_in_out.front());
     assert(extrusion_path_template != nullptr);
+
     ExtrusionRole extrusion_role  = extrusion_path_template->role();
     float         extrusion_width = extrusion_path_template->width;
 
@@ -1478,6 +1517,73 @@ static void modulate_extrusion_by_overlapping_layers(
     //FIXME this shall not happen, if the Clipper works as expected and all paths split to fragments could be re-connected.
     for (auto it_fragment = path_fragments.begin(); it_fragment != path_fragments.end(); ++ it_fragment)
         extrusion_entities_append_paths(extrusions_in_out, std::move(it_fragment->polylines), extrusion_role, it_fragment->mm3_per_mm, it_fragment->width, it_fragment->height);
+}
+
+// Apply the overlap thickness/flow modulation to one toolpath list without flattening it.
+//
+// A support layer's toolpath list is not necessarily a flat list of ExtrusionPath: the support material
+// generators wrap the material of a large island into an ExtrusionEntityCollection
+// (tree_supports_generate_paths() for an organic base layer, fill_expolygons_with_sheath_generate_paths()
+// with no_sort for a sheathed one), and plain ExtrusionPath objects are appended next to them. Only paths
+// can be re-fragmented, but skipping the whole list whenever it holds a collection turns the
+// over-extrusion mitigation off exactly where it is needed: the thin contact layer of an exact top gap can
+// end inside another support layer's slab. So dispatch per entity instead:
+//   * a maximal run of consecutive paths with identical extrusion parameters goes through
+//     modulate_extrusion_path_run(), which keeps the path_ends/re-chaining behaviour for that run;
+//   * a collection is recursed into in place, so its entity order, its no_sort flag and its ownership of
+//     the entities stay exactly as generated;
+//   * an entity that is neither a path nor a collection is kept untouched, so the modulation stays off for
+//     that entity only - it carries no extrusion parameters this function could scale.
+static void modulate_extrusion_entity_list(ExtrusionEntitiesPtr &entities,
+    const SupportGeneratorLayer &this_layer, const SupportGeneratorLayersPtr &overlapping_layers)
+{
+    ExtrusionEntitiesPtr modulated;
+    modulated.reserve(entities.size());
+    for (size_t i = 0; i < entities.size();) {
+        ExtrusionEntity *entity = entities[i];
+        if (auto *collection = dynamic_cast<ExtrusionEntityCollection*>(entity); collection != nullptr) {
+            modulate_extrusion_entity_list(collection->entities, this_layer, overlapping_layers);
+            modulated.push_back(entity);
+            ++ i;
+            continue;
+        }
+        if (dynamic_cast<ExtrusionPath*>(entity) == nullptr) {
+            modulated.push_back(entity);
+            ++ i;
+            continue;
+        }
+        // One run the fragmentation below may treat with a single template. Splitting by the extrusion
+        // parameters, not only by "is a path", is what keeps a run from borrowing the flow of a different
+        // role, width or height; a homogeneous list - what the generators produce - stays one run, and the
+        // list is rebuilt in place order, so the entity order does not change either.
+        const auto *first = dynamic_cast<const ExtrusionPath*>(entity);
+        size_t      j     = i + 1;
+        for (; j < entities.size(); ++ j) {
+            const auto *path = dynamic_cast<const ExtrusionPath*>(entities[j]);
+            if (path == nullptr || path->role() != first->role() || path->width != first->width ||
+                path->height != first->height || path->mm3_per_mm != first->mm3_per_mm)
+                break;
+        }
+        // The run owns nothing yet: its entities are still owned by `entities` (or by the collection that
+        // holds them), and modulate_extrusion_path_run() deletes and replaces them inside the run only.
+        ExtrusionEntitiesPtr run(entities.begin() + i, entities.begin() + j);
+        modulate_extrusion_path_run(run, this_layer, overlapping_layers);
+        modulated.insert(modulated.end(), run.begin(), run.end());
+        i = j;
+    }
+    entities.swap(modulated);
+}
+
+void modulate_extrusion_by_overlapping_layers(
+    ExtrusionEntitiesPtr                               &extrusions_in_out,
+    const SupportGeneratorLayer          &this_layer,
+    const SupportGeneratorLayersPtr      &overlapping_layers)
+{
+    if (overlapping_layers.empty() || extrusions_in_out.empty())
+        // The extrusions do not overlap with any other extrusion: the toolpath list is left exactly as
+        // generated, down to the entity pointers.
+        return;
+    modulate_extrusion_entity_list(extrusions_in_out, this_layer, overlapping_layers);
 }
 
 // Support layer that is covered by some form of dense interface.
