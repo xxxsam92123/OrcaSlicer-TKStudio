@@ -151,8 +151,6 @@ set(lisbslic3r_sources
     ExtrusionEntityCollection.hpp
     ExtrusionEntity.cpp
     ExtrusionEntity.hpp
-    ExtrusionSimulator.cpp
-    ExtrusionSimulator.hpp
     FaceDetector.cpp
     FaceDetector.hpp
     Feature/FuzzySkin/FuzzySkin.cpp
@@ -444,8 +442,6 @@ set(lisbslic3r_sources
     Point.hpp
     Polygon.cpp
     Polygon.hpp
-    PolygonTrimmer.cpp
-    PolygonTrimmer.hpp
     Polyline.cpp
     Polyline.hpp
     PortableRandom.hpp

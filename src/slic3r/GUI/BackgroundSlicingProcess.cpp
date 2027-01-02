@@ -138,11 +138,6 @@ std::pair<std::string, std::vector<size_t>> SlicingProcessCompletedEvent::format
 BackgroundSlicingProcess::BackgroundSlicingProcess()
 {
     // BBS: move this logic to part plate
-#if 0
-    boost::filesystem::path temp_path(wxStandardPaths::Get().GetTempDir().utf8_str().data());
-    temp_path /= (boost::format(".%1%.gcode") % get_current_pid()).str();
-	m_temp_output_path = temp_path.string();
-#endif
 }
 
 BackgroundSlicingProcess::~BackgroundSlicingProcess()

@@ -205,29 +205,6 @@ Polylines Polyline::equally_spaced_lines(double distance) const
     return lines;
 }
 
-#if 0
-// This method simplifies all *lines* contained in the supplied area
-template <class T>
-void Polyline::simplify_by_visibility(const T &area)
-{
-    Points &pp = this->points;
-    
-    size_t s = 0;
-    bool did_erase = false;
-    for (size_t i = s+2; i < pp.size(); i = s + 2) {
-        if (area.contains(Line(pp[s], pp[i]))) {
-            pp.erase(pp.begin() + s + 1, pp.begin() + i);
-            did_erase = true;
-        } else {
-            ++s;
-        }
-    }
-    if (did_erase)
-        this->simplify_by_visibility(area);
-}
-template void Polyline::simplify_by_visibility<ExPolygon>(const ExPolygon &area);
-template void Polyline::simplify_by_visibility<ExPolygonCollection>(const ExPolygonCollection &area);
-#endif
 
 void Polyline::split_at(Point &point, Polyline* p1, Polyline* p2) const
 {

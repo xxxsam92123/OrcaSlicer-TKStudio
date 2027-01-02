@@ -97,15 +97,6 @@ double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionFloat
         return extrusion_width("internal_solid_infill_line_width", opt, config, first_printing_extruder);
     }
 
-#if 0
-// This is the logic used for skit / brim, but not for the rest of the 1st layer.
-	if (opt->value == 0. && first_layer) {
-		// The "initial_layer_line_width" was set to zero, try a substitute.
-		opt = config.option<ConfigOptionFloatOrPercent>("inner_wall_line_width");
-		if (opt == nullptr)
-    		throw_on_missing_variable(opt_key, "inner_wall_line_width");
-	}
-#endif
 
 	if (opt->value == 0.) {
 		// The role specific extrusion width value was set to zero, try the role non-specific extrusion width.

@@ -35,12 +35,6 @@
 #include <boost/nowide/fstream.hpp>
 #include "miniz_extension.hpp"
 
-#if 0
-// Enable debugging and assert in this file.
-#define DEBUG
-#define _DEBUG
-#undef NDEBUG
-#endif
 
 #include <assert.h>
 
@@ -1276,16 +1270,6 @@ bool load_amf_archive(const char* path, DynamicPrintConfig* config, ConfigSubsti
         }
     }
 
-#if 0 // forward compatibility
-    // we then loop again the entries to read other files stored in the archive
-    for (mz_uint i = 0; i < num_entries; ++i)
-    {
-        if (mz_zip_reader_file_stat(&archive, i, &stat))
-        {
-            // add code to extract the file
-        }
-    }
-#endif // forward compatibility
 
     close_zip_reader(&archive);
 

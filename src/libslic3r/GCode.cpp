@@ -155,12 +155,6 @@
 
 using namespace std::literals::string_view_literals;
 
-#if 0
-// Enable debugging and asserts, even in the release build.
-#define DEBUG
-#define _DEBUG
-#undef NDEBUG
-#endif
 
 #include <assert.h>
 #include "AABBTreeLines.hpp"
@@ -3522,65 +3516,6 @@ namespace DoExport {
         processor.configure_exclusion_volume_path_check(config);
     }
 
-#if 0
-	static double autospeed_volumetric_limit(const Print &print)
-	{
-	    // get the minimum cross-section used in the print
-	    std::vector<double> mm3_per_mm;
-	    for (auto object : print.objects()) {
-	        for (size_t region_id = 0; region_id < object->num_printing_regions(); ++ region_id) {
-	            const PrintRegion &region = object->printing_region(region_id);
-	            for (auto layer : object->layers()) {
-	                const LayerRegion* layerm = layer->regions()[region_id];
-	                if (region.config().get_abs_value("inner_wall_speed") == 0 ||
-                        // BBS: remove small small_perimeter_speed config, and will absolutely
-                        // remove related code if no other issue in the coming release.
-	                    //region.config().get_abs_value("small_perimeter_speed") == 0 ||
-	                    region.config().outer_wall_speed.value == 0 ||
-	                    region.config().get_abs_value("bridge_speed") == 0)
-	                    mm3_per_mm.push_back(layerm->perimeters.min_mm3_per_mm());
-	                if (region.config().get_abs_value("sparse_infill_speed") == 0 ||
-	                    region.config().get_abs_value("internal_solid_infill_speed") == 0 ||
-	                    region.config().get_abs_value("top_surface_speed") == 0 ||
-                        region.config().get_abs_value("bridge_speed") == 0)
-                    {
-                        // Minimal volumetric flow should not be calculated over ironing extrusions.
-                        // Use following lambda instead of the built-it method.
-                        auto min_mm3_per_mm_no_ironing = [](const ExtrusionEntityCollection& eec) -> double {
-                            double min = std::numeric_limits<double>::max();
-                            for (const ExtrusionEntity* ee : eec.entities)
-                                if (ee->role() != erIroning)
-                                    min = std::min(min, ee->min_mm3_per_mm());
-                            return min;
-                        };
-
-                        mm3_per_mm.push_back(min_mm3_per_mm_no_ironing(layerm->fills));
-                    }
-	            }
-	        }
-	        if (object->config().get_abs_value("support_speed") == 0 ||
-	            object->config().get_abs_value("support_interface_speed") == 0)
-	            for (auto layer : object->support_layers())
-	                mm3_per_mm.push_back(layer->support_fills.min_mm3_per_mm());
-	    }
-	    // filter out 0-width segments
-	    mm3_per_mm.erase(std::remove_if(mm3_per_mm.begin(), mm3_per_mm.end(), [](double v) { return v < 0.000001; }), mm3_per_mm.end());
-	    double volumetric_speed = 0.;
-	    if (! mm3_per_mm.empty()) {
-	        // In order to honor max_print_speed we need to find a target volumetric
-	        // speed that we can use throughout the print. So we define this target
-	        // volumetric speed as the volumetric speed produced by printing the
-	        // smallest cross-section at the maximum speed: any larger cross-section
-	        // will need slower feedrates.
-	        volumetric_speed = *std::min_element(mm3_per_mm.begin(), mm3_per_mm.end()) * print.config().max_print_speed.value;
-	        // limit such volumetric speed with max_volumetric_speed if set
-            //BBS
-	        //if (print.config().max_volumetric_speed.value > 0)
-	        //    volumetric_speed = std::min(volumetric_speed, print.config().max_volumetric_speed.value);
-	    }
-	    return volumetric_speed;
-	}
-#endif
 
     static void init_ooze_prevention(const Print &print, OozePrevention &ooze_prevention)
     {
@@ -3678,20 +3613,6 @@ namespace DoExport {
     }
 }
 
-#if 0
-// Sort the PrintObjects by their increasing Z, likely useful for avoiding colisions on Deltas during sequential prints.
-static inline std::vector<const PrintInstance*> sort_object_instances_by_max_z(const Print &print)
-{
-    std::vector<const PrintObject*> objects(print.objects().begin(), print.objects().end());
-    std::sort(objects.begin(), objects.end(), [](const PrintObject *po1, const PrintObject *po2) { return po1->height() < po2->height(); });
-    std::vector<const PrintInstance*> instances;
-    instances.reserve(objects.size());
-    for (const PrintObject *object : objects)
-        for (size_t i = 0; i < object->instances().size(); ++ i)
-            instances.emplace_back(&object->instances()[i]);
-    return instances;
-}
-#endif
 
 // Produce a vector of PrintInstances in the order of their ModelInstances in the object and instance lists of print.model().
 //BBS: add sort logic for seq-print
@@ -6234,10 +6155,6 @@ void GCode::_print_first_layer_bed_temperature(GCodeOutputStream &file, Print &p
     int  temp_by_gcode     = -1;
     bool temp_set_by_gcode = custom_gcode_sets_temperature(gcode, 140, 190, false, temp_by_gcode);
     // BBS
-#if 0
-    if (temp_set_by_gcode && temp_by_gcode >= 0 && temp_by_gcode < 1000)
-        temp = temp_by_gcode;
-#endif
 
     // Always call m_writer.set_bed_temperature() so it will set the internal "current" state of the bed temp as if
     // the custom start G-code emited these.
@@ -6396,36 +6313,6 @@ namespace ProcessLayer
             else if (gcode_type == CustomGCode::PausePrint)
                 pause_print_msg = custom_gcode->extra;
             //BBS: inserting color gcode is removed
-#if 0
-            // we should add or not colorprint_change in respect to nozzle_diameter count instead of really used extruders count
-            if (color_change || tool_change)
-            {
-                assert(m600_extruder_before_layer >= 0);
-                // Color Change or Tool Change as Color Change.
-                // add tag for processor
-                gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Color_Change) + ",T" + std::to_string(m600_extruder_before_layer) + "," + custom_gcode->color + "\n";
-
-                if (!single_filament_print && m600_extruder_before_layer >= 0 && first_extruder_id != (unsigned)m600_extruder_before_layer
-                    // && !MMU1
-                    ) {
-                    //! FIXME_in_fw show message during print pause
-                    DynamicConfig cfg;
-                    cfg.set_key_value("color_change_extruder", new ConfigOptionInt(m600_extruder_before_layer));
-                    gcode += gcodegen.placeholder_parser_process("machine_pause_gcode", config.machine_pause_gcode, current_extruder_id, &cfg);
-                    gcode += "\n";
-                    gcode += "M117 Change filament for Extruder " + std::to_string(m600_extruder_before_layer) + "\n";
-                }
-                else {
-                    gcode += gcodegen.placeholder_parser_process("color_change_gcode", config.color_change_gcode, current_extruder_id);
-                    gcode += "\n";
-                    //FIXME Tell G-code writer that M600 filled the extruder, thus the G-code writer shall reset the extruder to unretracted state after
-                    // return from M600. Thus the G-code generated by the following line is ignored.
-                    // see GH issue #6362
-                    gcodegen.writer().unretract();
-                }
-            }
-            else {
-#endif
                 if (gcode_type == CustomGCode::PausePrint) // Pause print
                 {
                     // add tag for processor
@@ -6445,9 +6332,6 @@ namespace ProcessLayer
 
                 }
                 gcode += "\n";
-#if 0
-            }
-#endif
         }
 
         return gcode;
@@ -7829,14 +7713,6 @@ LayerResult GCode::process_layer(
                         dontcare_extruder = extruder_id;
                         break;
                     }
-                #if 0
-                    //BBS: not found a suitable extruder in current layer ,dontcare_extruider==first_extruder_id==interface_extruder
-                    if (dontcare_extruder == interface_extruder && (object.config().support_interface_not_for_body && object.config().support_interface_filament.value!=0)) {
-                        // BBS : get a suitable extruder from other layer
-                        auto all_extruders = print.extruders();
-                        dontcare_extruder = get_next_extruder(dontcare_extruder, all_extruders);
-                    }
-                #endif
 
                     if (support_dontcare)
                         support_extruder = dontcare_extruder;
@@ -8930,23 +8806,6 @@ LayerResult GCode::process_layer(
         }
     }
 
-#if 0
-    // Apply spiral vase post-processing if this layer contains suitable geometry
-    // (we must feed all the G-code into the post-processor, including the first
-    // bottom non-spiral layers otherwise it will mess with positions)
-    // we apply spiral vase at this stage because it requires a full layer.
-    // Just a reminder: A spiral vase mode is allowed for a single object per layer, single material print only.
-    if (m_spiral_vase)
-        gcode = m_spiral_vase->process_layer(std::move(gcode));
-
-    // Apply cooling logic; this may alter speeds.
-    if (m_cooling_buffer)
-        gcode = m_cooling_buffer->process_layer(std::move(gcode), layer.id(),
-            // Flush the cooling buffer at each object layer or possibly at the last layer, even if it contains just supports (This should not happen).
-            object_layer || last_layer);
-
-    file.write(gcode);
-#endif
 
     BOOST_LOG_TRIVIAL(trace) << "Exported layer " << layer.id() << " print_z " << print_z <<
     log_memory_info();
@@ -10644,10 +10503,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
         double acceleration;
         if (path_on_first_layer && m_config.initial_layer_acceleration.get_at(nozzle) > 0) {
             acceleration = m_config.initial_layer_acceleration.get_at(nozzle);
-#if 0
-        } else if (this->object_layer_over_raft() && m_config.first_layer_acceleration_over_raft.value > 0) {
-            acceleration = m_config.first_layer_acceleration_over_raft.value;
-#endif
         } else if (bridge_acceleration > 0) {
             acceleration = bridge_acceleration;
         } else if (sparse_infill_acceleration > 0) {

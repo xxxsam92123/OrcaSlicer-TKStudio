@@ -278,7 +278,6 @@ public:
 	void set_all_slicing_errors_gray(bool g);
 	// marks slicing warings as gray
 	void set_all_slicing_warnings_gray(bool g);
-//	void set_slicing_warning_gray(const std::string& text, bool g);
 	// immediately stops showing slicing errors
 	void close_slicing_errors_and_warnings();
 	void close_slicing_error_notification(const std::string& text);

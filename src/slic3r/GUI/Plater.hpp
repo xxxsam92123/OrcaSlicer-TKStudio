@@ -986,10 +986,6 @@ public:
     void sys_color_changed();
 
     // BBS
-#if 0
-    bool init_view_toolbar();
-    void enable_view_toolbar(bool enable);
-#endif
 
     bool init_collapse_toolbar();
 

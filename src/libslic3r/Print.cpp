@@ -2324,11 +2324,6 @@ StringObjectException Print::validate_wipe_tower_layering() const
         if (slicing_params.raft_layers() != slicing_params0.raft_layers())
             return {L("A prime tower requires that all objects are printed over the same number of raft layers."), object, "raft_layers"};
         // BBS: support gap can be multiple of object layer height, remove _L()
-#if 0
-        if (slicing_params0.gap_object_support != slicing_params.gap_object_support ||
-            slicing_params0.gap_support_object != slicing_params.gap_support_object)
-            return {L("The prime tower is only supported for multiple objects if they are printed with the same support_top_z_distance."), object};
-#endif
         if (!equal_layering(slicing_params, slicing_params0))
             return  { L("A prime tower requires that all objects are sliced with the same layer height."), object };
         if (has_custom_layering) {
@@ -3018,31 +3013,6 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                 return {L("Ooze prevention is only supported with the wipe tower when 'single_extruder_multi_material' is off.")};
         }
 
-#if 0
-        if (m_config.gcode_flavor != gcfRepRapSprinter && m_config.gcode_flavor != gcfRepRapFirmware &&
-            m_config.gcode_flavor != gcfRepetier && m_config.gcode_flavor != gcfMarlinLegacy && m_config.gcode_flavor != gcfMarlinFirmware)
-            return { L("The prime tower is currently only supported for the Marlin, RepRap/Sprinter, RepRapFirmware and Repetier G-code flavors.")};
-
-        if ((m_config.print_sequence == PrintSequence::ByObject) && extruders.size() > 1)
-            return { L("A prime tower is not supported in \u201cBy object\u201d print."), nullptr, "enable_prime_tower" };
-
-        // BBS: When prime tower is on, object layer and support layer must be aligned. So support gap should be multiple of object layer height.
-        for (size_t i = 0; i < m_objects.size(); i++) {
-            const PrintObject* object = m_objects[i];
-            const SlicingParameters& slicing_params = object->slicing_parameters();
-            if (object->config().adaptive_layer_height) {
-                return  { L("A prime tower is not supported when adaptive layer height is on. It requires that all objects have the same layer height."), object, "adaptive_layer_height" };
-            }
-
-            if (!object->config().enable_support)
-                continue;
-
-            double gap_layers = slicing_params.gap_object_support / slicing_params.layer_height;
-            if (gap_layers - (int)gap_layers > EPSILON) {
-                return {L("A prime tower requires any \u201csupport gap\u201d to be a multiple of layer height."), object};
-            }
-        }
-#endif
 
         // Orca: the objects only have to share their layers when the tower is printed. When that depends on
         // the support slicing generates, _make_wipe_tower() checks it once the tool changes are known.
@@ -3062,14 +3032,6 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 		}
 
         // BBS: remove L()
-#if 0
-        // We currently allow one to assign extruders with a higher index than the number
-        // of physical extruders the machine is equipped with, as the Printer::apply() clamps them.
-        unsigned int total_extruders_count = m_config.nozzle_diameter.size();
-        for (const auto& extruder_idx : extruders)
-            if ( extruder_idx >= total_extruders_count )
-                return {L("One or more object were assigned an extruder that the printer does not have.")};
-#endif
 
         auto validate_extrusion_width = [min_nozzle_diameter, max_nozzle_diameter](const ConfigBase &config, const char *opt_key, double layer_height, std::string &err_msg) -> bool {
             double extrusion_width_min = config.get_abs_value(opt_key, min_nozzle_diameter);
@@ -3088,23 +3050,8 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         for (PrintObject *object : m_objects) {
             if (object->has_support_material()) {
                 // BBS: remove useless logics and L()
-#if 0
-				if ((object->config().support_filament == 0 || object->config().support_interface_filament == 0) && max_nozzle_diameter - min_nozzle_diameter > EPSILON) {
-                    // The object has some form of support and either support_filament or support_interface_filament
-                    // will be printed with the current tool without a forced tool change. Play safe, assert that all object nozzles
-                    // are of the same diameter.
-                    return {L("Printing with multiple extruders of differing nozzle diameters. "
-                           "If support is to be printed with the current filament (support_filament == 0 or support_interface_filament == 0), "
-                           "all nozzles have to be of the same diameter."), object, "support_filament"};
-                }
-#endif
 
                 // BBS
-#if 0
-                if (this->has_wipe_tower() && object->config().independent_support_layer_height) {
-                    return {L("A prime tower requires that support has the same layer height as the object."), object, "support_filament"};
-                }
-#endif
 
                 // Prusa: Fixing crashes with invalid tip diameter or branch diameter
                 // https://github.com/prusa3d/PrusaSlicer/commit/96b3ae85013ac363cd1c3e98ec6b7938aeacf46d
@@ -3513,62 +3460,6 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
     return {};
 }
 
-#if 0
-// the bounding box of objects placed in copies position
-// (without taking skirt/brim/support material into account)
-BoundingBox Print::bounding_box() const
-{
-    BoundingBox bb;
-    for (const PrintObject *object : m_objects)
-        for (const PrintInstance &instance : object->instances()) {
-        	BoundingBox bb2(object->bounding_box());
-        	bb.merge(bb2.min + instance.shift);
-        	bb.merge(bb2.max + instance.shift);
-        }
-    return bb;
-}
-
-// the total bounding box of extrusions, including skirt/brim/support material
-// this methods needs to be called even when no steps were processed, so it should
-// only use configuration values
-BoundingBox Print::total_bounding_box() const
-{
-    // get objects bounding box
-    BoundingBox bb = this->bounding_box();
-
-    // we need to offset the objects bounding box by at least half the perimeters extrusion width
-    Flow perimeter_flow = m_objects.front()->get_layer(0)->get_region(0)->flow(frPerimeter);
-    double extra = perimeter_flow.width/2;
-
-    // consider support material
-    if (this->has_support_material()) {
-        extra = std::max(extra, SUPPORT_MATERIAL_MARGIN);
-    }
-
-    // consider brim and skirt
-    if (m_config.brim_width.value > 0) {
-        Flow brim_flow = this->brim_flow();
-        extra = std::max(extra, m_config.brim_width.value + brim_flow.width/2);
-    }
-    if (this->has_skirt()) {
-        int skirts = m_config.skirt_loops.value;
-        if (skirts == 0 && this->has_infinite_skirt()) skirts = 1;
-        Flow skirt_flow = this->skirt_flow();
-        extra = std::max(
-            extra,
-            m_config.brim_width.value
-                + m_config.skirt_distance.value
-                + skirts * skirt_flow.spacing()
-                + skirt_flow.width/2
-        );
-    }
-
-    if (extra > 0)
-        bb.offset(scale_(extra));
-
-    return bb;
-}
-#endif
 
 double Print::skirt_first_layer_height() const
 {

@@ -509,26 +509,6 @@ void OtherInstanceMessageHandler::init_windows_properties(MainFrame* main_frame,
 	//BOOST_LOG_TRIVIAL(debug) << "window properties initialized " << instance_hash << " (" << minor_hash << " & "<< major_hash;
 }
 
-#if 0
-
-void OtherInstanceMessageHandler::print_window_info(HWND hwnd)
-{
-	std::wstring instance_hash = boost::nowide::widen(wxGetApp().get_instance_hash_string());
-	TCHAR 		 wndText[1000];
-	TCHAR 		 className[1000];
-	GetClassName(hwnd, className, 1000);
-	GetWindowText(hwnd, wndText, 1000);
-	std::wstring classNameString(className);
-	std::wstring wndTextString(wndText);
-	HANDLE       handle = GetProp(hwnd, L"Instance_Hash_Minor");
-	size_t       result = PtrToUint(handle);
-	handle = GetProp(hwnd, L"Instance_Hash_Major");
-	size_t       r2 = PtrToUint(handle);
-	r2 = (r2 << 32);
-	result += r2;
-	BOOST_LOG_TRIVIAL(info) << "window info: " << result;
-}
-#endif //0
 #endif  //WIN32
 namespace MessageHandlerInternal
 {

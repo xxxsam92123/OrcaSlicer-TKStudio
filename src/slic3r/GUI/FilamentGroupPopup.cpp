@@ -158,11 +158,6 @@ FilamentGroupPopup::FilamentGroupPopup(wxWindow *parent) : PopupWindow(parent, w
         button_desps[idx]->SetForegroundColour(LabelEnableColor);
         button_desps[idx]->SetFont(Label::Body_14);
 
-#if 0
-        global_mode_tags[idx] = new wxBitmapButton(this, wxID_ANY, global_tag_bmp, wxDefaultPosition, wxDefaultSize, wxNO_BORDER);
-        global_mode_tags[idx]->SetBackgroundColour(BackGroundColor);
-        global_mode_tags[idx]->SetToolTip(_L("Global settings"));
-#endif
         button_sizer->Add(radio_btns[idx], 0, wxALIGN_CENTER);
         button_sizer->AddSpacer(ratio_spacing);
         button_sizer->Add(button_labels[idx], 0, wxALIGN_CENTER);
@@ -372,12 +367,6 @@ void FilamentGroupPopup::OnRadioBtn(int idx)
 void FilamentGroupPopup::UpdateButtonStatus(int hover_idx)
 {
     for (int i = 0; i < ButtonType::btCount; ++i) {
-#if 0  // do not display global mode tag
-        if (mode_list.at(i) == global_mode)
-            global_mode_tags[i]->Show();
-        else
-            global_mode_tags[i]->Hide();
-#endif
         if (ButtonType::btForMatch == i && !m_connected) {
             button_labels[i]->SetFont(Label::Body_14);
             continue;

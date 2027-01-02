@@ -103,9 +103,6 @@ private:
 
     bool m_show_after_message;
 
-#if 0
-    bool version_check(const boost::optional<std::string>& version_text) const;
-#endif
 };
 
 class PrusaConnect : public PrusaLink

@@ -1459,17 +1459,6 @@ bool UnsavedChangesDialog::save(PresetCollection* dependent_presets, bool show_s
 }
 
 // BBS
-#if 0
-static size_t get_id_from_opt_key(std::string opt_key)
-{
-    int pos = opt_key.find("#");
-    if (pos > 0) {
-        boost::erase_head(opt_key, pos + 1);
-        return static_cast<size_t>(atoi(opt_key.c_str()));
-    }
-    return 0;
-}
-#endif
 
 void UnsavedChangesDialog::update(Preset::Type type, PresetCollection* dependent_presets, const std::string& new_selected_preset, const wxString& header)
 {

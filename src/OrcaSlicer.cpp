@@ -5396,31 +5396,6 @@ int CLI::run(int argc, char **argv)
             //             if (m_actions.empty())
             //                 m_actions.push_back("export_stl");
         }
-#if 0
-        else if (opt_key == "cut_grid") {
-            std::vector<Model> new_models;
-            for (auto &model : m_models) {
-                TriangleMesh mesh = model.mesh();
-                mesh.repair();
-
-                std::vector<TriangleMesh> meshes = mesh.cut_by_grid(m_config.option<ConfigOptionPoint>("cut_grid")->value);
-                size_t i = 0;
-                for (TriangleMesh* m : meshes) {
-                    Model out;
-                    auto o = out.add_object();
-                    o->add_volume(*m);
-                    o->input_file += "_" + std::to_string(i++);
-                    delete m;
-                }
-            }
-
-            // TODO: copy less stuff around using pointers
-            m_models = new_models;
-
-            if (m_actions.empty())
-                m_actions.push_back("export_stl");
-        }
-#endif
         else if (opt_key == "split") {
             for (Model &model : m_models) {
                 size_t num_objects = model.objects.size();

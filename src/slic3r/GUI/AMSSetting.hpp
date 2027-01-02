@@ -138,25 +138,6 @@ private:
 };
 
 // Orca: the firmware AMS-reorder ("Arrange AMS Order") panel is intentionally not shipped.
-#if 0
-class AMSSettingArrangeAMSOrder : public wxPanel
-{
-public:
-    AMSSettingArrangeAMSOrder(wxWindow* parent);
-
-public:
-    void Update(const MachineObject* obj);
-    void Rescale() { m_btn_rearrange->msw_rescale(); Layout(); };
-
-private:
-    void CreateGui();
-    void OnBtnRearrangeClicked(wxCommandEvent& event);
-
-private:
-    std::weak_ptr<DevAmsSystemFirmwareSwitch> m_ams_firmware_switch;
-    ScalableButton* m_btn_rearrange;
-};
-#endif
 
 }} // namespace Slic3r::GUI
 

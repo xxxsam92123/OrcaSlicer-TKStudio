@@ -70,42 +70,5 @@ private:
     std::string m_upgrade_module;
 };
 
-#if 0 /*TODO*/
-class DevUpgradeGetVersionInfo
-{
-public:
-    DevUpgradeGetVersionInfo(MachineObject* obj) : m_owner(obj) {} ;
-
-public:
-    bool IsEmpty() const { m_module_version_map.empty();}
-
-    DevFirmwareVersionInfo GetAirPumpVersionInfo() const { return m_air_pump_version_info; }
-    DevFirmwareVersionInfo GetLaserVersionInfo() const { return m_laser_version_info; }
-    DevFirmwareVersionInfo GetCuttingModuleVersionInfo() const { return m_cutting_module_version_info; }
-    DevFirmwareVersionInfo GetExtinguishVersionInfo() const { return m_extinguish_version_info; }
-    DevFirmwareVersionInfo GetRotaryVersionInfo() const { return m_rotary_version_info; }
-    std::map<std::string, DevFirmwareVersionInfo> GetModuleVersionInfoMap() const { return m_module_version_map; }
-
-public:
-    int CtrlGetVersion(bool with_retry = true);
-
-    void ParseGetVersion(const nlohmann::json &print_jj);
-
-private:
-    MachineObject *m_owner;
-
-    // some version info
-    DevFirmwareVersionInfo                        m_air_pump_version_info;
-    DevFirmwareVersionInfo                        m_laser_version_info;
-    DevFirmwareVersionInfo                        m_cutting_module_version_info;
-    DevFirmwareVersionInfo                        m_extinguish_version_info;
-    DevFirmwareVersionInfo                        m_rotary_version_info;
-    std::map<std::string, DevFirmwareVersionInfo> m_module_version_map;
-
-    // ctrl retry
-    int m_retry_count = 0;
-    int m_max_retry   = 3;
-};
-#endif
 
 } // namespace Slic3r

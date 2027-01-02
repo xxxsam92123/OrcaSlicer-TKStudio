@@ -553,64 +553,6 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
 
     // BBS
     int filament_cnt = wxGetApp().preset_bundle->filament_presets.size();
-#if 0
-    bool has_wipe_tower = filament_cnt > 1 && config->opt_bool("enable_prime_tower");
-    if (has_wipe_tower && (config->opt_bool("adaptive_layer_height") || config->opt_bool("independent_support_layer_height"))) {
-        wxString msg_text;
-        if (config->opt_bool("adaptive_layer_height") && config->opt_bool("independent_support_layer_height")) {
-            msg_text = _(L("Prime tower does not work when Adaptive Layer Height or Independent Support Layer Height is on.\n"
-                "Which do you want to keep?\n"
-                "YES - Keep Prime Tower\n"
-                "NO  - Keep Adaptive Layer Height and Independent Support Layer Height"));
-        }
-        else if (config->opt_bool("adaptive_layer_height")) {
-            msg_text = _(L("Prime tower does not work when Adaptive Layer Height is on.\n"
-                "Which do you want to keep?\n"
-                "YES - Keep Prime Tower\n"
-                "NO  - Keep Adaptive Layer Height"));
-        }
-        else {
-            msg_text = _(L("Prime tower does not work when Independent Support Layer Height is on.\n"
-                "Which do you want to keep?\n"
-                "YES - Keep Prime Tower\n"
-                "NO  - Keep Independent Support Layer Height"));
-        }
-
-        MessageDialog dialog(m_msg_dlg_parent, msg_text, "", wxICON_WARNING | wxYES | wxNO);
-        is_msg_dlg_already_exist = true;
-        auto answer = dialog.ShowModal();
-
-        DynamicPrintConfig new_conf = *config;
-        if (answer == wxID_YES) {
-            if (config->opt_bool("adaptive_layer_height"))
-                 new_conf.set_key_value("adaptive_layer_height", new ConfigOptionBool(false));
-
-            if (config->opt_bool("independent_support_layer_height"))
-                new_conf.set_key_value("independent_support_layer_height", new ConfigOptionBool(false));
-        }
-        else
-            new_conf.set_key_value("enable_prime_tower", new ConfigOptionBool(false));
-
-        apply(config, &new_conf);
-        is_msg_dlg_already_exist = false;
-    }
-
-    // BBS
-    if (has_wipe_tower && config->opt_bool("enable_support") && !config->opt_bool("independent_support_layer_height")) {
-        double top_gap_raw = config->opt_float("support_top_z_distance");
-        //double bottom_gap_raw = config->opt_float("support_bottom_z_distance");
-        double top_gap = std::round(top_gap_raw / layer_height) * layer_height;
-        //double bottom_gap = std::round(bottom_gap_raw / layer_height) * layer_height;
-        if (top_gap != top_gap_raw /* || bottom_gap != bottom_gap_raw*/) {
-            DynamicPrintConfig new_conf = *config;
-            new_conf.set_key_value("support_top_z_distance", new ConfigOptionFloat(top_gap));
-            //new_conf.set_key_value("support_bottom_z_distance", new ConfigOptionFloat(bottom_gap));
-            apply(config, &new_conf);
-
-            //wxMessageBox(_L("Support top/bottom Z distance is automatically changed to multiple of layer height."));
-        }
-    }
-#endif
 
     // BBL printers do not support cone wipe tower
     if (config->opt_bool("enable_prime_tower") && is_BBL_Printer) {

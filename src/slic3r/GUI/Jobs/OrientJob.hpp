@@ -48,21 +48,6 @@ public:
     explicit OrientJob(std::optional<std::vector<int>> objects = std::nullopt);
     
     void finalize(bool canceled, std::exception_ptr &e) override;
-#if 0
-    static
-    orientation::OrientMesh get_orient_mesh(ModelObject* obj, const Plater* plater)
-    {
-        using OrientMesh = orientation::OrientMesh;
-        OrientMesh om;
-        om.name = obj->name;
-        om.mesh = obj->mesh(); // don't know the difference to obj->raw_mesh(). Both seem OK
-        om.setter = [obj, plater](const OrientMesh& p) {
-            obj->rotate(p.angle, p.axis);
-            obj->ensure_on_bed();
-        };
-        return om;
-    }
-#endif
     static orientation::OrientMesh get_orient_mesh(ModelInstance* instance);
 };
 

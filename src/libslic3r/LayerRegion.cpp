@@ -1266,12 +1266,6 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
         }
     }
 
-#if 0
-    {
-        static int iRun = 0;
-        bridges.export_to_svg(debug_out_path("bridges-before-grouping-%d.svg", iRun ++), true);
-    }
-#endif
 
     if (bridges.empty())
     {
@@ -1437,12 +1431,6 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
 			BOOST_LOG_TRIVIAL(trace) << "Processing external surface, detecting bridges - done";
 		}
 
-    #if 0
-        {
-            static int iRun = 0;
-            bridges.export_to_svg(debug_out_path("bridges-after-grouping-%d.svg", iRun ++), true);
-        }
-    #endif
     }
 
     Surfaces new_surfaces;

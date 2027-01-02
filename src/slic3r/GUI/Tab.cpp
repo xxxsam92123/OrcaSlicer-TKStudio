@@ -10525,16 +10525,6 @@ void Page::update_visibility(ConfigOptionMode mode, bool update_contolls_visibil
 
 void Page::activate(ConfigOptionMode mode, std::function<void()> throw_if_canceled)
 {
-#if 0 // BBS: page title
-    if (m_page_title == NULL) {
-        m_page_title = new Label(Label::Head_18, _(m_title), m_parent);
-        m_vsizer->AddSpacer(30);
-        m_vsizer->Add(m_page_title, 0, wxALIGN_CENTER);
-        m_vsizer->AddSpacer(20);
-    }
-#else
-    //m_vsizer->AddSpacer(10);
-#endif
     for (size_t i = 0; i < m_optgroups.size(); ++i) {
         activate_group(i, mode, throw_if_canceled);
         throw_if_canceled();

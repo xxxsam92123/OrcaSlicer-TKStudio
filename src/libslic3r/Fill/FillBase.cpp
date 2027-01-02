@@ -1292,16 +1292,6 @@ void mark_boundary_segments_touching_infill(
                     //FIXME verify the sequence between prev and next?
 #ifdef INFILL_DEBUG_OUTPUT
 					{
-#if 0
-                        static size_t iRun = 0;
-						ExPolygon expoly(Polygon(*grid.contours().front()));
-						for (size_t i = 1; i < grid.contours().size(); ++i)
-							expoly.holes.emplace_back(Polygon(*grid.contours()[i]));
-						SVG svg(debug_out_path("%s-%d.svg", "FillBase-mark_boundary_segments_touching_infill", iRun ++).c_str(), get_extents(expoly));
-						svg.draw(expoly, "green");
-						svg.draw(Line(segment.first, segment.second), "red");
-						svg.draw(Line(this->infill_pt1->cast<coord_t>(), this->infill_pt2->cast<coord_t>()), "magenta");
-#endif
                     }
 #endif // INFILL_DEBUG_OUTPUT
 				}
@@ -1713,13 +1703,6 @@ BoundaryInfillGraph create_boundary_infill_graph(const Polylines &infill_ordered
         }
 
         assert(out.boundary.size() == boundary_src.size());
-#if 0
-        // Adaptive Cubic Infill produces infill lines, which not always end at the outer boundary.
-        assert(std::all_of(out.map_infill_end_point_to_boundary.begin(), out.map_infill_end_point_to_boundary.end(),
-            [&out.boundary](const ContourIntersectionPoint &contour_point) {
-                return contour_point.contour_idx < out.boundary.size() && contour_point.point_idx < out.boundary[contour_point.contour_idx].size();
-            }));
-#endif
 
         // Mark the points and segments of split out.boundary as consumed if they are very close to some of the infill line.
         {
@@ -1762,10 +1745,6 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
     const double anchor_length     = scale_(params.anchor_length);
     const double anchor_length_max = scale_(params.anchor_length_max);
 
-#if 0
-    append(polylines_out, infill_ordered);
-    return;
-#endif
 
     BoundaryInfillGraph graph = create_boundary_infill_graph(infill_ordered, boundary_src, bbox, spacing);
 
@@ -1790,80 +1769,6 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
     // Two ends whose anchors would meet are joined instead, with about as much wall.
     const double join_length = anchor_length > SCALED_EPSILON ? std::max(anchor_length_max, 2. * (anchor_length + line_half_width)) : anchor_length_max;
 
-#if 0
-    // Connection from end of one infill line to the start of another infill line.
-    //const double length_max = scale_(spacing);
-//  const auto length_max = double(scale_((2. / params.density) * spacing));
-    const auto length_max = double(scale_((1000. / params.density) * spacing));
-    struct ConnectionCost {
-        ConnectionCost(size_t idx_first, double cost, bool reversed) : idx_first(idx_first), cost(cost), reversed(reversed) {}
-        size_t  idx_first;
-        double  cost;
-        bool    reversed;
-    };
-    std::vector<ConnectionCost> connections_sorted;
-    connections_sorted.reserve(infill_ordered.size() * 2 - 2);
-    for (size_t idx_chain = 1; idx_chain < infill_ordered.size(); ++ idx_chain) {
-        const ContourIntersectionPoint      *cp1            = &graph.map_infill_end_point_to_boundary[(idx_chain - 1) * 2 + 1];
-        const ContourIntersectionPoint      *cp2            = &graph.map_infill_end_point_to_boundary[idx_chain * 2];
-        if (cp1->contour_idx != boundary_idx_unconnected && cp1->contour_idx == cp2->contour_idx) {
-            // End points on the same contour. Try to connect them.
-            std::pair<double, double> len = path_lengths_along_contour(cp1, cp2, graph.boundary_params[cp1->contour_idx].back());
-            if (len.first < length_max)
-                connections_sorted.emplace_back(idx_chain - 1, len.first, false);
-            if (len.second < length_max)
-                connections_sorted.emplace_back(idx_chain - 1, len.second, true);
-        }
-    }
-    std::sort(connections_sorted.begin(), connections_sorted.end(), [](const ConnectionCost& l, const ConnectionCost& r) { return l.cost < r.cost; });
-
-    for (ConnectionCost &connection_cost : connections_sorted) {
-		ContourIntersectionPoint *cp1    = &graph.map_infill_end_point_to_boundary[connection_cost.idx_first * 2 + 1];
-		ContourIntersectionPoint *cp2    = &graph.map_infill_end_point_to_boundary[(connection_cost.idx_first + 1) * 2];
-        assert(cp1 != cp2);
-        assert(cp1->contour_idx == cp2->contour_idx && cp1->contour_idx != boundary_idx_unconnected);
-        if (cp1->consumed || cp2->consumed)
-            continue;
-        const double              length = connection_cost.cost;
-        bool                      could_connect;
-        {
-            // cp1, cp2 sorted CCW.
-            ContourIntersectionPoint *cp_low  = connection_cost.reversed ? cp2 : cp1;
-            ContourIntersectionPoint *cp_high = connection_cost.reversed ? cp1 : cp2;
-            assert(std::abs(length - closed_contour_distance_ccw(cp_low->param, cp_high->param, graph.boundary_params[cp1->contour_idx].back())) < SCALED_EPSILON);
-            could_connect = ! cp_low->next_trimmed && ! cp_high->prev_trimmed;
-            if (could_connect && cp_low->next_on_contour != cp_high) {
-                // Other end of cp1, may or may not be on the same contour as cp1.
-                const ContourIntersectionPoint *cp1prev = cp1 - 1;
-                // Other end of cp2, may or may not be on the same contour as cp2.
-                const ContourIntersectionPoint *cp2next = cp2 + 1;
-                for (auto *cp = cp_low->next_on_contour; cp != cp_high; cp = cp->next_on_contour)
-                    if (cp->consumed || cp == cp1prev || cp == cp2next || cp->prev_trimmed || cp->next_trimmed) {
-                        could_connect = false;
-                        break;
-                    }
-            }
-        }
-        // Indices of the polylines to be connected by a perimeter segment.
-        size_t idx_first  = connection_cost.idx_first;
-        size_t idx_second = idx_first + 1;
-        idx_first = get_and_update_merged_with(idx_first);
-        assert(idx_first < idx_second);
-        assert(idx_second == merged_with[idx_second]);
-        if (could_connect && length < anchor_length_max) {
-            // Take the complete contour.
-            // Connect the two polygons using the boundary contour.
-            take(infill_ordered[idx_first], infill_ordered[idx_second], graph.boundary[cp1->contour_idx], cp1, cp2, connection_cost.reversed);
-            // Mark the second polygon as merged with the first one.
-            merged_with[idx_second] = merged_with[idx_first];
-            infill_ordered[idx_second].points.clear();
-        } else {
-            // Try to connect cp1 resp. cp2 with a piece of perimeter line.
-            take_limited(infill_ordered[idx_first],  graph.boundary[cp1->contour_idx], graph.boundary_params[cp1->contour_idx], cp1, cp2, connection_cost.reversed, anchor_length, line_half_width);
-            take_limited(infill_ordered[idx_second], graph.boundary[cp1->contour_idx], graph.boundary_params[cp1->contour_idx], cp2, cp1, ! connection_cost.reversed, anchor_length, line_half_width);
-        }
-	}
-#endif
 
     // Line ends not yet joined to another line along the contour.
     std::vector<char> open_end(graph.map_infill_end_point_to_boundary.size(), 1);

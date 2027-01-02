@@ -35,36 +35,6 @@
 namespace Slic3r {
 namespace sla {
 
-/*float SupportPointGenerator::approximate_geodesic_distance(const Vec3d& p1, const Vec3d& p2, Vec3d& n1, Vec3d& n2)
-{
-    n1.normalize();
-    n2.normalize();
-
-    Vec3d v = (p2-p1);
-    v.normalize();
-
-    float c1 = n1.dot(v);
-    float c2 = n2.dot(v);
-    float result = pow(p1(0)-p2(0), 2) + pow(p1(1)-p2(1), 2) + pow(p1(2)-p2(2), 2);
-    // Check for division by zero:
-    if(fabs(c1 - c2) > 0.0001)
-        result *= (asin(c1) - asin(c2)) / (c1 - c2);
-    return result;
-}
-
-
-float SupportPointGenerator::get_required_density(float angle) const
-{
-    // calculation would be density_0 * cos(angle). To provide one more degree of freedom, we will scale the angle
-    // to get the user-set density for 45 deg. So it ends up as density_0 * cos(K * angle).
-    float K = 4.f * float(acos(m_config.density_at_45/m_config.density_at_horizontal) / M_PI);
-    return std::max(0.f, float(m_config.density_at_horizontal * cos(K*angle)));
-}
-
-float SupportPointGenerator::distance_limit(float angle) const
-{
-    return 1./(2.4*get_required_density(angle));
-}*/
 
 SupportPointGenerator::SupportPointGenerator(
         const sla::IndexedMesh &emesh,

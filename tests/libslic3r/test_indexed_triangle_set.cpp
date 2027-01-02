@@ -183,14 +183,6 @@ static float triangle_area(const stl_triangle_vertex_indices &triangle_indices, 
                          vertices[triangle_indices[2]]);
 }
 
-#if 0
-// clang complains about unused functions
-static std::mt19937 create_random_generator() {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    return gen;
-}
-#endif
 
 std::vector<Vec3f> its_sample_surface(const indexed_triangle_set &its,
                                       double        sample_per_mm2,
