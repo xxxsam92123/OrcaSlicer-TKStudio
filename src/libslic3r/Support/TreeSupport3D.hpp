@@ -335,6 +335,25 @@ using SupportElements = std::deque<SupportElement>;
 ///         from the node on top of the layer) or when all components contain it.
 Polygons keep_components_containing_point(const Polygons &polygons, const Point &axis_pos);
 
+/// @brief Offset a polygon set in steps, clipping the result against @param collision after every
+///        step so that a step can never jump across a thin obstacle (e.g. a thin shell wall) and
+///        keep growing on the far side.
+/// @param me                         Polygons to offset, scaled coordinates.
+/// @param distance                   Total offset distance, scaled coordinates, >= 0.
+/// @param collision                  Obstacle polygons removed after each step, scaled coordinates.
+/// @param safe_step_size             Maximum offset per step, scaled coordinates. Must not exceed the
+///                                   thickness of an obstacle that has to stop the expansion.
+/// @param last_step_offset_without_check  Distance that may be offset in the last step without a
+///                                   collision check; 0 makes the final step checked as well.
+/// @param min_amount_offset          Minimum number of steps; forces smaller steps for tiny inputs.
+/// @return The offset polygons with the obstacle removed, scaled coordinates.
+/// @note Collision is subtracted after every step except the final remainder step; the final
+///       remainder is offset in one go and is clipped by the trailing diff against the collision.
+/// @note The no-jump guarantee requires last_step_offset_without_check < safe_step_size and
+///       safe_step_size not to exceed the thickness of the obstacle that has to stop the growth.
+[[nodiscard]] Polygons safe_offset_inc(const Polygons &me, coord_t distance, const Polygons &collision, coord_t safe_step_size,
+                                       coord_t last_step_offset_without_check, size_t min_amount_offset);
+
 /// @brief Merge the slope limited growth with the layer sections, drop growth disconnected from
 ///        any section and fill voids that the growth itself bridges, but only where the void is
 ///        inside the 45 degree allowance of the previous layer's printed support.

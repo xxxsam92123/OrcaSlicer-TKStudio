@@ -776,9 +776,14 @@ void TreeSupport::detect_overhangs(bool check_support_necessity/* = false*/)
     const bool belt_ovh_active = ovh_belt_ctx.init(m_slicing_params, print_cfg);
     const double belt_shear    = ovh_belt_ctx.shear_factor();
     const int    belt_axis     = ovh_belt_ctx.from_axis();
-    // FIXME this is a fudge constant!
-    double support_tree_tip_diameter = 0.8;
-    auto   enforcer_overhang_offset  = scaled<double>(support_tree_tip_diameter);
+    // Enforcer overhangs are expanded by the configured tree tip diameter in small steps clipped
+    // by the lower layer, so the expansion cannot jump across a thin wall into open air.
+    // The default tree_support_tip_diameter of 0.8 matches the old hardcoded constant, so default
+    // configurations differ only where the old constant would have crossed a wall; a non-default
+    // tip diameter now changes the enforcer expansion (the old code always used 0.8).
+    const coord_t enforcer_overhang_offset = scaled<coord_t>(std::max(0., config.tree_support_tip_diameter.value));
+    // The lower bound keeps the step finite when line_width is 0 (auto) and the lookup returns 0.
+    const coord_t enforcer_offset_step     = std::max<coord_t>(scale_(0.02), coord_t(extrusion_width_scaled / 4));
 
     // for small overhang removal
     struct OverhangCluster {
@@ -1274,11 +1279,16 @@ void TreeSupport::detect_overhangs(bool check_support_necessity/* = false*/)
 		int nDetected = layer->loverhangs.size();
         // enforcers now follow same logic as normal support. See STUDIO-3692
         if (layer_nr < enforcers.size() && lower_layer) {
-            ExPolygons enforced_overhangs   = intersection_ex(diff_ex(layer->lslices_extrudable, lower_layer->lslices_extrudable), enforcers[layer_nr]);
+            ExPolygons enforced_overhangs = intersection_ex(diff_ex(layer->lslices_extrudable, lower_layer->lslices_extrudable), enforcers[layer_nr]);
             if (!enforced_overhangs.empty()) {
-                // FIXME this is a hack to make enforcers work on steep overhangs. See STUDIO-7538.
-                enforced_overhangs = diff_ex(offset_ex(enforced_overhangs, enforcer_overhang_offset), lower_layer->lslices_extrudable);
-                append(layer->loverhangs, enforced_overhangs);
+                // Offset in steps clipped by the lower layer after each step, so the expansion cannot
+                // jump across a thin wall and leave ghost overhang outside the model. Growth stopped
+                // at the lower layer means the area that used to spill across a thin wall no longer
+                // becomes overhang, so painted walls produce fewer support tips/points than before
+                // (an intended shrink).
+                Polygons expanded = TreeSupport3D::safe_offset_inc(to_polygons(enforced_overhangs), enforcer_overhang_offset,
+                    to_polygons(lower_layer->lslices_extrudable), enforcer_offset_step, 0, 1);
+                append(layer->loverhangs, union_ex(expanded));
             }
         }
         int nEnforced = layer->loverhangs.size();

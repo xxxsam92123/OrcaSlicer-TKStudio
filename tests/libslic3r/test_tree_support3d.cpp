@@ -466,3 +466,37 @@ TEST_CASE("Every base component is kept even when the vertex probe misses one", 
     const ExPolygons missing = diff_ex(base, result);
     CHECK_THAT(area_mm2(missing), WithinAbs(0., 0.01));
 }
+
+TEST_CASE("A stepped offset stops at a thin wall while a one-shot offset jumps across it", "[TreeSupport3D]")
+{
+    // A 1 x 6 mm overhang strip inside the cavity of a 0.42 mm ring wall, with a probe outside the
+    // ring opposite the strip. The ring is closed, so the expansion cannot wrap around wall ends.
+    ExPolygon ring;
+    ring.contour = square(0., 0., 10., 10.);
+    Polygon hole = square(0.42, 0.42, 9.58, 9.58);
+    hole.reverse(); // holes run clockwise
+    ring.holes.emplace_back(std::move(hole));
+    const Polygons wall     = to_polygons(ExPolygons{ ring });
+    const Polygons overhang = { square(0.42, 2., 1.42, 8.) }; // inner face of the left wall
+    const Polygons outside  = { square(-0.4, 2.5, 0., 7.5) }; // just outside the left wall
+    const coord_t  distance = scaled<coord_t>(0.8);
+    const coord_t  step     = scaled<coord_t>(0.105);
+
+    SECTION("Stepped expansion clipped by the wall after each step stays on its side") {
+        const Polygons result = TreeSupport3D::safe_offset_inc(overhang, distance, wall, step, 0, 1);
+
+        REQUIRE(!result.empty());
+        // Nothing crosses the wall, and the wall itself is never covered.
+        CHECK_THAT(area_mm2(intersection_ex(result, outside)), WithinAbs(0., 0.01));
+        CHECK_THAT(area_mm2(intersection_ex(result, wall)), WithinAbs(0., 0.01));
+        const BoundingBox box = get_extents(result);
+        CHECK(unscale<double>(box.min.x()) >= 0.42 - 0.02);
+        // The free side (towards the cavity) still grows by the full offset distance.
+        CHECK_THAT(unscale<double>(box.max.x()), WithinAbs(1.42 + 0.8, 0.02));
+    }
+    SECTION("One-shot offset without intermediate clipping does cross the wall") {
+        const Polygons one_shot = diff(offset(overhang, distance), wall);
+
+        CHECK(area_mm2(intersection_ex(one_shot, outside)) > 1.0);
+    }
+}
