@@ -25,6 +25,7 @@
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 
 #include "test_helpers.hpp"
 #include "libslic3r/BoundingBox.hpp"
@@ -908,6 +909,62 @@ TreeSupport3D::TreeSupportLayerGrid make_top_band_grid(const std::vector<double>
     }
     grid.raft_layers = raft;
     return grid;
+}
+
+// A hollow cap: 20 x 20 mm outside, 10.6 mm tall, with 0.5 mm walls and 0.6 mm plates. The wall
+// is thinner than the 0.8 mm blind enforcer overhang offset, so a one-shot offset of the ceiling
+// overhang spills past the wall to the outside. The cavity is 19 x 19 x 9.4 mm: its floor is the
+// base top at z=0.6 and its ceiling is the roof underside at z=10.0. Each part is shifted 0.05 mm
+// into the neighbour it joins along the join direction, so the mating faces are not coplanar.
+TriangleMesh thin_shell_cap_mesh()
+{
+    const float wall = 0.5f;
+    TriangleMesh base  = make_cube(20, 20, 0.6);      // z 0..0.6, cavity floor at z=0.6
+    TriangleMesh left  = make_cube(wall, 20, 9.5);    // x 0..wall, z 0.55..10.05
+    TriangleMesh right = make_cube(wall, 20, 9.5);    // x 20-wall..20
+    TriangleMesh front = make_cube(20 - wall, wall, 9.5); // y 0..wall
+    TriangleMesh back  = make_cube(20 - wall, wall, 9.5); // y 20-wall..20
+    TriangleMesh roof  = make_cube(20, 20, 0.6);      // z 10.0..10.6, cavity ceiling at z=10.0
+    left.translate(0.f, 0.f, 0.55f);
+    right.translate(20.f - wall, 0.f, 0.55f);
+    front.translate(0.05f, 0.f, 0.55f);
+    back.translate(0.05f, 20.f - wall, 0.55f);
+    roof.translate(0.f, 0.f, 10.f);
+    TriangleMesh mesh = base;
+    mesh.merge(left);
+    mesh.merge(right);
+    mesh.merge(front);
+    mesh.merge(back);
+    mesh.merge(roof);
+    return mesh;
+}
+
+// Paints the roof underside (the downward facing facets 0.6 mm below the mesh top) as a support
+// ENFORCER, stored in the volume's supported_facets annotation the way the painting gizmo stores it.
+bool paint_ceiling_enforcer(ModelVolume &volume)
+{
+    const indexed_triangle_set &its = volume.mesh().its;
+    TriangleSelector selector(volume.mesh());
+    float           z_max = 0.f;
+    for (const Vec3f &v : its.vertices)
+        z_max = std::max(z_max, v.z());
+    int painted = 0;
+    for (int facet_idx = 0; facet_idx < int(its.indices.size()); ++facet_idx) {
+        if (its_face_normal(its, facet_idx).z() > -0.99f)
+            continue;
+        const auto &triangle = its.indices[facet_idx];
+        bool on_ceiling = true;
+        for (int corner = 0; corner < 3; ++corner) {
+            const float z = its.vertices[triangle[corner]].z();
+            if (z < z_max - 0.65f || z > z_max - 0.55f)
+                on_ceiling = false;
+        }
+        if (! on_ceiling)
+            continue;
+        selector.set_facet(facet_idx, EnforcerBlockerType::ENFORCER);
+        ++painted;
+    }
+    return painted > 0 && volume.supported_facets.set(selector);
 }
 
 } // namespace
@@ -9194,4 +9251,102 @@ TEST_CASE("A top-interface band counts only the roofs of its contact roof's own 
         CHECK(TreeSupport3D::band_slabs_for_roof(with_empty, { LayerIndex(2), 0, &part_a }, 3) == 1);
         CHECK(TreeSupport3D::band_slabs_for_roof(roofs, { LayerIndex(2), 0, nullptr }, 3) == 0);
     }
+}
+
+// An enforcer painted on the ceiling of a thin-walled hollow cap must keep its support inside the
+// shell, not spill through the 0.5 mm wall into the air outside and grow down to the bed.
+// The old code was red at both tip diameters: it ignored the configured tip diameter and always
+// used the hardcoded 0.8 mm.
+TEST_CASE("Organic tree support painted inside a thin shell cap stays inside the shell", "[TreeSupport][Regression]")
+{
+    const double tip_diameter = GENERATE(0.4, 0.8);
+    CAPTURE(tip_diameter);
+
+    // The cap's wall thickness and the tolerance on the outer footprint.
+    const double wall       = 0.5;
+    const double eps        = 0.05;
+
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        { "printable_area",               "0x0,120x0,120x100,0x100" },
+        { "enable_support",               1 },
+        { "support_type",                 "tree(manual)" },
+        { "support_style",                "organic" },
+        { "support_on_build_plate_only",  0 },
+        { "support_object_xy_distance",   0.0 },
+        { "line_width",                   0.3 },
+        { "support_line_width",           0.3 },
+        { "support_interface_top_layers", 2 },
+        { "layer_height",                 0.2 },
+        { "initial_layer_print_height",   0.2 },
+        { "support_top_z_distance",       0.2 },
+        { "support_bottom_z_distance",    0.2 },
+        { "tree_support_tip_diameter",    tip_diameter },
+    });
+
+    Slic3r::Model model;
+    Slic3r::Print print;
+    ModelObject *object = model.add_object();
+    // add_volume() recentres the mesh and moves the difference into the volume offset; paint the
+    // facets of the recentred volume so the predicate and the sliced geometry share one frame.
+    ModelVolume *volume = object->add_volume(thin_shell_cap_mesh(), ModelVolumeType::MODEL_PART);
+    REQUIRE(volume->is_model_part());
+    REQUIRE(paint_ceiling_enforcer(*volume));
+    object->add_instance();
+
+    object->ensure_on_bed();
+    print.auto_assign_extruders(object);
+    print.apply(model, config);
+    print.validate();
+    print.set_status_silent();
+    print.process();
+
+    REQUIRE_FALSE(print.objects().empty());
+    const PrintObject *print_object = print.objects().front();
+
+    // Guardrail: the ceiling painted inside the cavity still gets support above z=7.
+    const BoundingBox footprint = get_extents(print_object->layers().front()->lslices);
+    // Geometry design values: the cap is 20 x 20 mm outside.
+    CHECK_THAT(unscale<double>(footprint.size().x()), WithinAbs(20., 0.01));
+    CHECK_THAT(unscale<double>(footprint.size().y()), WithinAbs(20., 0.01));
+    const double fx0 = unscale<double>(footprint.min.x());
+    const double fx1 = unscale<double>(footprint.max.x());
+    const double fy0 = unscale<double>(footprint.min.y());
+    const double fy1 = unscale<double>(footprint.max.y());
+    size_t inside_support_points = 0;
+    for (const SupportLayer *layer : print_object->support_layers()) {
+        if (layer->print_z <= 7.)
+            continue;
+        Points points;
+        layer->support_fills.collect_points(points);
+        for (const Point &point : points) {
+            const double x = unscale<double>(point.x());
+            const double y = unscale<double>(point.y());
+            if (x > fx0 + wall && x < fx1 - wall && y > fy0 + wall && y < fy1 - wall)
+                ++inside_support_points;
+        }
+    }
+    // Measured first run: 18301 inside support points at tip 0.4 mm and 16468 at tip 0.8 mm.
+    // The bound is about 1/4 of the smaller measured value.
+    REQUIRE(inside_support_points > 4000);
+
+    // No support point may leave the shell's footprint on any side.
+    const Points all_points = support_points(print);
+    size_t left_out = 0, right_out = 0, front_out = 0, back_out = 0;
+    for (const Point &point : all_points) {
+        const double x = unscale<double>(point.x());
+        const double y = unscale<double>(point.y());
+        if (x < fx0 - eps)
+            ++left_out;
+        if (x > fx1 + eps)
+            ++right_out;
+        if (y < fy0 - eps)
+            ++front_out;
+        if (y > fy1 + eps)
+            ++back_out;
+    }
+    CHECK(left_out == 0);
+    CHECK(right_out == 0);
+    CHECK(front_out == 0);
+    CHECK(back_out == 0);
 }
